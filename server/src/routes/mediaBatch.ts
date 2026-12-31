@@ -357,9 +357,13 @@ async function restoreBatch(context: BatchRequest, { body, undo, verifySelection
       if (changes) restoredIds.push(toNumber(row.id));
       else skip(row, 'changed');
     }
+    // Undo is one atomic operation. Checked restores can report per-file
+    // failures, but every reviewed ID must still be accounted for exactly once.
     if (
       verifySelection &&
-      restoredIds.length !== (undo ? requested.length : input.expected?.length)
+      (undo
+        ? restoredIds.length !== requested.length
+        : restoredIds.length + restoreIssues.length !== input.expected?.length)
     )
       changedTrashVersion();
     if (restoredIds.length) {

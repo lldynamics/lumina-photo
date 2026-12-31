@@ -1,5 +1,7 @@
 import CryptoKit
 import Foundation
+import ImageIO
+import os
 import Photos
 
 // A quick import saves one file per selection. A rendered copy must never
@@ -53,6 +55,40 @@ enum VaultFailure: LocalizedError {
         case .empty: String(localized: "此相册没有可导出的项目。")
         case .catalog: String(localized: "无法验证原有私密空间，可能是相册目录损坏或密钥不匹配。所有文件均已保留，可在新空间恢复备份。")
         case .locked: String(localized: "原有私密空间的密钥不可用。可凭加密备份和恢复码恢复到新空间，原文件将保留。")
+        }
+    }
+}
+
+// Each staging name is reserved before creation and kept live through publication.
+// Another window can unlock this same vault while an import is in progress.
+private enum VaultStaging {
+    static let live = OSAllocatedUnfairLock(initialState: Set<UUID>())
+
+    static func reserve() -> UUID {
+        let id = UUID()
+        _ = live.withLock { $0.insert(id) }
+        return id
+    }
+
+    static func release(_ id: UUID) {
+        _ = live.withLock { $0.remove(id) }
+    }
+
+    static func removeAbandoned(in directory: URL, root: Bool) {
+        let fm = FileManager.default
+        let flags: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        guard (try? directory.resourceValues(forKeys: flags).isSymbolicLink) == false,
+              let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
+        for file in files {
+            if Task.isCancelled { return }
+            let name = file.lastPathComponent
+            let isImport = root && name.hasPrefix(".import-")
+            let prefix = isImport ? ".import-" : ".partial-"
+            guard name.hasPrefix(prefix), let id = UUID(uuidString: String(name.dropFirst(prefix.count))),
+                  !live.withLock({ $0.contains(id) }),
+                  let values = try? file.resourceValues(forKeys: flags), values.isSymbolicLink == false,
+                  (isImport ? values.isDirectory : values.isRegularFile) == true else { continue }
+            try? fm.removeItem(at: file)
         }
     }
 }
@@ -129,16 +165,19 @@ struct VaultAlbum: Identifiable, Sendable, Hashable {
                 guard verified else { throw VaultFailure.catalog }
             }
         }
+        for album in result.albums {
+            VaultStaging.removeAbandoned(in: album.folder, root: album.folder == root)
+        }
         return result
     }
 
-    static func create(_ name: String, in root: URL, key: SymmetricKey, staging: Bool = false) throws -> Self {
+    static func create(_ name: String, in root: URL, key: SymmetricKey, stagingID: UUID? = nil) throws -> Self {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, title.count <= 80,
               let sealed = try AES.GCM.seal(Data(title.utf8), using: key, authenticating: Data("album".utf8)).combined
         else { throw VaultFailure.format }
         try prepare(root)
-        let folder = root.appending(path: (staging ? ".import-" : "") + UUID().uuidString, directoryHint: .isDirectory)
+        let folder = root.appending(path: stagingID.map { ".import-" + $0.uuidString } ?? UUID().uuidString, directoryHint: .isDirectory)
         try prepare(folder)
         do {
             try sealed.write(to: folder.appending(path: "album"), options: [.atomic, .completeFileProtection])
@@ -231,7 +270,9 @@ enum VaultArchive {
     private static func save(to album: VaultAlbum, movie: Bool, key: SymmetricKey, sequence: Int? = nil,
                              write: (Stream) throws -> Void) throws {
         try VaultAlbum.prepare(album.folder)
-        let stem = UUID().uuidString
+        let id = VaultStaging.reserve()
+        defer { VaultStaging.release(id) }
+        let stem = id.uuidString
         let temp = album.folder.appending(path: ".partial-" + stem)
         let timestamp = sequence.map { String(format: "%020d", $0) } ?? String(Date().timeIntervalSince1970)
         let file = album.folder.appending(path: timestamp + "-" + stem + (movie ? ".clip" : ".image"))
@@ -421,7 +462,7 @@ enum VaultArchive {
         // An open-ended AVFoundation request ignores requestedLength. Limit the
         // size of each response, never the total size of the requested range.
         func stream(requestedOffset: Int64, currentOffset: Int64, requestedLength: Int, toEnd: Bool,
-                    cancelled: () -> Bool, respond: (Data) -> Void) throws {
+                    cancelled: () -> Bool, respond: (Data) throws -> Void) throws {
             guard let range = PlaybackByteRange.remaining(total: contentLength, requestedOffset: requestedOffset,
                                                          currentOffset: currentOffset, requestedLength: requestedLength,
                                                          toEnd: toEnd) else { throw VaultFailure.format }
@@ -432,7 +473,7 @@ enum VaultArchive {
                 let bytes = try read(offset: position, length: length)
                 guard !Task.isCancelled, !cancelled() else { throw CancellationError() }
                 guard bytes.count == length else { throw VaultFailure.format }
-                respond(bytes)
+                try respond(bytes)
                 position += Int64(bytes.count)
             }
         }
@@ -479,8 +520,11 @@ enum VaultArchive {
                     }
                 }
                 cache.removeAll()
-                if var plain = sealedPlaintext, !plain.isEmpty {
-                    plain.resetBytes(in: 0..<plain.count)
+                // Mutate the sole owner. Binding a local Data before the wipe
+                // would trigger a copy of the entire legacy movie.
+                sealedPlaintext?.withUnsafeMutableBytes { bytes in
+                    guard let address = bytes.baseAddress, !bytes.isEmpty else { return }
+                    _ = memset_s(address, bytes.count, 0, bytes.count)
                 }
                 sealedPlaintext = nil
                 try? handle?.close()
@@ -568,6 +612,16 @@ enum VaultArchive {
         return data
     }
 
+    private static func legacyMovie(_ firstChunk: Data) -> Bool {
+        guard firstChunk.count >= 12, firstChunk[4..<8].elementsEqual("ftyp".utf8) else { return false }
+        // HEIC/AVIF are also ISO BMFF. Never classify their ftyp as video.
+        if let source = CGImageSourceCreateWithData(firstChunk as CFData, nil), CGImageSourceGetType(source) != nil {
+            return false
+        }
+        let brand = String(decoding: firstChunk[8..<12], as: UTF8.self)
+        return ["qt  ", "M4V ", "mp41", "mp42", "isom", "iso2", "iso5", "iso6", "avc1", "hev1", "hvc1"].contains(brand)
+    }
+
     @discardableResult
     static func export(_ album: VaultAlbum, key: SymmetricKey, code: String, to destination: URL) throws -> VaultCheckpoint {
         let items = try album.files()
@@ -576,8 +630,16 @@ enum VaultArchive {
         do {
             try output.write(JSONEncoder().encode(Manifest(title: album.name, count: items.count)))
             for file in items {
-                try output.write(Data([file.pathExtension == "clip" ? 1 : 0]))
-                try content(file, key: key) { try output.write($0) }
+                var marked = false
+                try content(file, key: key) { bytes in
+                    if !marked {
+                        let movie = file.pathExtension == "clip" || (file.pathExtension == "sealed" && legacyMovie(bytes))
+                        try output.write(Data([movie ? 1 : 0]))
+                        marked = true
+                    }
+                    try output.write(bytes)
+                }
+                guard marked else { throw VaultFailure.format }
                 try output.write(Data())
             }
             try output.write(Data())
@@ -611,8 +673,10 @@ enum VaultArchive {
         guard (1...1_000_000).contains(header.count), (1...80).contains(header.title.count),
               !header.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw VaultFailure.format }
         var summary = Audit(title: header.title)
+        let id = VaultStaging.reserve()
+        defer { VaultStaging.release(id) }
         let album = try destination.map { root, key in
-            try VaultAlbum.create(String(header.title.prefix(72)) + " · 恢复", in: root, key: key, staging: true)
+            try VaultAlbum.create(String(header.title.prefix(72)) + " · 恢复", in: root, key: key, stagingID: id)
         }
         defer { if let album { try? FileManager.default.removeItem(at: album.folder) } }
         for index in 0..<header.count {

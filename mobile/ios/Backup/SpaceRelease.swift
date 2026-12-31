@@ -49,7 +49,7 @@ extension UploadModel {
         }
 
         progress(.connecting)
-        let status = try await releaseTarget(client, generation: generation, scope: expectedScope)
+        let (status, client) = try await releaseTarget(client, generation: generation, scope: expectedScope)
         guard let targetId = status.targetId, let exportEnabled = status.exportEnabled else {
             throw PhotoReleaseError.unavailable
         }
@@ -102,10 +102,7 @@ extension UploadModel {
                 } else if libraryQueue[receipt.id] != nil || workers[receipt.id] != nil {
                     recordSkip(.inUploadQueue, bytes: bytes)
                 } else if !receipt.hasCompleteInventory || receipt.scope != scope ||
-                            (receipt.receiptId?.isEmpty ?? true) {
-                    recordSkip(.incompleteOrLegacyReceipt, bytes: bytes)
-                } else if let rid = receipt.receiptId,
-                          (try? PhotoReleasePlan.receiptID(target: targetId, device: NASClient.deviceId, parts: receipt.parts)) != rid {
+                            !client.acceptsReceipt(receipt, target: targetId) {
                     recordSkip(.incompleteOrLegacyReceipt, bytes: bytes)
                 } else if !receipt.cleanupAllowedByAsset {
                     recordSkip(.editedOrRaw, bytes: bytes)
@@ -220,7 +217,7 @@ extension UploadModel {
         let sortedCandidates = await Task.detached(priority: .userInitiated) { [finalCandidates] in
             filter.sortCandidates(finalCandidates)
         }.value
-        let latest = try await releaseTarget(client, generation: generation, scope: scope)
+        let (latest, _) = try await releaseTarget(client, generation: generation, scope: scope)
         guard latest.exportEnabled == status.exportEnabled else { throw PhotoReleaseError.changed }
         try store.validateReleaseCursor(cursor)
         try Task.checkCancellation()
@@ -337,7 +334,7 @@ extension UploadModel {
             running = false
         }
 
-        let status = try await releaseTarget(client, generation: generation, scope: scan.scope)
+        let (status, client) = try await releaseTarget(client, generation: generation, scope: scan.scope)
         guard let targetId = status.targetId, targetId == scan.targetId,
               let exportEnabled = status.exportEnabled, exportEnabled == scan.exportEnabled else {
             throw PhotoReleaseError.changed
@@ -474,10 +471,7 @@ extension UploadModel {
                     let receipt = candidate.record.receipt
                     let bytes = candidate.bytes
                     let rid = receipt.receiptId ?? ""
-                    let expectedRID = try? PhotoReleasePlan.receiptID(
-                        target: targetId, device: NASClient.deviceId, parts: receipt.parts
-                    )
-                    if expectedRID != rid {
+                    if !client.acceptsReceipt(receipt, target: targetId) {
                         recordSkip(.incompleteOrLegacyReceipt, bytes: bytes)
                     } else if verdict.syntheticOnly {
                         recordSkip(.syntheticReceipt, bytes: bytes)
@@ -485,8 +479,10 @@ extension UploadModel {
                         recordSkip(.nasOriginalMissing, bytes: bytes)
                     } else if !verdict.backupVerified || !verdict.items.allSatisfy(\.backed) {
                         recordSkip(.pendingIndependentBackup, bytes: bytes)
+                    } else if !verdict.confirmsCatalog(exportEnabled: exportEnabled) {
+                        recordSkip(.ingestPendingOrFailed, bytes: bytes)
                     } else if !verdict.cleanupEligible {
-                        recordSkip(verdict.catalogVerified == false ? .ingestPendingOrFailed : .editedOrRaw, bytes: bytes)
+                        recordSkip(.editedOrRaw, bytes: bytes)
                     } else if !Self.isValidIngest(remoteStatuses[rid], exportEnabled: exportEnabled) {
                         recordSkip(.ingestPendingOrFailed, bytes: bytes)
                     } else if (try? releaseAsset(candidate.record, cutoff: scan.cutoff, keepFavorites: scan.filter.keepFavorites)) == nil {
@@ -505,7 +501,7 @@ extension UploadModel {
             await Task.yield()
         }
 
-        let latest = try await releaseTarget(client, generation: generation, scope: scan.scope)
+        let (latest, _) = try await releaseTarget(client, generation: generation, scope: scan.scope)
         guard latest.exportEnabled == status.exportEnabled else { throw PhotoReleaseError.changed }
         try Task.checkCancellation()
         // A stop during the last batch must also prevent automatic confirmation.
@@ -547,7 +543,7 @@ extension UploadModel {
         let foreground = ReleaseForeground()
         defer { foreground.stop() }
         progress(.checkingTarget)
-        let latest = try await releaseTarget(client, generation: result.generation, scope: result.scope)
+        let (latest, client) = try await releaseTarget(client, generation: result.generation, scope: result.scope)
         guard let target = latest.targetId, latest.exportEnabled == result.exportEnabled,
               Set(result.passed.map(\.id)).count == result.passed.count else { throw PhotoReleaseError.changed }
 
@@ -564,7 +560,7 @@ extension UploadModel {
                 let receipt = candidate.record.receipt
                 guard receipt.hasCompleteInventory, receipt.cleanupAllowedByAsset, !receipt.syntheticOnly,
                       receipt.scope == result.scope, let id = receipt.receiptId,
-                      id == (try PhotoReleasePlan.receiptID(target: target, device: NASClient.deviceId, parts: receipt.parts))
+                      client.acceptsReceipt(receipt, target: target)
                 else { throw PhotoReleaseError.changed }
                 return id
             }
@@ -576,6 +572,7 @@ extension UploadModel {
             for (index, proof) in proofs.enumerated() {
                 let parts = slice[index].record.receipt.parts
                 guard !proof.syntheticOnly, proof.complete, proof.backupVerified, proof.cleanupEligible,
+                      proof.confirmsCatalog(exportEnabled: result.exportEnabled),
                       proof.items.count == parts.count,
                       zip(proof.items, parts).allSatisfy({ $0.present && $0.backed && $0.sha256 == $1.sha256 && $0.role == $1.role }),
                       Self.isValidIngest(states[ids[index]], exportEnabled: result.exportEnabled)
@@ -587,7 +584,7 @@ extension UploadModel {
             }
         }
         progress(.checkingOriginals(count: verified))
-        let final = try await releaseTarget(client, generation: result.generation, scope: result.scope)
+        let (final, _) = try await releaseTarget(client, generation: result.generation, scope: result.scope)
         guard final.exportEnabled == result.exportEnabled, final.targetId == target else { throw PhotoReleaseError.changed }
 
         var local: [LocalPhoto] = []

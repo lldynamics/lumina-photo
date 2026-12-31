@@ -6,6 +6,14 @@ import UniformTypeIdentifiers
 import SwiftUI
 
 enum StoryMovie {
+  // iOS 17's export API doesn't propagate task cancellation. Only the
+  // cancellation method may be called from the task's cancellation handler.
+  private final class LegacyCancellation: @unchecked Sendable {
+    private let session: AVAssetExportSession
+    init(_ session: AVAssetExportSession) { self.session = session }
+    func cancel() { session.cancelExport() }
+  }
+
   private static func caption(_ text: String, canvas: CGRect) throws -> CIImage {
     guard let context = CGContext(data: nil, width: Int(canvas.width), height: Int(canvas.height),
         bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
@@ -147,6 +155,7 @@ enum StoryMovie {
     writer.endSession(atSourceTime: seconds)
     input.markAsFinished()
     await writer.finishWriting()
+    try Task.checkCancellation()
     guard writer.status == .completed else { throw writer.error ?? TransferError.unavailable }
     let resolvedSound = StorySound(anyValue: sound) ?? .calm
     if resolvedSound == .none { return url }
@@ -193,7 +202,12 @@ enum StoryMovie {
     } else {
       export.outputURL = output
       export.outputFileType = .mp4
-      await export.export()
+      let cancellation = LegacyCancellation(export)
+      try await withTaskCancellationHandler {
+        try Task.checkCancellation()
+        await export.export()
+      } onCancel: { cancellation.cancel() }
+      try Task.checkCancellation()
       guard export.status == .completed else { throw export.error ?? TransferError.unavailable }
     }
     try Task.checkCancellation()
@@ -216,6 +230,7 @@ struct StoryExportPage: View {
   @State private var discard = false
   @State private var saveJob: Task<Void, Never>?
   @State private var saveID = UUID()
+  @State private var privateDraft = false
   @State private var deviceOnly = false
   private var settings: MovieRecord.Settings { MovieRecord.Settings(draft) }
   private var needsAudio: Bool { draft.sound == "自选音频" && musicFile == nil }
@@ -231,6 +246,12 @@ struct StoryExportPage: View {
   @State private var job: Task<Void, Never>?
   private var slides: [GalleryItem] { draft.slides }
   private var frozen: Bool { batch != nil || progress != nil }
+  private var hasNASItems: Bool {
+    story.items.contains { $0.remote != nil } || slides.contains { $0.remote != nil }
+  }
+  private var draftAccess: String {
+    "\(store.visibleScope?.uuidString ?? "")-\(store.relockID)-\(store.hasUnlockedFolders)"
+  }
 
   var body: some View {
     NavigationStack {
@@ -298,7 +319,10 @@ struct StoryExportPage: View {
             Text("请选用有权使用的音频，短音轨会循环播放。生成的视频不附带原图位置。")
           }.disabled(frozen)
         }
-        if let draftIssue {
+        if privateDraft {
+          Text("此回忆含临时解锁期间选择的 NAS 照片，不能保存草稿或导出。")
+            .font(.footnote).foregroundStyle(.secondary)
+        } else if let draftIssue {
           Section {
             Text(draftIssue).foregroundStyle(.red)
             Button("重新保存草稿") { scheduleSave(immediate: true) }
@@ -325,23 +349,32 @@ struct StoryExportPage: View {
                   systemImage: exportFailed ? "arrow.clockwise" : "play.fill").frame(maxWidth: .infinity)
           }.galleryPrimaryAction().controlSize(.large)
             .foregroundStyle(.white)
-            .disabled(slides.isEmpty || needsAudio || ending).padding().background(.bar)
+            .disabled(slides.isEmpty || needsAudio || ending || privateDraft).padding().background(.bar)
         }
       }
       .navigationTitle("回忆视频").navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .confirmationAction) {
           Button("完成") {
-            if saved == settings && !saving { dismiss() }
+            if privateDraft || (saved == settings && !saving) { dismiss() }
             else { scheduleSave(immediate: true, close: true) }
           }.disabled(ending)
         }
       }
-      .interactiveDismissDisabled(saved != settings || saving)
+      .interactiveDismissDisabled(!privateDraft && (saved != settings || saving))
       .confirmationDialog("放弃本次尚未保存的修改？", isPresented: $discard, titleVisibility: .visible) {
         Button("关闭", role: .destructive) { saveJob?.cancel(); dismiss() }
       }
       .onChange(of: settings, initial: true) { _, _ in scheduleSave() }
+      .onChange(of: draftAccess) { _, _ in
+        if hasNASItems {
+          privateDraft = true
+          saveJob?.cancel()
+          job?.cancel()
+          player?.pause()
+          dismiss()
+        }
+      }
       .onChange(of: phase) { _, state in
         if state != .active && !ending && saved != settings { scheduleSave(immediate: true) }
       }
@@ -366,7 +399,14 @@ struct StoryExportPage: View {
     let stamp = UUID()
     saveID = stamp
     let scope = store.visibleScope
+    let access = store.api
     let snapshot = draft, candidates = story.items, music = musicFile
+    if privateDraft || (access?.unlockCookie != nil && hasNASItems) {
+      privateDraft = true
+      saving = false
+      ending = false
+      return
+    }
     if needsAudio {
       draftIssue = "重新选择配乐后才能保存，原草稿会保留。"
       saving = false
@@ -386,8 +426,10 @@ struct StoryExportPage: View {
         let track = music?.files.first
         let record = await Task.detached(priority: .utility) { MovieRecord(snapshot, options: candidates) }.value
         try Task.checkCancellation()
+        guard stamp == saveID, scope == store.visibleScope, !privateDraft,
+              access?.matchesAccess(store.api) != false, access?.session.isLocked != true else { return }
         let onDevice = try await StudioArchive.shared.saveForEditing(record, audio: track, account: scope)
-        guard stamp == saveID, scope == store.visibleScope else { return }
+        guard stamp == saveID, scope == store.visibleScope, access?.matchesAccess(store.api) != false else { return }
         store.studioGeneration += 1
         deviceOnly = onDevice
         saved = record.settings
@@ -432,7 +474,8 @@ struct StoryExportPage: View {
   }
 
   func make() {
-    guard !frozen, !slides.isEmpty, !needsAudio else { return }
+    guard !frozen, !slides.isEmpty, !needsAudio, !privateDraft,
+          store.api?.unlockCookie == nil || !hasNASItems else { return }
     exportFailed = false
     let cut = draft
     let scope = store.visibleScope, access = store.api
@@ -441,8 +484,11 @@ struct StoryExportPage: View {
     issue = nil
     job = Task {
       defer { progress = nil }
+      defer { withExtendedLifetime(soundtrack) {} }
       do {
         let output = try ShareBatch()
+        let scratch = try mediaDirectory()
+        defer { try? FileManager.default.removeItem(at: scratch) }
         var inputs = [URL]()
         for (i, p) in cut.slides.enumerated() {
           guard scope == store.visibleScope, access?.matchesAccess(store.api) != false else { throw GalleryError.expired }
@@ -467,18 +513,20 @@ struct StoryExportPage: View {
             guard api.unlockCookie == nil, api.matchesAccess(store.api) else { throw GalleryError.access }
           }
           guard let image else { throw TransferError.unavailable }
-          let path = output.directory.appending(path: "slide-\(i).jpg")
+          let path = scratch.appending(path: "slide-\(i).jpg")
           let edit = Adjustments.read(Adjustments.key(p, store.visibleScope))
           try await PictureRenderer.shared.jpeg(image, edit: edit, compact: true, url: path)
           inputs.append(path)
         }
-        let url = try await StoryMovie.create(
-          inputs, in: output.directory, sound: cut.sound, fade: cut.fade,
+        let movie = try await StoryMovie.create(
+          inputs, in: scratch, sound: cut.sound, fade: cut.fade,
           frameSize: cut.size, hold: cut.seconds, title: cut.title.trimmingCharacters(in: .whitespacesAndNewlines),
           track: soundtrack?.files.first
         ) { progress = $0 }
         try Task.checkCancellation()
         guard scope == store.visibleScope, access?.matchesAccess(store.api) != false else { throw GalleryError.expired }
+        let url = output.directory.appending(path: movie.lastPathComponent)
+        try FileManager.default.moveItem(at: movie, to: url)
         output.files = [url]
         batch = output
         player = AVPlayer(url: url)

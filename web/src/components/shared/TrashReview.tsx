@@ -1,3 +1,4 @@
+import { useSessionProofVersion } from '../../hooks/useSessionProofVersion';
 import React, { useEffect, useRef, useState } from 'react';
 import { AlertCircle, Heart, Trash2 } from 'lucide-react';
 import { api } from '../../lib/api';
@@ -17,6 +18,7 @@ export const TrashReview: React.FC<{
   onApplied: (result: BatchActionResult) => void;
   backHandler: React.MutableRefObject<(() => boolean) | null>;
 }> = ({ items, filter, keeper, initialExclusions, onCancel, onDiscard, morePending, onApplied, backHandler }) => {
+  useSessionProofVersion();
   const [selected, setSelected] = useState(() => new Set(items.filter(item => !initialExclusions?.has(item.id)).map(item => item.id)));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');

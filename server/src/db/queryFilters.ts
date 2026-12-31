@@ -433,6 +433,18 @@ export function isSmartAlbumFilterVisible(
   }
   if (invalidSavedFilter(filter)) return false;
   if (filter.albumId !== undefined && albumScopeDenied(db, [filter.albumId], allowedLibraryIds ?? null, unlockedKeys)) return false;
+  if (filter.tagPath || filter.personId !== undefined) {
+    const scope = buildScopedMediaFilter(db, 'm', allowedLibraryIds, { kind: 'global', unlockedKeys });
+    if (scope.hasScope) {
+      // Check each reference independently: the saved combination may
+      // legitimately match nothing, even when both names are visible.
+      if (filter.tagPath && !db.prepare(`SELECT 1 FROM tags t JOIN media_tags mt ON mt.tag_id=t.id
+        JOIN media m ON m.id=mt.media_id WHERE (t.path=? OR instr(t.path,?)=1)
+        AND m.deleted_at IS NULL ${scope.andSql} LIMIT 1`).get(filter.tagPath, filter.tagPath + '/', ...scope.params)) return false;
+      if (filter.personId !== undefined && !db.prepare(`SELECT 1 FROM media_faces f JOIN media m ON m.id=f.media_id
+        WHERE f.person_id=? AND m.deleted_at IS NULL ${scope.andSql} LIMIT 1`).get(filter.personId, ...scope.params)) return false;
+    }
+  }
   const folder = filter.folderPath;
   return (
     folder === undefined ||

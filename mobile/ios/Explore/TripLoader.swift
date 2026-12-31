@@ -44,17 +44,21 @@ extension GalleryStore {
 
     func resolveDraft(_ refs: [PickReference], work: UploadModel,
                       progress: SelectionProgress) async throws -> [GalleryItem?] {
-        let scope = visibleScope
+        let scope = visibleScope, access = api
         let generation = refs.contains { $0.localID != nil } ? try await draftLibrary(work) : nil
         try checkDraftAccess(scope, generation: generation)
         let ids = refs.compactMap(\.remoteID)
         var remote = [RemotePhoto]()
         if !ids.isEmpty {
-            guard let api, !offline else { throw GalleryError.login }
-            remote = try await api.draftItems(ids, progress: progress)
+            guard var client = access, !offline else { throw GalleryError.login }
+            guard client.matchesAccess(api) else { throw CancellationError() }
+            client.unlockCookie = nil
+            remote = try await client.draftItems(ids, progress: progress)
+            guard access?.matchesAccess(api) == true else { throw CancellationError() }
         }
         let rows = try await TripResult.resolve(refs, local: canRead ? local : [], remote: remote)
         try checkDraftAccess(scope, generation: generation)
+        guard ids.isEmpty || access?.matchesAccess(api) == true else { throw CancellationError() }
         return rows
     }
 
@@ -76,6 +80,7 @@ extension GalleryStore {
                 progress("正在补查 NAS · \(done) / \(total)")
             }
             if criteria.verify && !server.isEmpty && !photos.isEmpty {
+                var sizes = TripCriteria.primarySizes(photos, keys: keys)
                 let pending = photos.indices.filter { photos[$0].identity == nil }
                 for (offset, index) in pending.enumerated() {
                     try checkDraftAccess(scope, generation: generation)
@@ -90,10 +95,9 @@ extension GalleryStore {
                     guard let key = PhotoIdentity.key(video: item.video, live: item.live, parts: staged.items.map(\.part)),
                           let part = staged.items.first?.part else { continue }
                     photos[index].identity = key
-                    photos[index].originalBytes = Int64(part.bytes)
+                    sizes.insert(Int64(part.bytes))
                 }
                 // Length only limits expensive requests. A matching digest is still required.
-                let sizes = Set(photos.compactMap(\.originalBytes))
                 let candidates = server.indices.filter { server[$0].contentKey == nil && sizes.contains(server[$0].fileSize) }
                 for (offset, index) in candidates.enumerated() {
                     try checkDraftAccess(scope, generation: generation)

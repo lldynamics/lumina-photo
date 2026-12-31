@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { after, test, type TestContext } from 'node:test';
 import sharp from 'sharp';
 import { buildApp } from './fixtures/ownerApp.js';
@@ -17,7 +18,7 @@ import { openCheckedReadFile } from '../src/media/osTrash.js';
 import { ScanManager } from '../src/media/scanner.js';
 import { ZipEntryNames } from '../src/media/zipEntries.js';
 import { configureAdminCredential } from '../src/routes/auth.js';
-import { verifySecretAsync } from '../src/services/cryptoAuth.js';
+import { getOrCreateHmacSecret, verifySecretAsync } from '../src/services/cryptoAuth.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 
 const remoteAddress = '192.0.2.12';
@@ -118,7 +119,9 @@ test('environment credential mode persists across startup and can store a new lo
   const setting = db.prepare('SELECT value FROM app_settings WHERE key = ?');
   assert.equal(setting.get('admin_passcode_mode')?.value, 'environment');
   await assert.rejects(configureAdminCredential({ ...cfg, adminPasscodeEnv: null }, db), /LUMINA_ADMIN_PASSCODE/);
-  const local = await configureAdminCredential({ ...cfg, adminPasscodeEnv: 'fixture-new', storeAdminPasscode: true }, db);
+  const shared = { ...cfg, adminPasscodeEnv: 'fixture-new', storeAdminPasscode: true };
+  const local = await configureAdminCredential(shared, db);
+  assert.equal(local, shared);
   assert.equal(local.adminPasscodeEnv, null);
   assert.equal(setting.get('admin_passcode_mode'), undefined);
   assert.equal(setting.get('admin_require_on_loopback')?.value, '1');
@@ -325,7 +328,7 @@ test('concurrent multipart streams share the available space and release their r
 });
 
 test('active mobile session rotates once on the final day and keeps viewer permissions', async t => {
-  const { app } = await setup(t);
+  const { app, db } = await setup(t);
   const username = 'reader', passcode = 'fixture-reader';
   const result = await app.inject({ method: 'POST', url: '/api/users', payload: { username, role: 'viewer', passcode } });
   assert.equal(result.statusCode, 201, result.body);
@@ -338,6 +341,12 @@ test('active mobile session rotates once on the final day and keeps viewer permi
   const renew = (value: string) => app.inject({ method: 'POST', url: '/api/auth/renew', remoteAddress, headers: { cookie: value } });
   assert.equal((await renew(cookie)).statusCode, 409);
   now += 29.5 * day;
+  db.exec("CREATE TRIGGER reject_session BEFORE INSERT ON user_sessions BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+  const rejected = await renew(cookie);
+  assert.equal(rejected.statusCode, 503);
+  assert.equal(rejected.headers['set-cookie'], undefined);
+  assert.equal(rejected.headers['x-lumina-session-proof'], undefined);
+  db.exec('DROP TRIGGER reject_session');
   const response = await renew(cookie);
   assert.equal(response.statusCode, 200, response.body);
   assert.equal(response.json().status.currentUser.role, 'viewer');
@@ -348,4 +357,162 @@ test('active mobile session rotates once on the final day and keeps viewer permi
   assert.equal((await renew(next)).statusCode, 409);
   now += day;
   assert.equal((await renew(next)).statusCode, 401);
+});
+
+test('passcode changes record exactly one new owner session and roll back on a registry failure', async t => {
+  const { app, db } = await setup(t);
+  const change = (payload: object, cookie?: string) => app.inject({
+    method: 'POST', url: '/api/auth/passcode', payload, headers: cookie ? { cookie } : {},
+  });
+  const active = async (cookie: string) => (await app.inject({url: '/api/auth/status', headers: {cookie}})).json().authenticated;
+  const currentPasscode = 'fixture-only';
+  const first = await change({newPasscode: currentPasscode});
+  assert.equal(first.statusCode, 200);
+  const original = sessionCookie(first.headers['set-cookie']);
+  const rotated = await change({currentPasscode, requireOnLoopback: true}, original);
+  assert.equal(rotated.statusCode, 200, rotated.body);
+  const current = sessionCookie(rotated.headers['set-cookie']);
+  assert.equal(await active(original), false);
+  const sessions = (await app.inject({url:'/api/auth/sessions', headers:{ cookie:current }})).json().sessions;
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].isCurrent, true);
+  db.exec("CREATE TRIGGER reject_session BEFORE INSERT ON user_sessions BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+  const failure = await change({currentPasscode, newPasscode:'another-fixture'}, current);
+  assert.equal(failure.statusCode, 500);
+  assert.equal(failure.headers['set-cookie'], undefined);
+  assert.equal(await active(current), true);
+  db.exec('DROP TRIGGER reject_session');
+  assert.equal((await change({currentPasscode, newPasscode: null}, current)).statusCode, 200);
+  assert.equal(await active(current), false);
+  assert.equal(db.prepare('SELECT count(*) n FROM user_sessions WHERE user_id IS NULL').get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM audit_logs WHERE action='auth.passcode'").get()?.n, 3);
+});
+
+test('login attempts share an IP limit even when a normalized name budget is exhausted', async t => {
+  const { app } = await setup(t, 'fixture-only');
+  const login = (username: string) => app.inject({method:'POST', url:'/api/auth/login', remoteAddress,
+    payload:{username, passcode:'invalid'}});
+  for (let i = 0; i < 8; i++) assert.equal((await login(i % 2 ? 'Example' : 'example')).statusCode, 401);
+  assert.equal((await login('different')).statusCode, 401);
+  for (let i = 9; i < 24; i++) assert.equal((await login('example')).statusCode, 429);
+  assert.equal((await login('admin')).statusCode, 429);
+  assert.equal((await login('other')).statusCode, 429);
+});
+
+test('named owner login failures use the same response as other invalid names after remote login is disabled', async t => {
+  const { app, db } = await setup(t);
+  db.exec("INSERT OR REPLACE INTO app_settings VALUES('admin_username','fixture-owner','now')");
+  const login = (username:string) => app.inject({method:'POST',url:'/api/auth/login', remoteAddress,
+    payload:{username, passcode:'invalid'}});
+  const named = await login('fixture-owner'), missing = await login('missing');
+  assert.equal(named.statusCode, 401);
+  assert.equal(missing.statusCode, named.statusCode);
+  assert.deepEqual(named.json(), missing.json());
+});
+
+test('folder rule changes and unlocks share a verification budget and identify password errors', async t => {
+  const { app, libraryId } = await setup(t);
+  const rule = (payload: object) => app.inject({method:'PUT', url:'/api/folder-privacy/rule', payload:{ libraryId, ...payload }});
+  assert.equal((await rule({lockAction:'set', newPasscode:'fixture-only'})).statusCode, 200);
+  const unlock = await app.inject({method:'POST', url:'/api/folder-privacy/unlock', payload:{libraryId, passcode:'wrong'}});
+  assert.equal(unlock.statusCode, 401);
+  assert.equal(unlock.json().code, 'FOLDER_PASSCODE_INVALID');
+  for (let i = 1; i < 10; i++) {
+    assert.equal((await rule({ lockAction:'remove', currentPasscode:'x'.repeat(257) })).statusCode, 401);
+  }
+  assert.equal((await rule({ lockAction:'change', currentPasscode:'wrong', newPasscode:'another' })).statusCode, 429);
+});
+
+test('folder shares check the registered root before creation and on public reads', async t => {
+  const { app, db, libraryId } = await setup(t);
+  const create = () => app.inject({method:'POST', url:'/api/shares', payload:{shareType:'folder', libraryId}});
+  const result = await create();
+  assert.equal(result.statusCode, 201, result.body);
+  const url = '/api/public/shares/' + result.json().share.token;
+  assert.equal((await app.inject(url)).statusCode, 200);
+  db.exec("UPDATE libraries SET root_identity='stale'");
+  assert.equal((await create()).statusCode, 404);
+  assert.equal((await app.inject(url)).statusCode, 404);
+});
+
+test('tags attached to globally excluded files cannot be renamed, previewed or deleted through their ancestor', async t => {
+  const { app, db } = await setup(t);
+  db.exec(`INSERT INTO tags (id,path,created_at) VALUES(1,'tree',''),(2,'tree/private','');
+    INSERT INTO media (id,library_id,rel_path,folder_path,filename,ext,media_type,mime_type,file_size,mtime_ms,
+      taken_at,taken_at_ts,month_bucket,day_bucket,created_at,updated_at)
+    VALUES (1,1,'hidden/a.jpg','hidden','a.jpg','jpg','photo','image/jpeg',10,1,'',1,'','','','');
+    INSERT INTO media_tags(tag_id,media_id) VALUES (2,1);
+    INSERT INTO folder_privacy (library_id,folder_path,is_excluded,updated_at) VALUES (1,'hidden',1,'now')`);
+  const missing = await app.inject('/api/tags/999/delete-preview');
+  assert.equal(missing.statusCode, 404);
+  for (const id of [1, 2]) {
+    const url = '/api/tags/' + id;
+    for (const response of [await app.inject(url + '/delete-preview'), await app.inject({method:'DELETE',url}),
+      await app.inject({method:'PATCH', url, payload:{path:'moved'}})]) {
+      assert.equal(response.statusCode, id === 1 ? 403 : 404);
+      if (id === 2) assert.deepEqual(response.json(), missing.json());
+      assert.ok(!response.body.includes('private'));
+    }
+  }
+  assert.equal(db.prepare('SELECT path FROM tags WHERE id=2').get()?.path,'tree/private');
+  for (let i = 0; i < 30; i++) {
+    const response = await app.inject({method:'POST',url:'/api/tags',payload:{path:'tree/private'}});
+    assert.equal(response.statusCode, 409);
+    assert.ok(!response.body.includes('private'));
+  }
+  const blocked = await app.inject({method:'POST',url:'/api/tags',payload:{path:'new'}});
+  assert.equal(blocked.statusCode, 429);
+});
+
+test('secret files reject links without changing permissions on the target', {skip:process.platform === 'win32'}, t => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(),'lumina-secret-test-'));
+  t.after(() => fs.rmSync(dataDir,{recursive:true,force:true}));
+  const cfg = createConfig({dataDir});
+  const target = path.join(dataDir,'fixture');
+  fs.writeFileSync(target,'a'.repeat(64));
+  fs.chmodSync(target,0o644);
+  fs.symlinkSync(target,path.join(dataDir,'.admin_secret'));
+  fs.linkSync(target,path.join(dataDir,'.share_secret'));
+  for (const file of ['.admin_secret','.share_secret']) assert.throws(() => getOrCreateHmacSecret(cfg,file), /链接/);
+  assert.equal(fs.statSync(target).mode & 0o777,0o644);
+});
+
+test('a cancelled compressed response closes the still-open source stream', async t => {
+  const { app } = await setup(t);
+  const source = new Readable({read() {}});
+  app.get('/fixture-stream', async (_req, reply) => reply.type('text/plain').send(source));
+  app.addHook('onSend', async (req, _reply, payload) => {
+    if (req.url !== '/fixture-stream') return payload;
+    assert.ok(payload instanceof Readable && payload !== source);
+    payload.destroy();
+    return Buffer.alloc(0);
+  });
+  const response = await app.inject({url:'/fixture-stream', headers:{'accept-encoding':'gzip'}});
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers['content-encoding'], 'gzip');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(source.destroyed, true);
+});
+
+test('chunk admission skips previously closed responses and leaves the session writable and deletable', async t => {
+  const {app, libraryId} = await setup(t);
+  // Simulate a disconnect in an earlier global hook. Convert hijack() into
+  // an observable response so the in-memory test transport can finish.
+  app.addHook('onRequest', async (req,reply) => {
+    if (!req.headers['x-fixture-disconnect']) return;
+    Object.defineProperty(reply.raw, 'closed', {configurable:true, value:true});
+    reply.hijack = () => {
+      Reflect.deleteProperty(reply.raw, 'closed');
+      return reply.code(204).send();
+    };
+  });
+  const init = await app.inject({method:'POST',url:'/api/import/chunked/init',
+    payload:{libraryId, filename:'fixture.jpg',fileSize:4}});
+  assert.equal(init.statusCode, 200, init.body);
+  const base = '/api/import/chunked/' + init.json().uploadId;
+  const put = (closed:boolean) => app.inject({method:'PUT',url:base + '/0',payload:Buffer.alloc(4),
+    headers:{'content-type':'application/octet-stream', ...(closed ? {'x-fixture-disconnect':'1'} : {})}});
+  assert.equal((await put(true)).statusCode, 204);
+  assert.equal((await put(false)).statusCode, 200);
+  assert.equal((await app.inject({method:'DELETE',url:base})).statusCode, 200);
 });

@@ -51,7 +51,7 @@ struct WallPeriodSummaries: View {
                     Button {
                         jump(rows[period.range.lowerBound].id)
                     } label: {
-                        CoverArt(item: rows[period.range.lowerBound], title: period.id.wallLabel(scale),
+                        CoverArt(item: rows[period.range.lowerBound], title: period.date.wallLabel(scale),
                                  subtitle: "\(period.range.count) 项", symbol: "calendar", ratio: 1.55)
                     }.buttonStyle(.plain)
                 }

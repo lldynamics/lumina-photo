@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { Worker } from 'node:worker_threads';
+import zlib from 'node:zlib';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -43,6 +44,163 @@ function fixture(t: TestContext, file = ':memory:') {
   }
   return { db, add };
 }
+
+test('day selection and paging retain the wall index order without a temporary sort', t => {
+  const { db, add } = fixture(t);
+  add(1, 'a.jpg'); add(2, 'b.jpg');
+  const prepare = t.mock.method(db, 'prepare');
+  const day = '2025-06-12';
+  const page = getBucketPage(db, day, {}, { limit: 1, offset: 0, previous: false, idsOnly: true });
+  assert.deepEqual(page.ids, [2]);
+  assert.deepEqual(getTimelineSelection(db, {}, [day, day], 'day').buckets[0].ids, [2, 1]);
+  for (const [pattern, params] of [['LIMIT ? OFFSET ?', [day, 2, 0]], ['ORDER BY bucket DESC', [day, day]]] as const) {
+    const sql = prepare.mock.calls.find(call => call.arguments[0].includes(pattern))?.arguments[0];
+    assert.ok(sql);
+    const plan = db.prepare('EXPLAIN QUERY PLAN ' + sql).all(...params).map(row => row.detail).join(' ');
+    assert.match(plan, /idx_media_wall_capture/);
+    assert.doesNotMatch(plan, /TEMP B-TREE/);
+  }
+});
+
+test('nearby memories group across a New Year and refresh thumbnails independently', t => {
+  const { db, add } = fixture(t);
+  for (const [i, day] of ['2023-01-02','2023-12-31','2024-01-02','2024-12-31'].entries()) {
+    add(i+1, 'a.jpg');
+    db.prepare('UPDATE media SET day_bucket=? WHERE id=?').run(day, i+1);
+  }
+  const read = () => getOnThisDayMemoriesWithFallback(db, new Date(2025,0,1));
+  const initial = read();
+  assert.equal(initial.isNearbyFallback, true);
+  assert.deepEqual(initial.memories.map(group => [group.year, ...group.items.map(item => item.id)]), [[2024,3,2],[2023,1]]);
+  assert.equal(initial.memories[0].items[0].thumbReady, false);
+  db.exec('UPDATE media SET thumb_ready=1 WHERE id=3');
+  assert.equal(read().memories[0].items[0].thumbReady, true);
+  const dec = getOnThisDayMemoriesWithFallback(db, new Date(2024,11,30));
+  assert.deepEqual(dec.memories.map(group => [group.year, ...group.items.map(item => item.id)]), [[2023,3,2],[2022,1]]);
+});
+
+test('album and group membership invalidate skeleton validators independently of media', async t => {
+  const { db, add } = fixture(t);
+  add(1, 'a.jpg');
+  const app = Fastify();
+  t.after(() => app.close());
+  registerTimelineRoutes(app, db);
+  const request = (key: string, etag?: string) => app.inject({
+    url: '/api/timeline/skeleton?' + key + '=1', headers: etag ? { 'if-none-match': etag } : {},
+  });
+  for (const [key, change] of [
+    ['outsideAlbumsOnly', `INSERT INTO albums(id,name,created_at,updated_at) VALUES(1,'a','','');
+      INSERT INTO album_media VALUES(1,1,'')`],
+    ['groupPhotosOnly', `INSERT INTO media_faces(media_id,box_x,box_y,box_w,box_h,confidence,embedding,created_at)
+      VALUES(1,0,0,1,1,1,X'00',''),(1,0,0,1,1,1,X'00','')`],
+  ]) {
+    const first = await request(key);
+    assert.equal(first.statusCode, 200);
+    const etag = String(first.headers.etag);
+    assert.equal((await request(key, etag)).statusCode, 304);
+    db.exec(change);
+    assert.equal((await request(key, etag)).statusCode, 200);
+  }
+});
+
+test('skeleton retries reconsider persistence when a folder becomes excluded during a worker read', async t => {
+  const { db, add } = fixture(t);
+  add(1, 'a.jpg', 'private');
+  const app = Fastify();
+  t.after(() => app.close());
+  registerTimelineRoutes(app, db);
+  t.mock.method(SkeletonReader.prototype, 'read', async () => {
+    await setImmediate();
+    db.exec("INSERT OR IGNORE INTO folder_privacy VALUES(1,'private',1,NULL,NULL,'')");
+    return null;
+  });
+  const result = await app.inject('/api/timeline/skeleton?libraryId=1&folderPath=private');
+  assert.equal(result.statusCode, 200);
+  assert.deepEqual([...decodeTimelineSkeletonBinary(Uint8Array.from(result.rawPayload).buffer).ids], [1]);
+  assert.equal(result.headers['cache-control'], 'private, no-store');
+  assert.equal(result.headers.etag, undefined);
+});
+
+test('skeleton drops bytes when visibility changes during compression, including the raw fallback', async t => {
+  const { db, add } = fixture(t);
+  for (let id = 1; id <= 250; id++) add(id, 'a.jpg', 'private');
+  add(251, 'public.jpg');
+  let sessionValid = true;
+  let calls = 0;
+  t.mock.method(zlib, 'gzip', (data: Buffer, _options: unknown, finish: (error: Error | null, bytes?: Buffer) => void) => {
+    if (++calls === 1) {
+      db.exec("INSERT INTO folder_privacy VALUES(1,'private',1,NULL,NULL,'')");
+      finish(null, zlib.gzipSync(data));
+    } else {
+      sessionValid = false;
+      finish(new Error('compression unavailable'));
+    }
+  });
+  const app = Fastify();
+  t.after(() => app.close());
+  registerTimelineRoutes(app, db, undefined, () => sessionValid);
+  const request = () => app.inject({ url: '/api/timeline/skeleton', headers: { 'accept-encoding': 'gzip' } });
+  const response = await request();
+  assert.equal(response.statusCode, 200);
+  const body = response.headers['content-encoding'] === 'gzip' ? zlib.gunzipSync(response.rawPayload) : response.rawPayload;
+  assert.deepEqual([...decodeTimelineSkeletonBinary(Uint8Array.from(body).buffer).ids], [251]);
+  db.exec('DELETE FROM folder_privacy');
+  const expired = await request();
+  assert.equal(expired.statusCode, 401);
+  assert.equal(expired.headers.etag, undefined);
+  assert.equal(calls, 2);
+});
+
+test('smart albums do not expose person and tag references visible only inside locked folders', t => {
+  const { db, add } = fixture(t);
+  add(1, 'a.jpg', 'private'); add(2, 'b.jpg');
+  db.exec(`INSERT INTO people(id,name,created_at,updated_at) VALUES(1,'p','','');
+    INSERT INTO media_faces(media_id,person_id,box_x,box_y,box_w,box_h,confidence,embedding,created_at)
+      VALUES(1,1,0,0,1,1,1,X'00','');
+    INSERT INTO tags VALUES(1,'parent/child',NULL,'');
+    INSERT INTO media_tags VALUES(1,1);
+    INSERT INTO smart_albums(name,filter_json,created_at,updated_at)
+      VALUES('person','{"personId":1}','',''),('tag','{"tagPath":"parent"}','','')`);
+  const names = () => getSmartAlbumsWithCounts(db).map(album => album.name).filter(name => /^(tag|person)$/.test(name));
+  assert.deepEqual(names(), ['person','tag']);
+  db.exec("INSERT INTO folder_privacy VALUES(1,'private',0,'hash',NULL,'')");
+  assert.deepEqual(names(), []);
+  db.exec("INSERT INTO media_tags VALUES(1,2)");
+  assert.deepEqual(names(), ['tag']);
+});
+
+test('short index retries transient busy after rollback and aborts a blocked BEGIN', async t => {
+  const { db, add } = fixture(t);
+  add(1, '京都.jpg');
+  syncMediaFtsBatch(db, [1]);
+  const prepare = db.prepare.bind(db);
+  let busy = true;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    if (busy && sql.includes('UPDATE media_fts_short_state SET cursor')) {
+      busy = false;
+      throw Object.assign(new Error('busy'), { code: 'SQLITE_BUSY' });
+    }
+    return prepare(sql);
+  });
+  await backfillShortSearchIndex(db);
+  assert.equal(busy, false);
+  assert.equal(shortSearchReady(db), true);
+  db.exec('UPDATE media_fts_short_state SET ready=0');
+  const abort = new AbortController();
+  const exec = db.exec.bind(db);
+  let attempts = 0;
+  t.mock.method(db, 'exec', (sql: string) => {
+    if (sql === 'BEGIN IMMEDIATE') {
+      attempts++;
+      abort.abort();
+      throw Object.assign(new Error('busy'), { code: 'SQLITE_BUSY' });
+    }
+    return exec(sql);
+  });
+  await backfillShortSearchIndex(db, abort.signal);
+  assert.equal(attempts, 1);
+  assert.equal(shortSearchReady(db), false);
+});
 
 test('monthly timeline shares only unchanged, equally scoped reads and returns independent buckets', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'lumina-bucket-cache-'));
@@ -468,6 +626,15 @@ test('adjacent pages seek only within the same ordered search, scope and revisio
   read(0, { albumId: 1 });
   db.exec('DELETE FROM album_media WHERE media_id=300001');
   read(20, { albumId: 1 });
+  db.exec('DELETE FROM album_media');
+  read(0, { outsideAlbumsOnly: true });
+  db.exec("INSERT INTO album_media VALUES (1,300001,'now')");
+  read(20, { outsideAlbumsOnly: true });
+  db.exec(`INSERT INTO media_faces(media_id,box_x,box_y,box_w,box_h,confidence,embedding,created_at)
+    SELECT id,0,0,1,1,1,X'00','' FROM media CROSS JOIN (SELECT 1 UNION ALL SELECT 2) WHERE id<300101`);
+  read(0, { groupPhotosOnly: true });
+  db.exec('DELETE FROM media_faces WHERE media_id=300001');
+  read(20, { groupPhotosOnly: true });
   assert.equal(seeks, 2);
 });
 

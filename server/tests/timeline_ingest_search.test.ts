@@ -250,7 +250,8 @@ describe('Security, Day-Mode, Chunked Upload, Auto-Ingest & Vector Search Regres
         url: `/api/media/${lockedPhotoId}`,
         headers: { cookie: `${aliceFreshCookie}; ${aliceUnlockCookie}` },
       });
-      assert.equal(vaultCheckWithOldUnlock.statusCode, 403);
+      assert.equal(vaultCheckWithOldUnlock.statusCode, 404);
+      assert.deepEqual(vaultCheckWithOldUnlock.json(), { error: '未找到媒体记录' });
 
       // Disable Alice and confirm she is immediately blocked (no lingering root fallback)
       const freshRootLogin = await app.inject({

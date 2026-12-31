@@ -12,6 +12,7 @@ RUN FFMPEG_BIN=/bin/true npm --prefix server ci && npm --prefix web ci
 
 COPY index.ts ./
 COPY shared ./shared
+COPY mobile/nas/transferSigning.mjs ./mobile/nas/
 COPY server/src ./server/src
 COPY web/src ./web/src
 COPY web/public ./web/public

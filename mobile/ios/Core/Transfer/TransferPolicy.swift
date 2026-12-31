@@ -90,7 +90,37 @@ struct VerifiedAlternate: Codable, Equatable, Sendable {
     let scope: String
 }
 
+// Only retain the origin, never the path containing an asset digest or upload ID.
+struct UploadRedirectPolicy: Sendable {
+    private var redirected = Set<String>()
+
+    private func origin(_ url: URL?) -> String? {
+        guard let url, let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else { return nil }
+        return "\(scheme)://\(host):\(url.port ?? (scheme == "https" ? 443 : 80))"
+    }
+
+    mutating func recordRedirect(from url: URL?) {
+        if let key = origin(url) { redirected.insert(key) }
+    }
+
+    func allowsBackground(_ url: URL?) -> Bool {
+        guard let key = origin(url) else { return false }
+        return !redirected.contains(key)
+    }
+}
+
 struct TransferRules: Codable, Equatable, Sendable {
+    static func isOutOfSpace(_ error: Error) -> Bool {
+        var failure = error as NSError
+        for _ in 0..<8 {
+            if failure.domain == NSPOSIXErrorDomain && failure.code == Int(ENOSPC) { return true }
+            if failure.domain == NSCocoaErrorDomain && failure.code == CocoaError.fileWriteOutOfSpace.rawValue { return true }
+            guard let underlying = failure.userInfo[NSUnderlyingErrorKey] as? NSError else { return false }
+            failure = underlying
+        }
+        return false
+    }
+
     static let settingsKey = "lumina.backup.rules.v1"
     var suspended: Bool?
     var useMobile: Bool?

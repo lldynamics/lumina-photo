@@ -48,27 +48,27 @@ export async function precheckUploads(
   try {
     // 0a. Compute quick hashes concurrently
     let hashedCount = 0;
-    await runPool(allUnits, hashConcurrency, signal, async (unit) => {
+    await runPool(allUnits, hashConcurrency, signal, async (unit, _index, workerSignal) => {
       const primary = unit.files[0];
       const live = unit.kind === 'live' ? unit.files[1] : null;
       let quickHash: string;
       let fullHash: string | undefined;
       if (primary.size <= COMPLETE_QUICK_HASH_MAX_BYTES) {
-        const pairHash = await computeClientQuickAndFullHashOffThread(primary, signal);
+        const pairHash = await computeClientQuickAndFullHashOffThread(primary, workerSignal);
         quickHash = pairHash.quickHash;
         fullHash = pairHash.fullHash;
       } else {
-        quickHash = await computeClientQuickHashOffThread(primary, signal);
+        quickHash = await computeClientQuickHashOffThread(primary, workerSignal);
       }
       let liveQuickHash: string | undefined;
       let liveFullHash: string | undefined;
       if (live) {
         if (live.size <= COMPLETE_QUICK_HASH_MAX_BYTES) {
-          const pairHash = await computeClientQuickAndFullHashOffThread(live, signal);
+          const pairHash = await computeClientQuickAndFullHashOffThread(live, workerSignal);
           liveQuickHash = pairHash.quickHash;
           liveFullHash = pairHash.fullHash;
         } else {
-          liveQuickHash = await computeClientQuickHashOffThread(live, signal);
+          liveQuickHash = await computeClientQuickHashOffThread(live, workerSignal);
         }
       }
       quickInfoByKey.set(unit.id, { quickHash, fullHash, liveQuickHash, liveFullHash });
@@ -171,14 +171,14 @@ export async function precheckUploads(
         signal.throwIfAborted();
         const keyBatch = needFullKeys.slice(i, i + PRECHECK_API_BATCH);
         const fullItems: ClientDuplicateCheckItem[] = [];
-        await runPool(keyBatch, 2, signal, async (key) => {
+        await runPool(keyBatch, 2, signal, async (key, _index, workerSignal) => {
           const unit = byKey.get(key);
           const info = quickInfoByKey.get(key);
           if (!unit || !info) return;
           if (!info.fullHash) {
             info.fullHash = await computeClientFullHashOffThread(
               unit.files[0],
-              signal,
+              workerSignal,
               (done, total) => {
                 emitProgress({
                   percent: Math.min(
@@ -199,7 +199,7 @@ export async function precheckUploads(
             );
           }
           if (unit.kind === 'live' && !info.liveFullHash) {
-            info.liveFullHash = await computeClientFullHashOffThread(unit.files[1], signal);
+            info.liveFullHash = await computeClientFullHashOffThread(unit.files[1], workerSignal);
           }
           fullDone++;
           fullItems.push({

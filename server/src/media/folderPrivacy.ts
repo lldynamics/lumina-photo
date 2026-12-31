@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import { toNumber } from '../db/connection.js';
-import { privacyCaseFold, privacyExactPath } from '../db/privacyCaseFold.js';
+import { filesystemCaseFold, privacyCaseFold, privacyExactPath } from '../db/privacyCaseFold.js';
 import { safeCompareHex, signTokenHmac } from '../services/cryptoAuth.js';
 import { FolderOperationError, normalizeFolderPath } from './folderPath.js';
 import type { FolderExclusionScope } from '../types.js';
@@ -77,25 +77,43 @@ export function isCaseInsensitiveDirectory(dirPath: string): boolean {
   const cached = caseSensitivityCache.get(resolved);
   if (cached !== undefined && cached.expiresAt > now) return cached.value;
 
+  let fallback = defaultValue;
   try {
     if (!fs.existsSync(resolved)) {
       setCaseSensitivityCache(resolved, defaultValue, CASE_PROBE_FALLBACK_TTL_MS);
       return defaultValue;
     }
     const rootStat = fs.lstatSync(resolved);
-    let dirHandle: fs.Dir | null = null;
-    try {
-      dirHandle = fs.opendirSync(resolved);
-      let entry: fs.Dirent | null;
-      while ((entry = dirHandle.readSync()) !== null) {
-        const res = probeCaseInsensitivePair(resolved, entry.name);
-        if (res !== null) {
-          setCaseSensitivityCache(resolved, res, CASE_PROBE_TTL_MS);
-          return res;
+    if (process.platform === 'linux') {
+      // FAT/exFAT, SMB/CIFS and NTFS often expose case-insensitive names.
+      // A missing probe is not evidence that case variants are distinct.
+      const type = Number(fs.statfsSync(resolved).type) >>> 0;
+      fallback = [0x4d44, 0x2011bab0, 0x517b, 0xff534d42, 0xfe534d42, 0x7366746e, 0x5346544e].includes(type);
+    }
+    // Year-only and non-Latin roots are common. Bound both depth and the
+    // amount of synchronous I/O, and never sample an unrelated child mount.
+    const queue = [{ dir: resolved, depth: 0 }];
+    for (let i = 0; i < queue.length; i++) {
+      const { dir, depth } = queue[i];
+      const current = fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (!current?.isDirectory() || current.dev !== rootStat.dev) continue;
+      const handle = fs.opendirSync(dir);
+      try {
+        for (let n = 0; n < 128; n++) {
+          const entry = handle.readSync();
+          if (!entry) break;
+          const res = probeCaseInsensitivePair(dir, entry.name);
+          if (res !== null) {
+            setCaseSensitivityCache(resolved, res, CASE_PROBE_TTL_MS);
+            return res;
+          }
+          if (entry.isDirectory() && depth < 3 && queue.length < 12) {
+            queue.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+          }
         }
+      } finally {
+        try { handle.closeSync(); } catch { debugFallback('folderPrivacy.closeCaseProbe'); }
       }
-    } finally {
-      try { dirHandle?.closeSync(); } catch { debugFallback('folderPrivacy.closeCaseProbe'); }
     }
 
     let cur = resolved;
@@ -112,8 +130,8 @@ export function isCaseInsensitiveDirectory(dirPath: string): boolean {
       cur = parent;
     }
   } catch { /* ignore probe errors */ debugFallback('folderPrivacy.detectCaseSensitivity'); }
-  setCaseSensitivityCache(resolved, defaultValue, CASE_PROBE_FALLBACK_TTL_MS);
-  return defaultValue;
+  setCaseSensitivityCache(resolved, fallback, CASE_PROBE_FALLBACK_TTL_MS);
+  return fallback;
 }
 
 function libraryRootForPrivacy(db: DatabaseSync, libraryId: number): string {
@@ -429,7 +447,7 @@ export function parseFolderPrivacyKey(key: string): { libraryId: number; folderP
   return Number.isInteger(libraryId) && libraryId > 0 ? { libraryId, folderPath: key.slice(sep + 2) } : null;
 }
 
-export function isUnlockedKeyUnderFolder(
+export function isUnlockedKeyAffectedByLock(
   key: string,
   libraryId: number,
   folderPathRaw: string,
@@ -440,6 +458,10 @@ export function isUnlockedKeyUnderFolder(
   return isPathCoveredByRule(parsed.libraryId, parsed.folderPath, {
     libraryId,
     folderPath: folderPathRaw ? normalizeFolderPath(folderPathRaw) : '',
+    caseInsensitive,
+  }) || isPathCoveredByRule(libraryId, folderPathRaw, {
+    libraryId,
+    folderPath: parsed.folderPath,
     caseInsensitive,
   });
 }
@@ -456,7 +478,7 @@ export function remapUnlockedKeysOnRelocate(
   const targetClean = targetFolderPathRaw ? normalizeFolderPath(targetFolderPathRaw) : '';
   if (!sourceClean || unlockedKeys.size === 0) return { keys: new Set(unlockedKeys), changed: false };
   const sourceSegs = sourceClean.split('/');
-  const sourceFolded = caseInsensitive ? privacyCaseFold(sourceClean) : privacyExactPath(sourceClean);
+  const sourceFolded = caseInsensitive ? filesystemCaseFold(sourceClean) : privacyExactPath(sourceClean);
   const next = new Set<string>();
   let changed = false;
 
@@ -466,7 +488,7 @@ export function remapUnlockedKeysOnRelocate(
       next.add(key);
       continue;
     }
-    const keyFolded = caseInsensitive ? privacyCaseFold(parsed.folderPath) : privacyExactPath(parsed.folderPath);
+    const keyFolded = caseInsensitive ? filesystemCaseFold(parsed.folderPath) : privacyExactPath(parsed.folderPath);
     if (keyFolded === sourceFolded) {
       next.add(folderPrivacyKey(targetLibraryId, targetClean));
       changed = true;
@@ -603,12 +625,20 @@ export function isMediaIdLockedForRequest(
   mediaId: number,
   unlockedKeys?: ReadonlySet<string> | readonly string[],
 ): boolean {
+  return Boolean(getMediaPrivacyForRequest(db, mediaId, unlockedKeys)?.blockingLock);
+}
+
+export function getMediaPrivacyForRequest(
+  db: DatabaseSync,
+  mediaId: number,
+  unlockedKeys?: ReadonlySet<string> | readonly string[],
+) {
   const rules = listFolderPrivacyRules(db);
-  if (!rules.some((r) => r.isLocked)) return false;
+  if (!rules.length) return;
   const row = db.prepare('SELECT library_id, folder_path FROM media WHERE id = ?').get(mediaId) as
     | { library_id: number | bigint; folder_path: string }
     | undefined;
-  return Boolean(row && getBlockingLockRule(rules, toNumber(row.library_id), String(row.folder_path ?? ''), unlockedKeys));
+  return row && getFolderPrivacyState(rules, toNumber(row.library_id), String(row.folder_path ?? ''), unlockedKeys);
 }
 
 export function filterUnlockedMediaIds(

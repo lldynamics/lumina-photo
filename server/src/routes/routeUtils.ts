@@ -330,6 +330,7 @@ export async function serveMediaThumbnail(
       if (await diskSpace(opts.cfg).check() === 'blocked') return reply.code(507).send({ error: DISK_MESSAGE });
       verified ??= await resolveVerifiedSource();
       if (!verified) return;
+      const revision = opts.dbForSmUpdate?.prepare('SELECT indexed_file_revision, source_epoch FROM media WHERE id=?').get(opts.id);
       const res = await generateSmallThumbAndHash(
         opts.cfg, opts.id, verified.absPath, verified.info.ext, verified.info.mediaType, verified.info.durationMs,
         { libraryRoot: verified.info.rootPath, checkAccess: opts.checkAccess },
@@ -338,9 +339,11 @@ export async function serveMediaThumbnail(
         ?.prepare(
           `UPDATE media SET thumbhash = ?, phash = COALESCE(?, phash), thumb_ready = 1,
              width = CASE WHEN width <= 0 THEN ? ELSE width END,
-             height = CASE WHEN height <= 0 THEN ? ELSE height END WHERE id = ?`,
+             height = CASE WHEN height <= 0 THEN ? ELSE height END
+           WHERE id = ? AND indexed_file_revision IS ? AND source_epoch IS ? AND rel_path = ? AND library_id = ?`,
         )
-        .run(res.thumbhash, res.phash, res.width, res.height, opts.id);
+        .run(res.thumbhash, res.phash, res.width, res.height, opts.id, revision?.indexed_file_revision ?? null,
+          revision?.source_epoch ?? null, verified.info.relPath, verified.info.libraryId);
       stat = await fsPromises.stat(thumbPath);
     }
   }

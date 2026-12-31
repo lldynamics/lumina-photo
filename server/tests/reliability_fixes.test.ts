@@ -387,6 +387,7 @@ test('watch warnings respect library scope and share responses identify the QR o
   const { createConfig, ensureDataDirs } = await import('../src/config.js');
   const { openDatabase } = await import('../src/db/connection.js');
   const { initSchema } = await import('../src/db/schema.js');
+  const { rootIdentity } = await import('../src/media/libraryRoots.js');
   const { ScanManager } = await import('../src/media/scanner.js');
   const { LanDiscoveryService } = await import('../src/services/lanDiscovery.js');
   const { buildApp } = await import('./fixtures/ownerApp.js');
@@ -396,7 +397,9 @@ test('watch warnings respect library scope and share responses identify the QR o
   const db = openDatabase(cfg.dbPath); initSchema(db);
   for (const name of ['one', 'two']) {
     const dir = path.join(root, name); await fs.mkdir(dir);
-    db.prepare('INSERT INTO libraries(name,root_path,created_at) VALUES(?,?,?)').run(name, dir, 'now');
+    const identity = rootIdentity(dir);
+    assert.ok(identity);
+    db.prepare('INSERT INTO libraries(name,root_path,root_identity,created_at) VALUES(?,?,?,?)').run(name, dir, identity, 'now');
   }
   const scanner = new ScanManager(db, cfg);
   const state = scanner as unknown as { watchWarnings: Map<number, string> };

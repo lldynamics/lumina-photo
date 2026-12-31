@@ -219,7 +219,9 @@ enum LibraryScale: String, CaseIterable, Sendable {
 }
 
 struct Period: Identifiable, Sendable {
-    let id: Date
+    // Relevance and custom-order results can revisit a day in a later run.
+    var id: Int { range.lowerBound }
+    let date: Date
     let range: Range<Int>
 
     static func make(_ rows: [GalleryItem], scale: LibraryScale, calendar: Calendar = .current) -> [Period] {
@@ -229,10 +231,16 @@ struct Period: Identifiable, Sendable {
         var first = 0
         while first < rows.count {
             let date = rows[first].date
-            let start = calendar.dateInterval(of: component, for: date)?.start ?? date
+            let interval = date == .distantPast ? nil : calendar.dateInterval(of: component, for: date)
             var end = first + 1
-            while end < rows.count && rows[end].date >= start { end += 1 }
-            periods.append(Period(id: start, range: first..<end))
+            while end < rows.count {
+                let next = rows[end].date
+                if let interval {
+                    guard next != .distantPast, next >= interval.start, next < interval.end else { break }
+                } else if next != date { break }
+                end += 1
+            }
+            periods.append(Period(date: interval?.start ?? date, range: first..<end))
             first = end
         }
         return periods
@@ -245,7 +253,7 @@ enum LocalSubset: Hashable, Sendable {
     func includes(_ photo: LocalPhoto, calendar: Calendar = .current) -> Bool {
         switch self {
         case .recent: return true
-        case .year(let year): return photo.date != .distantPast && calendar.component(.year, from: photo.date) == year
+        case .year(let year): return photo.date != .distantPast && SearchConditions.gregorian(calendar).component(.year, from: photo.date) == year
         case .videos: return photo.video
         case .live: return photo.live
         case .screenshots: return photo.screenshot
@@ -365,6 +373,7 @@ struct PhotoQuery: Sendable {
         return SearchConditions.normalize(text)
     }
     init(_ input: String, today: Date = Date(), calendar: Calendar = .current) {
+        let calendar = SearchConditions.gregorian(calendar)
         self.calendar = calendar
         var words = [String]()
         for part in Self.phrase(input).split(whereSeparator: \.isWhitespace) {

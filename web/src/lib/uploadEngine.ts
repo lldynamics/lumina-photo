@@ -58,7 +58,7 @@ export interface RunUploadQueueParams {
   tagPaths?: readonly string[];
   autoIndexAi?: boolean;
   signal: AbortSignal;
-  persistReceipts?: boolean;
+  persistReceipts?: boolean | (() => boolean);
   cleanupServerSessionsOnAbort?: boolean;
   shouldCleanupServerSessions?: () => boolean;
   onProgress: (state: UploadProgressState) => void;
@@ -85,6 +85,8 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
     onBatchCommitted,
   } = params;
 
+  const canPersist = () => typeof params.persistReceipts === 'function'
+    ? params.persistReceipts() : params.persistReceipts !== false;
   const organizeByMonth = structureMode === 'by_month';
   const concurrency = uploadConcurrency(typeof navigator === 'undefined' ? undefined : navigator);
   const planned = planUploadItems(files);
@@ -392,18 +394,21 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
       const unitLabel = unit.kind === 'live' ? `${group[0].name}（实况照片）` : group[0].name;
       const unitSessions: string[] = [];
       const itemController = new AbortController();
-      const pause = () => itemController.abort();
-      signal.addEventListener('abort', pause, { once: true });
+      const itemSignal = itemController.signal;
+      let finalizing = false;
+      const abortItem = () => itemController.abort();
+      // A stale UI handler can fire while the server is already committing.
+      const pause = () => { if (!finalizing) abortItem(); };
+      signal.addEventListener('abort', abortItem, { once: true });
       params.onChunkTask?.({ label: unitLabel, pause });
 
       try {
-        const signal = itemController.signal;
         // Hash chunk manifests off-thread with live progress
         const manifests: Array<{ chunkHashes: string[]; fingerprint: string }> = [];
         let hashedBefore = 0;
         for (const file of group) {
-          signal.throwIfAborted();
-          const manifest = await fingerprintUploadOffThread(file, CHUNK_SIZE_BYTES, signal, (doneBytes, fileTotal) => {
+          itemSignal.throwIfAborted();
+          const manifest = await fingerprintUploadOffThread(file, CHUNK_SIZE_BYTES, itemSignal, (doneBytes, fileTotal) => {
             const pctWithin = fileTotal > 0 ? Math.round(((hashedBefore + doneBytes) / Math.max(1, groupBytes)) * 100) : 100;
             emitProgress({
               percent: uploadPct(completedBytesBefore),
@@ -418,7 +423,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           manifests.push(manifest);
           hashedBefore += file.size;
         }
-        signal.throwIfAborted();
+        itemSignal.throwIfAborted();
 
         const receiptKey = RECEIPT_PREFIX + JSON.stringify([
           libraryId,
@@ -430,7 +435,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           tagPaths,
           group.map((file, i) => [sourceKey(file), file.size, file.lastModified, manifests[i].fingerprint]),
         ]);
-        const previous = params.persistReceipts === false ? null : loadUploadReceipt(receiptKey);
+        const previous = canPersist() ? loadUploadReceipt(receiptKey) : null;
         const forget = () => removeUploadReceipt(receiptKey);
         const completeOpts = { albumId, tagPaths, autoIndexAi, holdNameConflicts };
 
@@ -452,14 +457,16 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
 
         if (previous) {
           try {
+            finalizing = true;
             params.onChunkTask?.(null);
-            const done = await api.completeChunkedUpload(previous.sessions[0], previous.sessions[1], previous.operationId, signal, completeOpts);
+            const done = await api.completeChunkedUpload(previous.sessions[0], previous.sessions[1], previous.operationId, itemSignal, completeOpts);
             recordCompletion(done);
             continue;
           } catch (err) {
-            if (signal.aborted || isAbortError(err) || isFatalQueueError(err)) throw err;
+            if (itemSignal.aborted || isAbortError(err) || isFatalQueueError(err)) throw err;
             if (!(err instanceof ApiHttpError) || ![400, 403, 404, 409].includes(err.status)) throw err;
           }
+          finalizing = false;
           params.onChunkTask?.({ label: unitLabel, pause });
         }
 
@@ -468,7 +475,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 
         for (const [i, file] of group.entries()) {
-          signal.throwIfAborted();
+          itemSignal.throwIfAborted();
           const init = await api.initChunkedUpload(
             {
               filename: file.name,
@@ -484,7 +491,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
               chunkSize: CHUNK_SIZE_BYTES,
               chunkHashes: manifests[i].chunkHashes,
             },
-            signal,
+            itemSignal,
           );
           unitSessions.push(init.uploadId);
           activeUploadIds.add(init.uploadId);
@@ -520,11 +527,11 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           };
           emitChunkProgress(true);
 
-          await runPool(missingChunks, concurrency.chunks, signal, async (chunk) => {
+          await runPool(missingChunks, concurrency.chunks, itemSignal, async (chunk, _index, workerSignal) => {
             const chunkBlob = file.slice(chunk.start, chunk.end);
             let lastErr: unknown = null;
             for (let attempt = 0; attempt < 4; attempt++) {
-              signal.throwIfAborted();
+              workerSignal.throwIfAborted();
               try {
                 inFlightChunkBytes.set(chunk.index, 0);
                 await api.uploadChunk(
@@ -535,7 +542,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
                     inFlightChunkBytes.set(chunk.index, Math.min(chunk.size, loaded));
                     emitChunkProgress();
                   },
-                  signal,
+                  workerSignal,
                 );
                 inFlightChunkBytes.delete(chunk.index);
                 fileCommittedBytes += chunk.size;
@@ -545,7 +552,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
               } catch (err) {
                 inFlightChunkBytes.delete(chunk.index);
                 lastErr = err;
-                if (signal.aborted || isAbortError(err) || isFatalQueueError(err) || !isRetryableUploadError(err) || attempt >= 3) {
+                if (workerSignal.aborted || isAbortError(err) || isFatalQueueError(err) || !isRetryableUploadError(err) || attempt >= 3) {
                   break;
                 }
                 emitProgress({
@@ -557,7 +564,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
                   uploadedBytes: completedBytesBefore + fileCommittedBytes,
                   totalBytes: totalBytesToUpload,
                 }, true);
-                await waitForRetry(attempt, signal);
+                await waitForRetry(attempt, workerSignal);
               }
             }
             if (lastErr) throw lastErr;
@@ -566,9 +573,10 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           completedBytesBefore += file.size;
         }
 
-        signal.throwIfAborted();
+        itemSignal.throwIfAborted();
+        finalizing = true;
         params.onChunkTask?.(null);
-        if (params.persistReceipts !== false && !signal.aborted) saveUploadReceipt(receiptKey, { sessions: unitSessions, operationId });
+        if (canPersist() && !itemSignal.aborted) saveUploadReceipt(receiptKey, { sessions: unitSessions, operationId });
         emitProgress(
           {
             percent: uploadPct(completedBytesBefore),
@@ -581,10 +589,11 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
           },
           true,
         );
-        const res = await api.completeChunkedUpload(unitSessions[0], unitSessions[1], operationId, signal, completeOpts);
+        const res = await api.completeChunkedUpload(unitSessions[0], unitSessions[1], operationId, itemSignal, completeOpts);
         recordCompletion(res);
       } catch (err) {
-        if (itemController.signal.aborted && !signal.aborted) {
+        if (itemSignal.aborted && !signal.aborted) {
+          for (const sid of unitSessions) activeUploadIds.delete(sid);
           const deferred = [...group];
           for (const copy of pendingCopies.get(group[0]) ?? []) deferred.push(...copy.files);
           params.onDeferred?.(deferred);
@@ -605,7 +614,7 @@ export async function runUploadQueue(params: RunUploadQueueParams): Promise<Uplo
         // Advance baseline so progress bar stays monotonic for remaining items
         completedBytesBefore = Math.min(totalBytesToUpload, groupStartBytes + groupBytes);
       } finally {
-        signal.removeEventListener('abort', pause);
+        signal.removeEventListener('abort', abortItem);
         params.onChunkTask?.(null);
       }
     }

@@ -34,8 +34,10 @@ export const BackupRestoreModal: React.FC<{
   const act = useAsyncAction('操作失败');
   const fileRef = useRef<HTMLInputElement>(null);
   const running = useRef(false);
-  const localBusy = creating || restoringTarget !== null || act.busy;
-  const busy = localBusy || act.busy || Boolean(backupProgress?.active);
+  const [snapshotBusy, setSnapshotBusy] = useState(false);
+  const backupBusy = creating || restoringTarget !== null || act.busy;
+  const localBusy = backupBusy || snapshotBusy;
+  const busy = localBusy || Boolean(backupProgress?.active);
   const backupWasActive = useRef(false);
 
   const summaryRequest = useRef<AbortController | null>(null);
@@ -170,7 +172,7 @@ export const BackupRestoreModal: React.FC<{
       icon={<div className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center"><DatabaseBackup className="w-5 h-5" /></div>}
     >
       <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
-        <DatabaseSnapshotsSection disabled={busy} />
+        <DatabaseSnapshotsSection disabled={backupBusy || Boolean(backupProgress?.active)} onBusyChange={setSnapshotBusy} />
         {summary && (
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             {statCards.map((c, idx) => (

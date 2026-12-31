@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { finished } from 'node:stream/promises';
 import { test, type TestContext } from 'node:test';
+import { Worker } from 'node:worker_threads';
 import { ZipArchive } from 'archiver';
 import { backupPlan, buildApp } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs } from '../src/config.js';
@@ -17,6 +18,7 @@ import { COMPLETE_QUICK_HASH_MAX_BYTES, computeQuickHash } from '../src/media/ha
 import { rootIdentity } from '../src/media/libraryRoots.js';
 import { ScanManager } from '../src/media/scanner.js';
 import { extractZipEntryToFile } from '../src/routes/backup.js';
+import { getBackupSummary } from '../src/services/backupService.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 import { previewPlans } from '../src/services/previewPlans.js';
 
@@ -108,6 +110,25 @@ async function fixture(t: TestContext) {
   const close = async () => { await closeApp?.(); closeApp = undefined; };
   return { db, cfg, app, library, add, createBackup, restore, close };
 }
+
+test('backup summaries coalesce intervening catalog writes into one follow-up worker', async t => {
+  const {db,cfg,add} = await fixture(t);
+  await add('a.jpg',Buffer.from('photo'));
+  const listeners = t.mock.method(Worker.prototype,'once');
+  const starts = () => listeners.mock.calls.filter(call => call.arguments[0] === 'message').length;
+  const first = getBackupSummary(cfg,db);
+  db.exec('UPDATE media SET rating=3');
+  const second = getBackupSummary(cfg,db);
+  db.exec('UPDATE media SET is_favorite=1');
+  const third = getBackupSummary(cfg,db);
+  const initialStarts = starts();
+  const [,afterRating,afterFavorite] = await Promise.all([first,second,third]);
+  assert.equal(initialStarts,1);
+  assert.equal(afterRating.counts.rated,1);
+  assert.equal(afterFavorite.counts.favorites,1);
+  assert.equal((await getBackupSummary(cfg,db)).counts.favorites,1);
+  assert.equal(starts(),2);
+});
 
 test('confirmation is bound to the archive, online matches and current notes, including repeated uploads', async t => {
   const {db,cfg,app,library,add,createBackup} = await fixture(t);

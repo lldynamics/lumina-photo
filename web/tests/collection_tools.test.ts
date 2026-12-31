@@ -154,6 +154,12 @@ test('adjustments from earlier versions inherit neutral controls and preserve so
   const adjusted = valueFor(entry, 'adjust');
   assert.deepEqual(adjusted, { ...initialAdjustments, ...old });
   const encoded = encodeEntry('adjust', adjusted, photo, 3);
+  assert.deepEqual(JSON.parse(encoded.payload), {
+    ...old, brightness: 0, contrast: 1, saturation: 1, warmth: 0, vertical: 0, horizontal: 0,
+    angle: 0, flipH: false, flipV: false, highlights: 0, shadows: 0, sharpness: 0, vignette: 0,
+  });
+  const free = { ...adjusted, ratio: '自由', cropHeight: 0.65, flipV: true, highlights: 0.25 };
+  assert.deepEqual(JSON.parse(encodeEntry('adjust', free, photo, 3).payload), free);
   assert.deepEqual([encoded.item, encoded.mtime, encoded.bytes, encoded.revision], [7, photo.mtimeMs, photo.fileSize, 3]);
   assert.deepEqual(Object.keys(JSON.parse(encoded.payload)), Object.keys(adjusted).sort());
   assert.throws(() => valueFor(entry, 'wall'), /类型不匹配/);
@@ -249,4 +255,8 @@ test('a first draft sends both indexed identities and overview lists estimated y
   const month = '1984~1988~winter';
   assert.deepEqual(periodFilter(month),{overviewBucket:month});
   assert.deepEqual(overviewTotals([{month,count:1,type:'photo',bytes:8}]).years,['1988','1987','1986','1985','1984']);
+  assert.deepEqual(overviewTotals([
+    { month:'0001~9999~winter',count:1,type:'photo',bytes:8 },
+    { month:'1985-02',count:2,type:'video',bytes:200 },
+  ]).years, ['9999', '1985', '0001']);
 });

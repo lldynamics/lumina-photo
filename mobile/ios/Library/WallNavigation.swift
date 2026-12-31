@@ -41,8 +41,10 @@ extension GalleryStore {
         guard let api, !offline else { return nil }
         do {
             try await Task.sleep(for: .milliseconds(130))
+            guard api.matchesAccess(self.api), !api.session.isLocked, !offline else { return nil }
             let page = GalleryPage(ids: [id], filter: ["allPhotosView":"1"])
-            guard let photo = try await api.items(page).first, !Task.isCancelled, api.session.scope == visibleScope else { return nil }
+            guard let photo = try await api.items(page).first, !Task.isCancelled, !offline,
+                  api.matchesAccess(self.api), !api.session.isLocked else { return nil }
             return GalleryItem(local: nil, remote: photo)
         } catch { return nil }
     }

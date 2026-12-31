@@ -322,6 +322,7 @@ struct NASClient: Sendable {
     }
 
     func revokeDevice(_ id: String) async throws {
+        guard writeBinding != nil else { throw TransferError.changedTarget }
         var req = request("devices/revoke", method: "POST", timeout: 15)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(["id": id])
@@ -418,6 +419,22 @@ struct NASClient: Sendable {
         return output
     }
 
+    // Foreground sessions can refuse every redirect. iOS may redirect a
+    // background PUT without consulting the app. Probe the bound receiver
+    // again using a redirect-refusing session before each such submission.
+    private func shouldUseBackground(_ permitted: Bool) async throws -> Bool {
+        guard permitted, await MainActor.run(body: { UIApplication.shared.applicationState == .background })
+        else { return false }
+        guard let writeBinding else { throw TransferError.changedTarget }
+        let status = try await fetchStatus()
+        try Task.checkCancellation()
+        guard status.boundWritesSupported == true,
+              writeBinding == ReceiverWriteBinding(serverID: status.serverId, targetID: status.targetId) else {
+            throw TransferError.changedTarget
+        }
+        return await MainActor.run { UIApplication.shared.applicationState == .background }
+    }
+
     func upload(_ part: AssetPart, file: URL, useBackground: Bool = false, access: AssetReadCheck? = nil,
                 onProgress: (@Sendable (Int64) -> Void)? = nil) async throws {
         guard writeBinding != nil else { throw TransferError.changedTarget }
@@ -427,12 +444,13 @@ struct NASClient: Sendable {
         var lastErr: Error?
         for attempt in 0..<3 {
             try Task.checkCancellation()
-            try access?.check()
             do {
+                let background = try await shouldUseBackground(useBackground)
+                try access?.check()
                 let (_, response) = try await BackgroundUploadRunner.shared.uploadFile(
                     file,
                     request: r,
-                    useBackground: useBackground
+                    useBackground: background
                 ) { sent, _ in
                     onProgress?(sent)
                 }
@@ -460,9 +478,10 @@ struct NASClient: Sendable {
         r.setValue(digest, forHTTPHeaderField: "X-Chunk-SHA256")
         for attempt in 0...2 {
             try Task.checkCancellation()
-            try access?.check()
             do {
-                let (data, response) = try await BackgroundUploadRunner.shared.uploadFile(chunk, request: r, useBackground: background)
+                let submitInBackground = try await shouldUseBackground(background)
+                try access?.check()
+                let (data, response) = try await BackgroundUploadRunner.shared.uploadFile(chunk, request: r, useBackground: submitInBackground)
                 try validate(response, chunkReply: data)
                 return Int64(length)
             } catch {
@@ -603,8 +622,8 @@ struct NASClient: Sendable {
                                     deviceId: Self.deviceId, deviceName: UIDevice.current.model)
         r.httpBody = try JSONEncoder().encode(body)
         let receipt = try JSONDecoder().decode(CommitReceipt.self, from: await send(r))
-        let expected = try PhotoReleasePlan.receiptID(target: writeBinding.targetID, device: body.deviceId, parts: parts)
-        guard receipt.receiptId == expected else { throw TransferError.wrongReceipt }
+        guard PhotoReleasePlan.accepts(receipt.receiptId, target: writeBinding.targetID, device: body.deviceId,
+                                       parts: parts, owner: pairingOwner) else { throw TransferError.wrongReceipt }
         guard receipt.ingestStatus != "failed" else { throw TransferError.ingestFailed }
         return receipt
     }

@@ -27,6 +27,7 @@ const {rootIdentity} = await src('media/libraryRoots');
 const {ScanManager} = await src('media/scanner');
 const {exiftool} = await src('media/metadata');
 
+process.env.LUMINA_TRANSFER_INBOX_KEY = randomUUID();
 const root = await mkdtemp(join(tmpdir(),'lumina-bridge-check-'));
 const [primary,backup,exportDir,library,dataDir] =
   ['primary','backup','inbox','library','data'].map(dir => join(root,dir));
@@ -63,6 +64,11 @@ try {
   const setup = await manager.receiverSetup(watcher.id);
   assert.equal(setup.state,'matched');
   assert.equal(setup.syntheticOnly,true);
+  const inboxKey = process.env.LUMINA_TRANSFER_INBOX_KEY;
+  try {
+    process.env.LUMINA_TRANSFER_INBOX_KEY = randomUUID();
+    assert.equal((await manager.receiverSetup(watcher.id)).state,'unavailable');
+  } finally { process.env.LUMINA_TRANSFER_INBOX_KEY = inboxKey; }
   const data = await sharp({create:{width:64,height:64,channels:3,background:'blue'}}).jpeg().toBuffer();
   const sha256 = createHash('sha256').update(data).digest('hex');
   const item = {filename:'phone.jpg',deviceId:'iphone-fixture',deviceName:'Fixture',favorite:true,
@@ -90,7 +96,9 @@ try {
   // ACK must not let that item pass fresh automatic-space-release verification.
   await writeFile(join(backup,'objects',sha256),data);
   const proof = () => send('verify',{resources:item.resources});
+  db.prepare('UPDATE media SET full_hash=NULL').run();
   let verdict = await proof();
+  assert.equal(db.prepare('SELECT full_hash FROM media').get().full_hash,sha256);
   assert.equal(verdict.backupVerified,true);
   assert.equal(verdict.catalogVerified,true);
   assert.equal(verdict.cleanupEligible,false,'synthetic fixture never permits deletion');
@@ -173,6 +181,13 @@ try {
   assert.deepEqual(batch.items.map(item=>[item.backupVerified,item.catalogVerified,item.cleanupEligible]),
     [[true,false,false],[true,true,false]]);
   console.log('Verified ordered batch proof preserves purged rejection and current Live Photo success.');
+  await rm(original);
+  const redelivered = await send('items/commit',{...item,albumPaths:[...item.albumPaths,'家庭/新相册']});
+  assert.equal(redelivered.receiptId,second.receiptId);
+  assert.notEqual(redelivered.committedAt,second.committedAt);
+  await expectImported(redelivered);
+  assert.equal((await proof()).catalogVerified,true);
+  console.log('Verified explicit redelivery after the catalog binding was purged.');
 } finally {
   server?.closeAllConnections();
   server?.close();

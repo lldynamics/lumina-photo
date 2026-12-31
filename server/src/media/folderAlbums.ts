@@ -57,6 +57,7 @@ export async function buildFolderAlbumTrees(
   db: DatabaseSync,
   unlocks?: ReadonlySet<string> | (() => ReadonlySet<string>),
   allowedLibraryIds: number[] | null = null,
+  exposeRootPaths = false,
 ): Promise<LibraryFolderTree[]> {
   const selectLibraries = db.prepare('SELECT id, name, root_path FROM libraries ORDER BY created_at ASC, id ASC');
   const allowed = allowedLibraryIds === null ? null : new Set(allowedLibraryIds);
@@ -352,7 +353,7 @@ export async function buildFolderAlbumTrees(
     trees.push({
       libraryId,
       libraryName: lib.name,
-      rootPath,
+      rootPath: exposeRootPaths ? rootPath : '',
       totalCount: totalLibCount,
       directCount: directRootCount,
       children: keptRoots,
@@ -539,7 +540,7 @@ async function hasAnyRealFiles(db: DatabaseSync, root: string, dirPath: string, 
       if (isLuminaInternalHiddenDir(e.name)) {
         // An unregistered master must also survive deleting an otherwise empty folder.
         if (protectRetained || e.name.startsWith('.lumina-transfer-recovery-') ||
-            (e.name.startsWith('.lumina-retained-original-') && !await retainedSnapshot(db, root, full)) ||
+            (isCleanableRetainedDir(e.name) && !await retainedSnapshot(db, root, full)) ||
             (e.name === '.lumina-originals' && (await fsPromises.readdir(full)).length)) return true;
         continue;
       }

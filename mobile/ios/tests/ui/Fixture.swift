@@ -82,7 +82,7 @@ private struct FixtureEntry: View {
         } else if arguments.contains("-RatingTargets") {
             RatingTargetsFixture()
         } else if arguments.contains("-BackupHealth") {
-            TransferView(endpoint: "https://synthetic.invalid/backup")
+            TransferView()
                 .onAppear {
                     let work = TransferAutomation.shared.work
                     work.serverStatus = ServerStatus(ok: true, syntheticOnly: true, backupMounted: false,
@@ -158,6 +158,17 @@ private struct MovieFixture: View {
         registry.playerViewControllerDidStopPictureInPicture(first)
         registry.playerViewControllerDidStopPictureInPicture(first)
         guard released == ["a", "b", "c"], !registry.isActive(for: a) else { return "正常停止收尾异常" }
+        registry.playerViewControllerWillStartPictureInPicture(first)
+        registry.registerCleanup(for: a) { released.append("d") }
+        registry.stopAll()
+        registry.stopAll()
+        registry.playerViewControllerDidStopPictureInPicture(first)
+        guard released == ["a", "b", "c", "d"], !registry.isActive(for: a), first.player == nil else {
+            return "失权后画中画未停止"
+        }
+        registry.bind(b, expires: .distantPast)
+        registry.playerViewControllerWillStartPictureInPicture(next)
+        guard !registry.isActive(for: b), next.player == nil else { return "过期视频启动画中画" }
         return "画中画回调收尾通过"
     }
 
@@ -611,10 +622,16 @@ private struct FixtureWall: View {
         }
         let status = args.contains("-StatusDestinations") || args.contains("-StatusNetworkFailure")
         if status || args.contains("-LiveViewer") || args.contains("-HDRViewer") || args.contains("-NASTriage") || args.contains("-SearchDraft") || args.contains("-TriageResume") || args.contains("-Trip") || args.contains("-TripExcerpt") ||
-            args.contains("-SlowDraft") || args.contains("-EmptyHandoff") {
+            args.contains("-SlowDraft") || args.contains("-EmptyHandoff") || args.contains("-NoTriageCovers") {
             let account = UUID(uuidString: ProcessInfo.processInfo.environment["LUMINA_FIXTURE_SCOPE"]!)!
             GalleryStore.shared.api = GalleryAPI(session: GallerySession(origin: URL(string: "https://synthetic.invalid")!,
                 displayName: "合成图库", cookie: "test=1", proof: "fixture", expires: .distantFuture, scope: account, role: "member"))
+            if args.contains("-NoTriageCovers") {
+                // Use a separate draft scope, no network and no preloaded covers.
+                GalleryStore.shared.offline = true
+                rows = (0..<4).map { Self.fixture($0, date: base) }
+                return
+            }
             if status {
                 GalleryStore.shared.offline = true
                 GalleryStore.shared.remote = (1...256).map(FixtureRequests.photo)

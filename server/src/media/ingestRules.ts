@@ -23,7 +23,7 @@ import {
 } from './folderPrivacy.js';
 import { readReceiverSetup } from './receiverSetup.js';
 import { TRANSFER_QUEUE, TRANSFER_REQUEST_NAME_RE } from './transferIngest.js';
-import { assertNotOverlappingRegisteredLibraries } from './importer.js';
+import { assertNotOverlappingRegisteredLibraries, assertOutsideAppStorage } from './importer.js';
 import { rootAvailable, rootIdentity } from './libraryRoots.js';
 import { isPathWithinAllowedRoots } from './osTrash.js';
 
@@ -187,6 +187,7 @@ export class IngestRules {
     const row = this.getWatcherRow(id);
     if (!row) throw new FolderOperationError('自动收件箱不存在', 404);
     const source = String(row.source_path);
+    assertOutsideAppStorage(source, this.cfg);
     const watcher = this.mapWatcherRow(row);
     const available = watcher.enabled && watcher.isTargetOnline && row.source_identity &&
       isPathWithinAllowedRoots(source, this.cfg.allowedRoots) && rootAvailable(source, String(row.source_identity));
@@ -255,6 +256,7 @@ export class IngestRules {
       );
     }
 
+    assertOutsideAppStorage(canonicalSource, this.cfg);
     assertNotOverlappingRegisteredLibraries(
       this.db,
       canonicalSource,
@@ -344,6 +346,11 @@ export class IngestRules {
       patch.duplicateAction === 'trash' || patch.duplicateAction === 'keep'
         ? patch.duplicateAction
         : (String(existing.duplicate_action) as IngestDuplicateAction);
+    if (this.runningWatchers.has(id) && (targetLibraryId !== toNumber(existing.target_library_id) ||
+        canonicalFolder !== existing.target_folder_path || nextStructure !== existing.structure_mode ||
+        nextDupAction !== existing.duplicate_action)) {
+      throw new FolderOperationError('正在入库或清理，请完成后再修改目标与导入规则', 409);
+    }
     const nextAutoIndexAi =
       patch.autoIndexAi !== undefined
         ? Boolean(patch.autoIndexAi)

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import sharp from 'sharp';
 import { AiManager, type AiManagerOverrides } from '../src/ai/aiManager.js';
+import { ensureFaceThumb } from '../src/ai/peopleService.js';
 import Fastify from 'fastify';
 import { registerAiRoutes } from '../src/routes/ai.js';
 import { setRequestAuth } from '../src/routes/auth.js';
@@ -156,6 +157,163 @@ test('a person named during an async clustering yield keeps the original face', 
   await pending;
   assert.equal(assignment(1),5);
   assert.equal(db.prepare('SELECT name FROM people WHERE id=5').get()?.name,'chosen');
+});
+
+test('reclustering keeps original edit assignments and ignores rating writes while paging', async t => {
+  const { db,add,face,person,assignment } = await setup(t);
+  await add(1); person(5,null);
+  db.exec(`INSERT INTO edit_originals VALUES(1,1,'original','a','b');
+    INSERT INTO edit_geometry VALUES(1,'[]');
+    INSERT INTO edit_face_origins(media_id,face_id,box_x,box_y,box_w,box_h,person_id)
+      VALUES(1,2000,0,0,1,1,5)`);
+  face(1,1,5);
+  for (let i=2; i<=1002; i++) face(i,1,null);
+  const prepare = t.mock.method(db, 'prepare');
+  const centroidCache = createFaceCentroidCache();
+  const pending = clusterFacesAsync(db,{reclusterUnnamed:true,centroidCache});
+  db.exec('UPDATE media SET rating=5, is_favorite=1');
+  const result = await pending;
+  assert.deepEqual(result, {assignedFaces:1001,newPeople:0});
+  assert.equal(assignment(1002),5);
+  assert.equal(centroidCache.centroids.get(5)?.count,1002);
+  const scans = prepare.mock.calls.filter(call =>
+    /^SELECT .*FROM media_faces mf/s.test(call.arguments[0]) && call.arguments[0].includes('ORDER BY mf.confidence DESC, mf.id ASC'));
+  assert.equal(scans.length,1);
+  assert.doesNotMatch(scans[0].arguments[0], /embedding/);
+});
+
+test('AI status never uses stale counts across privacy changes', async t => {
+  const { db,ai,add,face } = await setup(t);
+  await add(1,'private'); face(1,1,null);
+  const counts = () => ai.getStatus(null,{allowStaleMs:4000});
+  assert.equal(counts().facesCount,1);
+  db.exec("INSERT INTO folder_privacy VALUES(1,'private',0,'hash',NULL,'')");
+  assert.equal(counts().facesCount,0);
+  assert.equal(counts().totalPhotos,0);
+});
+
+test('cold similarity lookup cannot put a deleted source back in the vector index', async t => {
+  const { db,ai,add } = await setup(t);
+  await add(1);
+  db.prepare("INSERT INTO media_embeddings VALUES(1,'fixture',2,?,'')").run(serializeFaceEmbedding(new Float32Array([1,0])));
+  const pending = ai.findSimilarByMediaId(1,10,null,undefined,false);
+  db.exec("UPDATE media SET deleted_at='now' WHERE id=1");
+  assert.equal(await pending,null);
+  const state = ai as unknown as { vectorIndex: { getVector(id:number): Float32Array | null } };
+  assert.equal(state.vectorIndex.getVector(1),null);
+});
+
+test('face thumbnails bound simultaneous decodes and never publish an obsolete crop', async t => {
+  const { db,cfg,add,face } = await setup(t);
+  const { file } = await add(1);
+  let active = 0, peak = 0;
+  const inflight = new Map<number, Promise<string | null>>();
+  const jobs = Array.from({length:10}, (_,i) => {
+    face(i+1,1,null);
+    return ensureFaceThumb(db,cfg.facesCacheDir,inflight,async row => {
+      assert.equal(row.id,1);
+      peak = Math.max(peak,++active);
+      await new Promise(resolve => setImmediate(resolve));
+      if (!i) db.exec('UPDATE media_faces SET box_x=0.5 WHERE id=1');
+      return { filePath:file, cleanup:async () => { active--; } };
+    },i+1);
+  });
+  const results = await Promise.all(jobs);
+  assert.equal(peak,4);
+  assert.equal(results[0],null);
+  assert.equal(results.filter(Boolean).length,9);
+  assert.equal((await readdir(cfg.facesCacheDir)).includes('1.webp'),false);
+});
+
+test('maintenance cancels task-specific model loads and resumes manual indexing as manual', {timeout:5000}, async t => {
+  const loading = Promise.withResolvers<void>();
+  const attempts: AbortSignal[] = [];
+  const { ai,add } = await setup(t, {clipEngine:{
+    modelId:'fixture', isLoaded:()=>true, dispose:async()=>{}, embedText:async()=>new Float32Array([1,0]),
+    embedImage:async (_file,_progress,signal) => {
+      assert.ok(signal);
+      attempts.push(signal);
+      if (attempts.length > 1) return new Float32Array([1,0]);
+      loading.resolve();
+      return new Promise<never>((_,reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+    },
+  }});
+  await add(1);
+  const starts = t.mock.method(ai,'startTask');
+  await ai.startTask('clip');
+  await loading.promise;
+  await ai.withTasksPaused(async () => { assert.equal(attempts[0].aborted,true); });
+  await waitForTask(ai,'clip');
+  assert.equal(starts.mock.calls[1].arguments[1]?.automatic,false);
+  assert.equal(attempts.length,2);
+  assert.equal(attempts[1].aborted,false);
+});
+
+test('a cancelled queued embedding leaves the independent model download running', {timeout:5000}, async t => {
+  const { cfg } = await setup(t);
+  const engine = new Siglip2Engine(cfg);
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const channel = engine as unknown as { ensureChannelLoaded: (kind: string) => Promise<void> };
+  channel.ensureChannelLoaded = async kind => {
+    calls.push(kind);
+    entered.resolve();
+    await gate.promise;
+  };
+  const download = engine.prefetch();
+  await entered.promise;
+  const controller = new AbortController();
+  try {
+    const pending = engine.embedImage('must-never-be-opened', undefined, controller.signal);
+    controller.abort();
+    await assert.rejects(pending, { name:'AbortError' });
+    assert.deepEqual(calls,['vision']);
+  } finally {
+    gate.resolve();
+    await download;
+    await engine.dispose();
+  }
+  assert.deepEqual(calls,['vision','text']);
+});
+
+test('user pause during cancellation of a maintenance drain prevents a stale restart', {timeout:5000}, async t => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const { ai, add } = await setup(t, {faceEngine:{
+    isLoaded:()=>true, dispose:async()=>{},
+    detectFaces:async () => { entered.resolve(); await release.promise; return []; },
+  }});
+  await add(1);
+  const starts = t.mock.method(ai,'startTask');
+  await ai.startTask('face');
+  await entered.promise;
+  const controller = new AbortController();
+  const drain = ai.withTasksPaused(async () => assert.fail('cancelled maintenance ran'), controller.signal);
+  controller.abort();
+  try { await assert.rejects(drain, { name:'AbortError' }); }
+  finally {
+    const pause = ai.stopTask('face');
+    release.resolve();
+    await pause;
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(starts.mock.calls.length,1);
+});
+
+test('serial AI indexing retires OCR and face workers before the next engine runs', async t => {
+  const events: string[] = [];
+  const { ai,db,add } = await setup(t, {
+    ocrEngine:{isLoaded:()=>true,extractText:async()=>{ events.push('ocr'); return 'text'; },dispose:async()=>{events.push('ocr-end');}},
+    faceEngine:{isLoaded:()=>true,detectFaces:async()=>{events.push('face');return [];},dispose:async()=>{events.push('face-end');}},
+    clipEngine:{modelId:'fixture',isLoaded:()=>true,dispose:async()=>{},embedText:async()=>new Float32Array([1,0]),
+      embedImage:async()=>{events.push('clip');return new Float32Array([1,0]);}},
+  });
+  await add(1);
+  db.exec('UPDATE media SET is_screenshot=1');
+  await ai.startTask('all');
+  await waitForTask(ai,'clip');
+  assert.deepEqual(events,['ocr','ocr-end','face','face-end','clip']);
 });
 
 test('semantic queries do not cancel a scheduled quiet-hours run', async t => {
@@ -444,6 +602,16 @@ test('face runtime can be retired and recreated with an independent WASM heap', 
   await sharp({create:{width:100,height:100,channels:3,background:'blue'}}).png().toFile(file);
   const engine = new HumanWasmFaceEngine();
   t.after(() => engine.dispose());
+  const damaged = path.join(cfg.tmpDir,'damaged.bmp');
+  await writeFile(damaged,'not a valid image');
+  await assert.rejects(engine.detectFaces(damaged));
+  assert.equal(engine.isLoaded(),true);
+  const state = engine as unknown as {worker: import('node:worker_threads').Worker};
+  const started = state.worker;
+  assert.deepEqual(await engine.detectFaces(file), []);
+  assert.equal(state.worker,started);
+  await started.terminate();
+  assert.equal(engine.isLoaded(),false);
   for (let i = 0; i < 2; i++) {
     assert.deepEqual(await engine.detectFaces(file), []);
     await engine.dispose();

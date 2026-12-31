@@ -56,6 +56,18 @@ actor OriginalStorage {
 
 struct PreviewStorage: View {
     @Environment(GalleryStore.self) private var store
+    var body: some View {
+        if let api = store.api, !api.session.isLocked, let cache = store.cache {
+            ScopedPreviewStorage(cache: cache, scope: api.session.scope)
+                .id(ObjectIdentifier(cache))
+        }
+    }
+}
+
+private struct ScopedPreviewStorage: View {
+    @Environment(GalleryStore.self) private var store
+    let cache: GalleryCache
+    let scope: UUID
     @State private var size: Int64?
     @State private var confirming = false
     @State private var notice: String?
@@ -69,28 +81,58 @@ struct PreviewStorage: View {
         } header: { Text("本机缓存") } footer: {
             Text("只移除当前 NAS 的预览图。离线相册、下载的原件和照片分析记录都会保留。")
         }
-        .task(id: store.visibleScope) { await read() }
+        .task { await read() }
         .confirmationDialog("清理后需要联网重新加载预览。", isPresented: $confirming, titleVisibility: .visible) {
             Button("清理预览", role: .destructive) { Task { await read(clear: true) } }
         }
     }
+    private var current: Bool {
+        !Task.isCancelled && scope == store.visibleScope && store.cache === cache && store.api?.session.isLocked == false
+    }
     private func read(clear: Bool = false) async {
-        guard let cache = store.cache else { return }
+        guard current, !busy else { return }
         busy = true
         defer { busy = false }
         do {
             if clear {
                 let removed = try await cache.previews(clear: true)
+                guard current else { return }
                 notice = "已清理 \(formatted(removed)) 预览图"
             }
-            size = try await cache.previews()
-        } catch { notice = "缓存操作失败，请重试。"; size = try? await cache.previews() }
+            let bytes = try await cache.previews()
+            guard current else { return }
+            size = bytes
+        } catch {
+            guard current else { return }
+            notice = "缓存操作失败，请重试。"
+            let bytes = try? await cache.previews()
+            guard current else { return }
+            size = bytes
+        }
     }
 }
 
 struct StorageLedger: View {
     @Environment(GalleryStore.self) private var store
     let nas: Bool
+    var body: some View {
+        StorageLedgerDetails(nas: nas).id(nas ? store.api?.unlockEpoch : nil)
+    }
+}
+
+private struct StorageLedgerDetails: View {
+    @Environment(GalleryStore.self) private var store
+    let nas: Bool
+    @State private var requestID = UUID()
+    private struct LoadKey: Equatable {
+        let session: GallerySession?
+        let threshold: Int64
+        let revision, insights: Int
+    }
+    private var loadKey: LoadKey {
+        LoadKey(session: nas ? store.api?.session : nil, threshold: threshold,
+                revision: store.revision, insights: store.insights.revision)
+    }
     @State private var report = LibraryReport()
     @State private var threshold: Int64 = 500_000_000
     @State private var large: AlbumLink?
@@ -175,37 +217,45 @@ struct StorageLedger: View {
                 }
             } header: { Text("月份与类型") }
         }.navigationTitle("空间明细")
-        .task(id: "\(threshold)-\(store.revision)-\(store.insights.revision)") { await load() }
+        .task(id: loadKey) { await load() }
         .refreshable { await load() }
     }
     private func load() async {
+        let token = UUID(), request = loadKey
+        requestID = token
+        let requestAPI = nas ? store.api : nil
+        func current() -> Bool {
+            guard !Task.isCancelled, token == requestID, request == loadKey else { return false }
+            guard let requestAPI else { return !nas || store.api == nil }
+            return requestAPI.matchesAccess(store.api)
+        }
         loading = true
         issue = nil
         large = nil
-        defer { if !Task.isCancelled { loading = false } }
+        report = LibraryReport()
+        defer { if current() { loading = false } }
         do {
             let summary: LibraryReport
             if nas {
-                guard let api = store.api else { throw GalleryError.login }
+                guard let api = requestAPI, !api.session.isLocked else { throw GalleryError.login }
                 let filter = ["type": "video", "minFileSizeBytes": String(threshold)]
                 let videos = try await api.selection(filter)
-                try Task.checkCancellation()
-                large = AlbumLink(id: "large.\(threshold)", title: "超大视频", count: videos.ids.count, symbol: "video", filter: filter)
+                guard current() else { return }
                 summary = try await api.get("mobile/overview")
+                guard current() else { return }
+                large = AlbumLink(id: "large.\(threshold)", title: "超大视频", count: videos.ids.count, symbol: "video", filter: filter)
             } else {
                 summary = try await OriginalStorage.shared.report(store.local, index: store.insights.records, threshold: threshold)
-                try Task.checkCancellation()
+                guard current() else { return }
                 let ids = summary.largeVideoIDs ?? []
                 large = AlbumLink(id: "phone.large.\(threshold)", title: "超大视频", count: ids.count, symbol: "video", members: ids)
             }
-            try Task.checkCancellation()
             report = summary
         } catch {
-            if !Task.isCancelled {
-                report = LibraryReport()
-                issue = error.localizedDescription
-                if nas, let scope = store.visibleScope { await store.handle(error, scope: scope) }
-            }
+            guard current() else { return }
+            report = LibraryReport()
+            issue = error.localizedDescription
+            if let scope = requestAPI?.session.scope { await store.handle(error, scope: scope) }
         }
     }
 }

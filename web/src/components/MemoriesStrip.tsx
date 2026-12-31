@@ -1,3 +1,4 @@
+import { useSessionProofVersion } from '../hooks/useSessionProofVersion';
 import { debugFallback } from '../lib/debug';
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronLeft, ChevronRight, Sparkles } from 'lucide-react';
@@ -10,6 +11,7 @@ import { useCachedSmallThumb } from './timeline/MediaTile';
 const COLLAPSE_KEY = 'lumina.memories.collapsed.v1';
 
 const MemoryCoverImg: React.FC<{ cover: MediaItem; year: number }> = React.memo(({ cover, year }) => {
+  useSessionProofVersion();
   const { cachedBlobUrl } = useCachedSmallThumb(cover.id, true, cover.mtimeMs);
   const src = cachedBlobUrl ?? mediaThumbSmUrl(cover.id, undefined, cover.mtimeMs);
   return (

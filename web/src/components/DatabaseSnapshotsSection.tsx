@@ -36,7 +36,9 @@ function SnapshotReview({ item, last, cancel, confirm }: {
   );
 }
 
-export const DatabaseSnapshotsSection: React.FC<{ disabled?: boolean }> = ({ disabled }) => {
+export const DatabaseSnapshotsSection: React.FC<{
+  disabled?: boolean; onBusyChange?: (busy: boolean) => void;
+}> = ({ disabled, onBusyChange }) => {
   const [data, setData] = useState<DatabaseSnapshotResponse | null>(null);
   const [operation, setOperation] = useState<string | null>('刷新');
   const [review, setReview] = useState<Review | null>(null);
@@ -47,6 +49,12 @@ export const DatabaseSnapshotsSection: React.FC<{ disabled?: boolean }> = ({ dis
   const items = data?.items ?? [];
   const checking = data?.health?.running;
   const busy = Boolean(disabled || operation || checking);
+  const changingSnapshot = Boolean(operation && operation !== '刷新');
+  React.useLayoutEffect(() => {
+    if (!changingSnapshot) return;
+    onBusyChange?.(true);
+    return () => onBusyChange?.(false);
+  }, [changingSnapshot, onBusyChange]);
 
   const run = useCallback(async (label: string, action?: () => Promise<string>, signal?: AbortSignal) => {
     if (active.current) return;
@@ -120,7 +128,7 @@ export const DatabaseSnapshotsSection: React.FC<{ disabled?: boolean }> = ({ dis
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-semibold">完整数据库快照 ({items.length})</h3>
         <div className="flex flex-wrap gap-1.5">
-          <button type="button" className={smallButton} disabled={!!operation} onClick={() => void run('刷新')}>
+          <button type="button" className={smallButton} disabled={!!operation || disabled} onClick={() => void run('刷新')}>
             <RefreshCw className={'size-3.5 ' + (operation === '刷新' ? 'animate-spin' : '')} />刷新
           </button>
           <button type="button" className={smallButton} disabled={busy || !items.length} onClick={() => void run('核验', async () => {

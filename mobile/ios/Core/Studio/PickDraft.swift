@@ -33,8 +33,9 @@ struct PickReference: Codable, Sendable, Equatable {
 
     /// A limited Photos selection can change while authorization stays “limited”.
     /// Don't close a review when an unrelated photo arrives in the library.
-    static func lostAccess(to items: [GalleryItem], in available: [LocalPhoto]) -> Bool {
+    static func lostAccess(to items: [GalleryItem], in available: [LocalPhoto], excluding removed: Set<String> = []) -> Bool {
         var ids = Set(items.compactMap { $0.local?.id })
+        ids.subtract(removed)
         guard !ids.isEmpty else { return false }
         for photo in available {
             ids.remove(photo.id)

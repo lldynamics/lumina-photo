@@ -94,6 +94,20 @@ describe('Originals, curation, shares and paging', () => {
     return { id: user.id, cookie: res.cookies.map(c => c.name + '=' + c.value).join('; ') };
   }
 
+  it('redacts unattributed scan counters and messages after a restricted session connects', async () => {
+    const dir = path.join(root, 'permitted');
+    await photo(path.join(dir, 'public.jpg'));
+    const { cookie } = await loginMember('limited-scan', [await register(dir)]);
+    const previous = scanner.getState();
+    scanner.getState = () => ({ ...previous, status: 'idle', libraryId: null, libraryName: null,
+      currentFile: null, scannedFiles: 35, removedFiles: 15, message: 'private scan summary' });
+    const { scan } = (await app.inject({ url: '/api/system/info', headers: { cookie } })).json();
+    assert.equal(scan.scannedFiles, 0);
+    assert.equal(scan.removedFiles, 0);
+    assert.equal(scan.message, undefined);
+    assert.equal((await app.inject('/api/system/info')).json().scan.scannedFiles, 35);
+  });
+
   it('keeps an estimated capture period, scan day and original file timestamp independent', async () => {
     const dir = path.join(root,'history'), file = path.join(dir,'print.jpg');
     await photo(file);
@@ -364,6 +378,8 @@ describe('Originals, curation, shares and paging', () => {
     const restored = await post('/api/backup/restore',{filename:backup.filename,confirm:true});
     assert.equal(restored.restoredMediaMeta,2);
     assert.equal(db.prepare('SELECT notes FROM media WHERE id=?').get(media(lib,'event.mov'))?.notes,'separate movie');
+    const indexed = db.prepare('SELECT indexed_file_key,indexed_file_revision FROM media WHERE id=?').get(media(lib,'event.mov'));
+    assert.ok(indexed?.indexed_file_key && indexed.indexed_file_revision);
     assert.equal(db.prepare('SELECT live_split FROM media WHERE id=?').get(media(lib,'event.jpg'))?.live_split,1);
   });
 
@@ -629,7 +645,7 @@ describe('Originals, curation, shares and paging', () => {
     db.prepare('VACUUM INTO ?').run(source);
     const legacy = openDatabase(source);
     dropCatalogArtifacts(legacy);
-    legacy.exec(`DROP TRIGGER set_library_stable; DROP INDEX idx_library_stable;
+    legacy.exec(`DROP TRIGGER set_library_stable; DROP INDEX idx_library_stable; DROP INDEX idx_media_reconnect;
       ALTER TABLE libraries DROP COLUMN stable_id; ALTER TABLE libraries DROP COLUMN root_identity;
       ALTER TABLE media DROP COLUMN missing_since; ALTER TABLE shares DROP COLUMN creator_user_id`);
     for (const table of ['albums','smart_albums']) {
@@ -1422,6 +1438,25 @@ describe('Originals, curation, shares and paging', () => {
     assert.equal((await restore([id])).statusCode,200);
     assert.equal(db.prepare('SELECT deleted_at FROM media WHERE id=?').get(id)!.deleted_at,null);
     assert.equal(db.prepare('SELECT 1 FROM purge_receipts WHERE media_id=?').get(id),undefined);
+  });
+
+  it('returns per-item issues for a checked restore without relaxing version checks', async () => {
+    const dir = path.join(root, 'mixed');
+    await photo(path.join(dir, 'ok.jpg'));
+    await photo(path.join(dir, 'missing.jpg'), 'blue');
+    const lib = await register(dir);
+    const mediaIds = [media(lib, 'ok.jpg'), media(lib, 'missing.jpg')];
+    await post('/api/media/batch', { action: 'trash', mediaIds });
+    const { items } = (await app.inject('/api/timeline/items?trashed=1&contentKey=1&ids=' + mediaIds.join(','))).json();
+    await fs.unlink(path.join(dir, 'missing.jpg'));
+    const restore = (expected: unknown[]) => app.inject({ method: 'POST', url: '/api/media/batch',
+      payload: { action: 'restoreChecked', mediaIds, expected } });
+    assert.equal((await restore([items[0], { ...items[1], deletedAt: 'stale' }])).statusCode, 409);
+    assert.equal(db.prepare('SELECT count(*) n FROM media WHERE deleted_at IS NOT NULL').get()?.n, 2);
+    const partial = await restore(items);
+    assert.equal(partial.statusCode, 200, partial.body);
+    assert.deepEqual(partial.json().restoredIds, [mediaIds[0]]);
+    assert.deepEqual(partial.json().restoreIssues, [{ mediaId: mediaIds[1], reason: 'missing' }]);
   });
 
   it('restores only available items, preserving the trash records for missing originals and offline disks', async () => {

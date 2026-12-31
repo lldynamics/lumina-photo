@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { AiManager } from '../src/ai/aiManager.js';
@@ -15,7 +15,7 @@ import { buildApp, extractCookieHeader } from './fixtures/ownerApp.js';
 import { createConfig, ensureDataDirs, type AppConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
-import { acquireActiveStagingPath } from '../src/media/fileTransfer.js';
+import { acquireActiveStagingPath, isPathActiveInTransfer } from '../src/media/fileTransfer.js';
 import { isCaseInsensitiveDirectory } from '../src/media/folderPrivacy.js';
 import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
@@ -172,6 +172,24 @@ describe('Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio & Live Ph
       },
     });
     assert.equal(lockRes.statusCode, 200);
+
+    const unlock = await app.inject({
+      method: 'POST', url: '/api/folder-privacy/unlock',
+      payload: { libraryId: lib1Id, folderPath: 'SecretCase', passcode: 'case9999' },
+    });
+    assert.equal(unlock.statusCode, 200);
+    const cookie = extractCookieHeader(unlock.headers, 'lumina_folder_unlocks');
+    const vault = db.prepare("SELECT id FROM media WHERE filename='vault.jpg'").get()!.id;
+    const beach = db.prepare("SELECT id FROM media WHERE filename='beach.jpg'").get()!.id;
+    const etag = (await app.inject(`/api/media/${beach}/thumb/lg`)).headers.etag;
+    assert.ok(etag);
+    for (const url of [`/api/media/${vault}/original`, `/api/media/${vault}/thumb/sm`, `/api/media/${beach}/thumb/lg`,
+      `/api/timeline/skeleton?libraryId=${lib1Id}&folderPath=SecretCase`]) {
+      const privateResponse: LightMyRequestResponse = await app.inject({ url, headers: { cookie, 'if-none-match': String(etag) } });
+      assert.equal(privateResponse.statusCode, 200, url);
+      assert.equal(privateResponse.headers['cache-control'], 'private, no-store', url);
+      assert.equal(privateResponse.headers.etag, undefined, url);
+    }
 
     if (isCaseInsensitiveDirectory(lib1Dir)) {
       // Lowercase alias 'secretcase' must NOT bypass folder lock on rename, create, or import!
@@ -791,6 +809,7 @@ describe('Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio & Live Ph
     };
     seedDerivedData();
 
+    assert.equal((await app.inject(`/api/media/${quadId}`)).json().checkedPhotoEdits, true);
     // Apply transform: rotate 90° CW -> Red quadrant moves to Top-Right [0.5..1, 0..0.5];
     // then flipH: true -> Red quadrant mirrors to Top-Left [0..0.5, 0..0.5];
     // then crop Top-Left [0..0.5, 0..0.5] of post-rotated 200x400 -> 100x200 pure RED!
@@ -806,6 +825,19 @@ describe('Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio & Live Ph
     });
     assert.equal(edit1.statusCode, 200);
     const editedMedia1 = edit1.json().media;
+    assert.match(editedMedia1.sourceVersion, /^[a-f0-9]{64}$/);
+    assert.match(editedMedia1.contentKey, /^[a-f0-9]{64}$/);
+    for (const [action, payload] of [
+      ['transform', { flipV: true, saveMode: 'replace' }],
+      ['transform', { flipV: true, saveMode: 'copy' }],
+      ['revert-original', {}],
+    ] as const) {
+      const stale = await app.inject({
+        method: 'POST', url: `/api/media/${quadId}/${action}`,
+        payload: { ...payload, expectedSourceVersion: '0'.repeat(64) },
+      });
+      assert.equal(stale.statusCode, 409, action);
+    }
     assert.equal(editedMedia1.width, 100);
     assert.equal(editedMedia1.height, 200);
     assert.equal(editedMedia1.hasOriginalBackup, true);
@@ -841,21 +873,26 @@ describe('Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio & Live Ph
       method: 'POST',
       url: `/api/media/${quadId}/transform`,
       payload: {
+        expectedSourceVersion: editedMedia1.sourceVersion,
         flipV: true,
         saveMode: 'replace',
       },
     });
     assert.equal(edit2.statusCode, 200);
     assert.equal(edit2.json().media.hasOriginalBackup, true);
+    assert.notEqual(edit2.json().media.sourceVersion, editedMedia1.sourceVersion);
 
     // Revert to original -> restores exact initial 400x200 file byte-for-byte!
     seedDerivedData();
     const revertRes = await app.inject({
       method: 'POST',
       url: `/api/media/${quadId}/revert-original`,
+      payload: { expectedSourceVersion: edit2.json().media.sourceVersion },
     });
     assert.equal(revertRes.statusCode, 200);
     const revertedMedia = revertRes.json().media;
+    assert.match(revertedMedia.sourceVersion, /^[a-f0-9]{64}$/);
+    assert.notEqual(revertedMedia.sourceVersion, edit2.json().media.sourceVersion);
     assert.equal(revertedMedia.width, 400);
     assert.equal(revertedMedia.height, 200);
     assert.equal(revertedMedia.hasOriginalBackup, false);
@@ -874,7 +911,7 @@ describe('Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio & Live Ph
     );
   });
 
-  it('supports Live Photo paired .zip bundle export, save-as-copy editing, ?download=1/?transcode=1 live video, and RFC 9110 oversized Range clamping', async () => {
+  it('supports Live Photo paired .zip bundle export, save-as-copy editing, ?download=1/?transcode=1 live video, and RFC 9110 oversized Range clamping', async t => {
     const liveDir = path.join(lib1Dir, 'LiveAlbum');
     await fsPromises.mkdir(liveDir, { recursive: true });
 
@@ -927,6 +964,22 @@ describe('Hardening, Case-Insensitive Privacy, Crop/Flip/Revert Studio & Live Ph
       ).statusCode,
       409,
     );
+
+    const suppress = scanner.withWatchSuppressed.bind(scanner);
+    const guard = t.mock.method(scanner, 'withWatchSuppressed', async (ids: number[], fn: () => Promise<unknown>) => {
+      assert.equal(isPathActiveInTransfer(liveDir), true);
+      db.prepare("INSERT INTO folder_privacy(library_id,folder_path,lock_passcode_hash,updated_at) VALUES(?,'LiveAlbum','test','now')").run(lib1Id);
+      try { return await suppress(ids, fn); }
+      finally { db.prepare("DELETE FROM folder_privacy WHERE library_id=? AND folder_path='LiveAlbum'").run(lib1Id); }
+    }, { times: 1 });
+    const lockedCopy = await app.inject({
+      method: 'POST', url: `/api/media/${liveId}/transform`,
+      payload: { flipH: true, saveMode: 'copy' },
+    });
+    assert.equal(guard.mock.callCount(), 1);
+    assert.equal(lockedCopy.statusCode, 403);
+    assert.equal(isPathActiveInTransfer(liveDir), false);
+    assert.equal(fs.existsSync(path.join(liveDir, 'IMG_8888_edited.jpg')), false);
 
     const copyEdit = await app.inject({
       method: 'POST',

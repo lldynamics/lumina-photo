@@ -122,29 +122,35 @@ try {
   $script:line = $server.StandardOutput.ReadLineAsync()
   $timer.Interval = 200
   $timer.Add_Tick({
-    # Drain stdout on the UI thread without blocking the message loop or using
-    # a background PowerShell runspace for .NET process events.
-    while ($null -ne $script:line -and $script:line.IsCompleted) {
-      $message = $script:line.GetAwaiter().GetResult()
-      if ($null -eq $message) { $script:line = $null; break }
-      $script:line = $server.StandardOutput.ReadLineAsync()
-      try { Update-TrayStatus (ConvertFrom-Json -InputObject $message) }
-      catch { Write-Warning "Invalid Lumina state message. $_" }
-    }
-    if ($server.HasExited) {
-      $timer.Stop()
-      if ($server.ExitCode -ne 0) {
-        [System.Windows.Forms.MessageBox]::Show("相册服务已退出，退出码 $($server.ExitCode)。", "Lumina Photo") | Out-Null
+    $timer.Stop()
+    $exiting = $false
+    try {
+      # Drain stdout on the UI thread without blocking the message loop or using
+      # a background PowerShell runspace for .NET process events.
+      while ($null -ne $script:line -and $script:line.IsCompleted) {
+        $message = $script:line.GetAwaiter().GetResult()
+        if ($null -eq $message) { $script:line = $null; break }
+        $script:line = $server.StandardOutput.ReadLineAsync()
+        try { Update-TrayStatus (ConvertFrom-Json -InputObject $message) }
+        catch { Write-Warning "Invalid Lumina state message. $_" }
       }
-      [System.Windows.Forms.Application]::Exit()
-    } elseif ($null -ne $script:stopDeadline -and [DateTime]::UtcNow -ge $script:stopDeadline) {
-      $script:stopDeadline = $null
-      try { Stop-LuminaTree $server }
-      catch {
-        $menu.Enabled = $true
-        foreach ($item in $menu.Items) { $item.Enabled = $item -eq $quitItem }
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Lumina Photo") | Out-Null
+      if ($server.HasExited) {
+        $exiting = $true
+        if ($server.ExitCode -ne 0) {
+          [System.Windows.Forms.MessageBox]::Show("相册服务已退出，退出码 $($server.ExitCode)。", "Lumina Photo") | Out-Null
+        }
+        [System.Windows.Forms.Application]::Exit()
+      } elseif ($null -ne $script:stopDeadline -and [DateTime]::UtcNow -ge $script:stopDeadline) {
+        $script:stopDeadline = $null
+        try { Stop-LuminaTree $server }
+        catch {
+          $menu.Enabled = $true
+          foreach ($item in $menu.Items) { $item.Enabled = $item -eq $quitItem }
+          [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Lumina Photo") | Out-Null
+        }
       }
+    } finally {
+      if (-not $exiting) { $timer.Start() }
     }
   })
   $tray.Visible = $true

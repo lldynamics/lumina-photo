@@ -31,10 +31,14 @@ final class ResourceStream: @unchecked Sendable {
         do {
             if let file, let url {
                 if size + bytes.count >= nextCapacityCheck {
-                    let values = try url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+                    // NSURL caches resource values per instance. Check a fresh
+                    // file URL each time and reserve through the next probe.
+                    let current = URL(fileURLWithPath: url.path)
+                    let values = try current.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
                     let free = values.volumeAvailableCapacityForImportantUsage ?? values.volumeAvailableCapacity.map(Int64.init)
-                    guard let free, free > Int64(512 * 1024 * 1024 + bytes.count) else { throw TransferError.localStorage }
-                    nextCapacityCheck = size + bytes.count + 4 * 1024 * 1024
+                    let interval = 4 * 1024 * 1024
+                    guard let free, free > Int64(512 * 1024 * 1024 + bytes.count + interval) else { throw TransferError.localStorage }
+                    nextCapacityCheck = size + bytes.count + interval
                 }
                 try file.write(contentsOf: bytes)
             }
@@ -46,9 +50,10 @@ final class ResourceStream: @unchecked Sendable {
         }
     }
 
-    @MainActor
+    // Keep PhotoKit resources on their caller's executor. The gallery matcher
+    // hashes on a utility task, while share/export views can stay on MainActor.
     func read(_ resource: PHAssetResource, options: PHAssetResourceRequestOptions, destination: URL?,
-              role: String, filename: String) async throws -> AssetPart {
+              role: String, filename: String, isolation: isolated (any Actor)? = #isolation) async throws -> AssetPart {
         let handle: FileHandle?
         if let destination {
             guard FileManager.default.createFile(atPath: destination.path, contents: nil) else { throw TransferError.localStorage }
@@ -262,16 +267,6 @@ extension UploadModel {
         } catch { message = error.localizedDescription }
     }
 
-    func discard(_ id: String) {
-        guard !preparingQueue, workers[id] == nil, let index = queue.position(of: id) else { return }
-        do {
-            try store.finish(id, endpoint: queueEndpoint, record: nil)
-            queue.discard(at: index)
-            updateFailures()
-            if queue.isEmpty { paused = false }
-        } catch { message = error.localizedDescription }
-    }
-
     var width: Int {
         let thermal = ProcessInfo.processInfo.thermalState
         if thermal == .critical { return 0 }
@@ -314,6 +309,7 @@ extension UploadModel {
                    try store.cached(id, scope: scopeKey)
                }).value, let stamp,
                cached.modificationTime == stamp, cached.receipt.scope == scope.key,
+               cached.isFromPairing(client.pairingOwner),
                let (_, currentPlan) = try? Self.supportedResources(asset, requireExactCleanupPolicy: false),
                cached.receipt.matchesResourceRoles(currentPlan.entries.map(\.role)) {
                 var changed = false
@@ -341,6 +337,8 @@ extension UploadModel {
                         try validateCommit(receipt, count: parts.count, scope: scope, status: status)
                         cached.receipt.receiptId = receipt.receiptId
                         cached.receipt.ingestStatus = receipt.ingestStatus
+                        cached.receipt.releaseProofAt = nil
+                        cached.receipt.serverEligible = false
                         cached.albumPaths = paths
                         cached.favorite = asset.isFavorite
                         changed = true
@@ -409,6 +407,7 @@ extension UploadModel {
                 throw TransferError.unsupported
             }
             try access.check()
+            var proofStarted = Date()
             let before = try await hub.check(parts)
             var uploaded = false
             for (index, resource) in stage.items.enumerated() where !before.items[index].present {
@@ -431,6 +430,7 @@ extension UploadModel {
                     }
                 }
             }
+            if !before.complete { proofStarted = Date() }
             let verified = before.complete ? before : try await hub.check(parts)
             guard verified.complete && verified.items.allSatisfy(\.present) else { throw TransferError.wrongReceipt }
             try Task.checkCancellation()
@@ -442,17 +442,24 @@ extension UploadModel {
             galleryChanges.remoteChanged = true
             try validateCommit(commit, count: parts.count, scope: scope, status: status)
             try Task.checkCancellation()
-            let receipt = Receipt(id: id, label: stage.label, parts: parts, totalBytes: parts.reduce(0) { $0 + $1.bytes },
+            var receipt = Receipt(id: id, label: stage.label, parts: parts, totalBytes: parts.reduce(0) { $0 + $1.bytes },
                                   reused: !uploaded, fromLocalCache: false, cleanupAllowedByAsset: stage.cleanupAllowed,
                                   backupVerified: verified.backupVerified && verified.items.allSatisfy(\.backed),
-                                  serverEligible: scope.stable && verified.cleanupEligible && verified.complete &&
+                                  serverEligible: scope.stable && status.readyForRelease &&
+                                      verified.confirmsCatalog(exportEnabled: status.exportEnabled) &&
+                                      verified.cleanupEligible && verified.complete &&
                                       verified.backupVerified && stage.cleanupAllowed && !status.syntheticOnly &&
                                       !verified.syntheticOnly && status.backupMounted && commit.receiptId?.isEmpty == false,
                                   syntheticOnly: status.syntheticOnly || verified.syntheticOnly,
                                   ingestStatus: commit.ingestStatus, receiptId: commit.receiptId,
                                   createdAt: asset.creationDate, isVideo: asset.mediaType == .video, scope: scope.key,
                                   lastVerified: Date(), resourceCount: parts.count,
-                                  automaticID: entry.automaticID, omitHidden: omitHidden)
+                                  automaticID: entry.automaticID, omitHidden: omitHidden, pairingOwner: client.pairingOwner)
+            if receipt.verifiedBackup, let target = status.targetId,
+               client.acceptsReceipt(receipt, target: target),
+               status.exportEnabled.map({ Self.isValidIngest(commit.ingestStatus, exportEnabled: $0) }) == true {
+                receipt.releaseProofAt = proofStarted
+            }
             let record = CachedSyncRecord(modificationTime: stamp, albumPaths: paths, favorite: current.isFavorite,
                                           syncedAt: Date(), receipt: receipt)
             let savedRecord = scope.stable ? record : nil
@@ -464,6 +471,7 @@ extension UploadModel {
             finish(receipt)
         } catch {
             guard let index = queue.position(of: id) else { return }
+            let error: Error = TransferRules.isOutOfSpace(error) ? TransferError.localStorage : error
             let manual = queue[index].state == .paused
             let cancelled = manual || Task.isCancelled || error is CancellationError || (!wifiAvailable && error is URLError)
             let temporary = Self.isTemporary(error)
@@ -561,7 +569,7 @@ extension UploadModel {
     // Only value types leave the background task. Release each PhotoKit
     // fetch batch before waiting on the next main-actor progress update.
     private nonisolated static func estimate(
-        targets: [AssetUploadTarget], store: TransferStore, scope: TransferScope,
+        targets: [AssetUploadTarget], store: TransferStore, scope: TransferScope, pairingOwner: String?,
         progress: @MainActor @Sendable (Int) -> Void
     ) async throws -> PreflightReport {
         var report = PreflightReport(total: targets.count, accurate: false)
@@ -597,7 +605,8 @@ extension UploadModel {
                     if #available(iOS 27, *) {
                         bytes = PreflightReport.knownSize(plan.entries.map { resources[$0.index].dataSize })
                     }
-                    report.estimate(record: cached[target.id], modified: modified, roles: plan.entries.map(\.role), bytes: bytes)
+                    let record = cached[target.id].flatMap { $0.isFromPairing(pairingOwner) ? $0 : nil }
+                    report.estimate(record: record, modified: modified, roles: plan.entries.map(\.role), bytes: bytes)
                 }
             }
             if end == targets.count || lastUpdate.duration(to: .now) >= .milliseconds(150) {
@@ -622,7 +631,7 @@ extension UploadModel {
                 let scope = client.scope(for: status)
                 if !accurate {
                     let estimator = Task.detached(priority: .utility) { [store] in
-                        try await Self.estimate(targets: targets, store: store, scope: scope) { completed in
+                        try await Self.estimate(targets: targets, store: store, scope: scope, pairingOwner: client.pairingOwner) { completed in
                             if self.queueGeneration == generation && !Task.isCancelled {
                                 self.message = "预检 \(completed)/\(targets.count)"
                             }
@@ -750,13 +759,16 @@ extension UploadModel {
 
     func refreshReceipts(client: NASClient, limitedTo: Set<String>? = nil) async {
         guard !running, !preparingQueue, !preflighting, !checkingStatus else { return }
+        guard !restoreFailed else { message = QueueStorageError.unavailable.localizedDescription; return }
         let generation = queueGeneration
         running = true
         defer { running = false; publishGalleryChanges() }
         do {
             let status = try await fetchReceiverStatus(client)
             let scope = client.scope(for: status)
-            guard client.canonicalEndpoint == queueEndpoint && results.allSatisfy({ $0.scope == scope.key }) else {
+            let client = try client.boundForWriting(status)
+            guard generation == queueGeneration, client.canonicalEndpoint == queueEndpoint,
+                  results.allSatisfy({ $0.scope == scope.key }) else {
                 throw TransferError.changedTarget
             }
             var count = 0
@@ -765,6 +777,8 @@ extension UploadModel {
                 try Task.checkCancellation()
                 let window = indexes[start ..< min(start + 16, indexes.count)]
                 let updated = try await Self.refreshReceiptWindow(window.map { results[$0] }, client: client, status: status)
+                try Task.checkCancellation()
+                guard generation == queueGeneration, !restoreFailed else { throw TransferError.changedTarget }
                 for (index, receipt) in zip(window, updated) {
                     guard results[index].id == receipt.id else { throw TransferError.changedTarget }
                     recordReceipt(receipt)

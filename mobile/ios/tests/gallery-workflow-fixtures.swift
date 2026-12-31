@@ -665,7 +665,8 @@ enum GalleryWorkflowFixtures {
                                          proof: "p1", expires: Date().addingTimeInterval(3600), scope: UUID(),
                                          username: "alice", role: "admin", account: acc)
         var book = NASProfiles(sessions: [baseSession], selected: baseSession.scope)
-        let withAlt = try book.updateAlternateOrigin(lanURL, for: baseSession.scope)
+        let primaryApproval = NASAccess(authenticated: true, currentUser: acc, trustedGalleryOrigins: [lanURL.absoluteString])
+        let withAlt = try book.updateAlternateOrigin(lanURL, for: baseSession.scope, approvedBy: primaryApproval)
         precondition(withAlt.scope == baseSession.scope && withAlt.origin == wanURL)
         precondition(withAlt.preferredOrigins == [lanURL, wanURL])
         let chosenLAN = await GalleryAPI.pickPreferredOrigin(candidates: withAlt.preferredOrigins) { $0 == lanURL }

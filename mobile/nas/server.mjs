@@ -1,12 +1,13 @@
 import { debuglog } from 'node:util';
-import {openDevices,pairingKeyFromFile} from './devices.mjs';
+import {openDevices,pairingKeyFromFile,pairingLifetime,stagingLease} from './devices.mjs';
 import {createReceiptStore, syncPath} from './receipts.mjs';
-import {isIP} from 'node:net';
+import {inboxKey} from './transferSigning.mjs';
+import {BlockList,isIP} from 'node:net';
 import {createServer} from 'node:http';
 import {createHash, randomUUID, timingSafeEqual} from 'node:crypto';
 import {createWriteStream, constants} from 'node:fs';
 import {
-  access, mkdir, stat, lstat, statfs, realpath, link, unlink, rename, open, readdir, rm, writeFile,
+  access, mkdir, stat, lstat, statfs, realpath, link, unlink, rename, open, opendir, readdir, rm, writeFile,
 } from 'node:fs/promises';
 import {join, resolve, isAbsolute} from 'node:path';
 import {Transform} from 'node:stream';
@@ -22,12 +23,14 @@ const MIN_CHUNK_SIZE = 64 * 1024;
 const MAX_CHUNK_SIZE = 16 * 1024 * 1024;
 const MAX_CHUNKS = 4096;
 const MAX_CHUNK_SESSIONS = 64;
+const MAX_PAIRED_PENDING_BYTES = 4 * MAX;
 const CHUNK_SESSION_TTL_MS = 48 * 3600 * 1000;
 const DEFAULT_MIN_FREE_BYTES = 1024 ** 3; // 1 GiB
 const DEFAULT_AUTH_WINDOW_MS = 60 * 1000;
 const DEFAULT_AUTH_MAX_FAILURES = 20;
 
 const HASH = /^[a-f0-9]{64}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const UPLOAD_ID_RE = /^([a-f0-9]{64})-(\d{1,11})(?:-([a-f0-9]{32}))?$/;
 // Keep the public pairing ID out of request paths. This suffix only separates
 // staging directories. Authorization still uses the authenticated owner.
@@ -283,6 +286,39 @@ function sameLocation(a, b) {
   return a.dev === b.dev && a.ino === b.ino;
 }
 
+function proxyAllowlist(value) {
+  const peers = new BlockList();
+  if (value) for (const entry of value.split(',')) {
+    const [ip, count, ...rest] = entry.trim().split('/');
+    const type = isIP(ip);
+    if (!type || rest.length || (count !== undefined && (!/^\d{1,3}$/.test(count) || +count < 1 ||
+        +count > (type === 6 ? 128 : 32)))) throw new Error('Invalid LUMINA_TRANSFER_TRUSTED_PROXIES');
+    const family = type === 6 ? 'ipv6' : 'ipv4';
+    if (count === undefined) peers.addAddress(ip, family);
+    else peers.addSubnet(ip, +count, family);
+  }
+  return ip => Boolean(isIP(ip) && peers.check(ip, isIP(ip) === 6 ? 'ipv6' : 'ipv4'));
+}
+
+// Only touch receipt-store staging names bearing this receiver's random ID.
+// Export folders are at most two levels deep (album, Unsorted, or year/month).
+async function sweepStaging(dir,dev,prefix,depth=0,recoverMarker) {
+  if (!await mountedDirectory(dir,dev)) return;
+  for await (const entry of await opendir(dir)) {
+    const path = join(dir,entry.name);
+    if (entry.isDirectory() && depth && !entry.name.startsWith('.')) {
+      // A concurrently removed album need not prevent startup. Recovery of
+      // the root publication markers below is mandatory.
+      await sweepStaging(path,dev,prefix,depth-1).catch(() => debugFallback('server.recoverExport'));
+    } else if (entry.isFile() && entry.name.startsWith(prefix) && UUID.test(entry.name.slice(prefix.length))) {
+      const info = await lstat(path);
+      if (info.dev!==dev || !info.isFile() || await realpath(path)!==path) continue;
+      if (recoverMarker) await recoverMarker(path, info, entry.name.slice(prefix.length));
+      else await unlink(path);
+    }
+  }
+}
+
 export async function checkReceiverStorage({primary, backup, exportDir, token, pairingKey, existing, syntheticOnly=false}) {
   if (typeof token!=='string' || token.length<32) throw new Error('A private bearer token of at least 32 characters is required');
   if (!primary || !backup || !isAbsolute(primary) || !isAbsolute(backup) || (exportDir && !isAbsolute(exportDir)))
@@ -323,6 +359,7 @@ export async function checkReceiverStorage({primary, backup, exportDir, token, p
     if (info) await access(dir,constants.R_OK | constants.W_OK | constants.X_OK);
   }
   const secret = pairingKey ?? await pairingKeyFromFile(p);
+  if (exportRoot && [token,secret].includes(inboxKey())) throw new Error('Use an independent inbox key');
   if (secret === token) throw new Error('Receiver and pairing credentials must be independent');
   if (secret !== undefined && !/^[!-~]{32,256}$/.test(secret)) throw new Error('Invalid receiver pairing key');
   let catalog;
@@ -351,10 +388,13 @@ export async function receiver({
   targetLabel,
   minFreeBytes=DEFAULT_MIN_FREE_BYTES,
   trustLoopbackProxy=false,
+  trustedProxies,
+  pairingTtlDays,
   authMaxFailures=DEFAULT_AUTH_MAX_FAILURES,
   authWindowMs=DEFAULT_AUTH_WINDOW_MS,
 }) {
   if (!syntheticOnly) receiverMode(exportDir, targetLabel);
+  const isTrustedProxy = proxyAllowlist(trustedProxies);
   const {p,b,ps,bs,backupObjects,exportRoot,catalog,secret} = await checkReceiverStorage({
     primary,backup,exportDir,token,pairingKey,existing,syntheticOnly,
   });
@@ -405,20 +445,41 @@ export async function receiver({
   // moves from the reservation to actual disk use, which statfs already sees.
   const sessions = new Map();
   const pending = new Map();
+  const blockSize = (await statfs(p)).bsize;
+  let lastPrune = 0, pruning;
+  function withinBudget(session) {
+    let count=1, bytes=session.remaining;
+    for (const other of sessions.values()) if (other.id!==session.id && other.owner===session.owner) {
+      count++;
+      bytes+=other.remaining;
+    }
+    return count<=16 && (session.owner==='master' || bytes<=MAX_PAIRED_PENDING_BYTES) &&
+      (sessions.has(session.id) || sessions.size<MAX_CHUNK_SESSIONS);
+  }
+  // statfs sees bytes as the kernel writes them, not only after the final
+  // rename. Retain just the unwritten portion of every in-flight reservation.
+  function reservedBytes(hold) {
+    let remaining=hold.bytes + hold.remaining + hold.sidecars;
+    for (const {writer,sidecar} of hold.inFlight.values()) remaining-=writer.bytesWritten+sidecar;
+    return remaining;
+  }
   async function reserveSpace(dir, needed, session) {
     const dev = dir === p ? ps.dev : exportRoot.dev;
+    if (dev===ps.dev && (pruning || Date.now()-lastPrune>60_000)) {
+      pruning ??= pruneStaleChunkSessions().finally(()=>{ pruning=undefined; });
+      await pruning;
+    }
     const free = await getFreeBytes(dir);
     let reserved = pending.get(dev) ?? 0;
     if (dev === ps.dev) {
-      for (const [id, hold] of sessions) if (id !== session?.id) reserved += hold.remaining + hold.bytes;
+      for (const [id, hold] of sessions) if (id !== session?.id) reserved += reservedBytes(hold);
     }
-    if (free === null || free < Math.max(0, minFreeBytes) + reserved + needed) return null;
+    if (free === null || free < Math.max(0, minFreeBytes) + reserved + (session ? reservedBytes(session) : needed)) return null;
     // No await between checking the budget and publishing the reservation.
     if (session) {
-      if (!sessions.has(session.id) && (sessions.size >= MAX_CHUNK_SESSIONS ||
-          [...sessions.values()].filter(x => x.owner === session.owner).length >= 16)) {
-        throw Object.assign(new Error('Too many uploads'), {status:429});
-      }
+      if (session.owner!=='master' && !devices?.active(session.owner))
+        throw Object.assign(new Error('Pairing revoked'),{status:401});
+      if (!withinBudget(session)) throw Object.assign(new Error('Too many uploads'), {status:429});
       sessions.set(session.id, session);
       return () => sessions.delete(session.id);
     }
@@ -453,12 +514,36 @@ export async function receiver({
   }
   function reservation(id, meta, uploaded) {
     const remaining = meta.bytes - uploaded.reduce((sum, i) => sum + expectedChunkBytes(meta, i), 0);
-    return {id, owner:meta.owner, bytes:meta.bytes, remaining, uploaded:new Set(uploaded)};
+    return {id, owner:meta.owner, bytes:meta.bytes, remaining, uploaded:new Set(uploaded),
+      sidecars:(meta.totalChunks-uploaded.length)*blockSize, inFlight:new Map()};
   }
   async function retire(id) {
-    await rm(join(chunksRoot, id), {recursive:true, force:true});
+    if (!await primaryMounted() || !await mountedDirectory(chunksRoot,ps.dev))
+      throw Object.assign(new Error('Storage changed'),{status:503});
+    const path=join(chunksRoot,id);
+    if (!await mountedDirectory(path,ps.dev)) throw new Error('Invalid session directory');
+    const retiring=join(chunksRoot,'.retiring-'+randomUUID());
+    await rename(path,retiring);
     sessions.delete(id);
     await syncPath(chunksRoot, true);
+    await rm(retiring,{recursive:true,force:true}).catch(()=>debugFallback('server.removeRetiredSession'));
+  }
+  const revokedSessions=new Set();
+  async function retireRevoked(id) {
+    const release=reserve(id);
+    if (!release) return; // Final writer will retire it.
+    try {
+      if (await mountedDirectory(join(chunksRoot,id),ps.dev)) await retire(id);
+      revokedSessions.delete(id);
+    } catch { debugFallback('server.retireRevoked'); }
+    finally { release(); }
+  }
+  async function revokeSessions(owner) {
+    for (const [id,session] of sessions) if (session.owner===owner) {
+      sessions.delete(id);
+      revokedSessions.add(id);
+    }
+    for (const id of revokedSessions) await retireRevoked(id);
   }
 
   async function publishVerifiedObject(temp, hash, bytes) {
@@ -479,10 +564,18 @@ export async function receiver({
   }
 
   async function pruneStaleChunkSessions() {
+    lastPrune=Date.now();
     try {
+      if (!await primaryMounted() || !await mountedDirectory(chunksRoot,ps.dev)) return;
       const entries = await readdir(chunksRoot, {withFileTypes: true});
       const now = Date.now();
       for (const entry of entries) {
+        if (entry.isDirectory() && entry.name.startsWith('.retiring-') && UUID.test(entry.name.slice(10))) {
+          const dir=join(chunksRoot,entry.name);
+          if (await mountedDirectory(dir,ps.dev)) await rm(dir,{recursive:true,force:true})
+            .catch(()=>debugFallback('server.pruneRetired'));
+          continue;
+        }
         if (!entry.isDirectory() || (!UPLOAD_ID_RE.test(entry.name) && !/^\.init-[0-9a-f-]{36}$/.test(entry.name))) continue;
         const dir = join(chunksRoot, entry.name);
         try {
@@ -530,10 +623,14 @@ export async function receiver({
     return found.sort((a, b) => a - b);
   }
 
+  const shutdown = new AbortController();
   const receipts = await createReceiptStore({
-    primary:p, manifestsRoot, exportRoot, digestFile, reserveSpace, syntheticOnly, targetLabel,
+    primary:p, primaryIdentity:ps, manifestsRoot, exportRoot, digestFile, reserveSpace, syntheticOnly, targetLabel,
+    isAuthorized: device => !device || devices.active(device), shutdown:shutdown.signal,
   });
 
+  const incoming = () => join(objects,'.incoming-' + receipts.serverId + '-' + randomUUID());
+  const owns = (device,hash,bytes) => !device || devices.owns(device,hash,bytes);
   const recentChecks = new Map();
   async function currentResource(resource, replicaReady, forMetadataOnly = false) {
     const {sha256, bytes} = resource;
@@ -546,7 +643,7 @@ export async function receiver({
 
   // A batch shares reads of identical resources only within this one request.
   // A subsequent verification (especially before cleanup) always re-reads both copies.
-  async function verifyBatch(batch) {
+  async function verifyBatch(batch,device,signal) {
     const replicaReady = await replicaOnline();
     const checks = new Map();
     const output = new Array(batch.length);
@@ -559,7 +656,8 @@ export async function receiver({
         for (const resource of resources) {
           const {sha256, bytes, role} = resource;
           const key = sha256 + ':' + bytes;
-          if (!checks.has(key)) checks.set(key, currentResource(resource, replicaReady));
+          if (!checks.has(key)) checks.set(key, owns(device,sha256,bytes)
+            ? currentResource(resource, replicaReady) : {present:false,backed:false});
           const {present, backed} = await checks.get(key);
           items.push({sha256, role, present, backed});
         }
@@ -567,6 +665,7 @@ export async function receiver({
         const backupVerified = complete && items.every(x => x.backed);
         output[index] = {
           items, complete, backupVerified, syntheticOnly,
+          ...(exportRoot ? {catalogVerified:false} : {}),
           cleanupEligible:backupVerified && !syntheticOnly && !exportRoot && isCleanupEligibleRoleSet(resources),
         };
       }
@@ -579,7 +678,7 @@ export async function receiver({
       // status remain independent; only automatic local cleanup is gated.
       if (candidates.length && await exportMounted()) {
         const verified = await receipts.catalogProof(candidates.map(({resources}) =>
-          resources.map(({sha256,bytes,role}) => ({sha256,bytes,role}))));
+          resources.map(({sha256,bytes,role}) => ({sha256,bytes,role}))), signal);
         candidates.forEach(({index},i) => {
           output[index].catalogVerified = verified[i] === true;
           output[index].cleanupEligible = !syntheticOnly && output[index].catalogVerified;
@@ -599,7 +698,7 @@ export async function receiver({
     return {present:present || prior.present, backed:backed || prior.backed};
   }
 
-  async function precheckBatch(batch) {
+  async function precheckBatch(batch,device) {
     const replicaReady = await replicaOnline();
     const checks = new Map();
     const output = new Array(batch.length);
@@ -612,7 +711,8 @@ export async function receiver({
         for (const resource of resources) {
           const {sha256, bytes, role} = resource;
           const key = sha256 + ':' + bytes;
-          if (!checks.has(key)) checks.set(key, precheckResource(resource, replicaReady));
+          if (!checks.has(key)) checks.set(key, owns(device,sha256,bytes)
+            ? precheckResource(resource, replicaReady) : {present:false,backed:false});
           const {present, backed} = await checks.get(key);
           items.push({sha256, role, present, backed});
         }
@@ -649,13 +749,32 @@ export async function receiver({
     };
   }
 
-  await pruneStaleChunkSessions();
-  for (const id of await readdir(chunksRoot)) {
-    if (!UPLOAD_ID_RE.test(id)) continue;
-    try {
-      const meta = await readMeta(id);
-      sessions.set(id, reservation(id, meta, await listValidChunks(join(chunksRoot, id), meta)));
-    } catch { /* Incomplete metadata is never resumed. */ debugFallback('server.parseSession'); }
+  const devices=await openDevices(p,secret,pairingTtlDays);
+  let lease;
+  try {
+    lease=await stagingLease(p,ps.dev,async()=>{
+      if (!await primaryOnline()) throw new Error('Primary storage unavailable');
+      await sweepStaging(objects,ps.dev,'.incoming-' + receipts.serverId + '-');
+      if (await exportMounted()) await sweepStaging(exportRoot.dir,exportRoot.dev,
+        '.lumina-export-' + receipts.serverId + '-',2,receipts.recoverMarker);
+      await pruneStaleChunkSessions();
+    });
+    for (const id of await readdir(chunksRoot)) {
+      if (!UPLOAD_ID_RE.test(id)) continue;
+      try {
+        const meta = await readMeta(id);
+        if (meta.owner!=='master' && !devices?.active(meta.owner)) {
+          if (devices?.revoked(meta.owner)) await retire(id);
+          continue;
+        }
+        const hold=reservation(id, meta, await listValidChunks(join(chunksRoot, id), meta));
+        if (withinBudget(hold)) sessions.set(id, hold);
+      } catch { /* Incomplete metadata is never resumed. */ debugFallback('server.parseSession'); }
+    }
+  } catch(err) {
+    devices?.close();
+    lease?.close();
+    throw err;
   }
   const key=Buffer.from('Bearer '+token);
   const limiter = createAuthRateLimiter(authMaxFailures, authWindowMs);
@@ -663,6 +782,13 @@ export async function receiver({
   // while another verification is waiting for a catalog proof.
   const limits = {control:3, upload:8, verify:2, precheck:2, receipts:4};
   const running = {control:0, upload:0, verify:0, precheck:0, receipts:0};
+  const deviceRequests = new Map();
+  let closed=false;
+  function releaseStorageWhenIdle() {
+    if (!closed || Object.values(running).some(Boolean)) return;
+    try { devices?.close(); }
+    finally { lease.close(); }
+  }
   function requestPool(path) {
     if (['/v1/status','/v1/devices','/v1/devices/revoke'].includes(path)) return 'control';
     if (path === '/v1/verify/precheck') return 'precheck';
@@ -671,11 +797,10 @@ export async function receiver({
     return 'upload';
   }
 
-  const devices=await openDevices(p,secret);
   const server=createServer(async (req,res)=>{
     req.setTimeout(60_000, () => { if (!req.complete) req.destroy(); });
     const peer = req.socket?.remoteAddress || 'unknown';
-    const forwarded = trustLoopbackProxy && ['127.0.0.1','::1','::ffff:127.0.0.1'].includes(peer)
+    const forwarded = isTrustedProxy(peer) || (trustLoopbackProxy && ['127.0.0.1','::1','::ffff:127.0.0.1'].includes(peer))
       ? String(req.headers['x-forwarded-for'] ?? '').split(',').at(-1).trim() : '';
     const ip = isIP(forwarded) ? forwarded : peer;
     // With no trusted client address the peer may represent every family device.
@@ -720,6 +845,10 @@ export async function receiver({
     const pool = requestPool(url.pathname);
     if (running[pool] >= limits[pool]) { req.resume(); return json(res,503,{error:'busy'}); }
     running[pool]++;
+    if (device) {
+      if (!deviceRequests.has(device)) deviceRequests.set(device,new Set());
+      deviceRequests.get(device).add(req);
+    }
     let release, releaseSpace;
     try {
 
@@ -746,7 +875,10 @@ export async function receiver({
       if (devices && req.method==='POST' && url.pathname==='/v1/devices/revoke') {
         const id=(await readJSON(req))?.id;
         if (typeof id!=='string' || !/^[a-f0-9]{32}$/.test(id) || id===device) return json(res,400,{error:'invalid_device'});
-        return devices.revoke(id) ? json(res,200,{ok:true}) : json(res,404,{error:'unknown_device'});
+        devices.revoke(id);
+        for (const active of deviceRequests.get(id) ?? []) active.destroy();
+        await revokeSessions(id);
+        return json(res,200,{ok:true});
       }
       if (reporting) {
         const [primaryReady, backupReady] = await Promise.all([primaryOnline(), replicaOnline()]);
@@ -794,7 +926,7 @@ export async function receiver({
             !validate(body.resources) || !Number.isInteger(body.index) || body.index < 0 || body.index >= body.resources.length)
           return json(res,400,{error:'invalid_sample'});
         const part = await receipts.sample(body, master, device);
-        if (!part) return json(res,403,{error:'receipt_unavailable'});
+        if (!part || !owns(device,part.sha256,part.bytes)) return json(res,403,{error:'receipt_unavailable'});
         if (await replicaOnline() && await sendBackupSample(res, join(backupObjects, part.sha256), bs.dev, part)) return;
         if (catalog && !res.destroyed) {
           const pair = await indexedPair(catalog.index, part.sha256);
@@ -830,7 +962,12 @@ export async function receiver({
             if (remaining < 0) return json(res,413,{error:'verification_batch_too_large',maxBytes:MAX});
           }
         }
-        const items = await verifyBatch(batch);
+        // Node requestTimeout covers receiving the body, not hashing after it.
+        // Allow the same bounded response window as the phone on this route.
+        res.setTimeout(1_800_000, () => res.destroy());
+        const client = new AbortController();
+        res.once('close', () => client.abort());
+        const items = await verifyBatch(batch,device,client.signal);
         return json(res,200,batched ? {items} : items[0]);
       }
 
@@ -839,7 +976,7 @@ export async function receiver({
         const batch = body?.items;
         if (!Array.isArray(batch) || !batch.length || batch.length > 100 ||
             batch.some(item => !validate(item?.resources))) return json(res,400,{error:'invalid_resources'});
-        const items = await precheckBatch(batch);
+        const items = await precheckBatch(batch,device);
         return json(res,200,{previewOnly:true, items});
       }
 
@@ -863,11 +1000,11 @@ export async function receiver({
           return json(res, 503, {error: 'storage_unavailable'});
         }
         const dest = join(objects, sha256);
-        if (await digestFile(dest, bytes, ps.dev) === sha256 || (await existingStatus({sha256, bytes})).present) {
+        if (owns(device,sha256,bytes) &&
+            (await digestFile(dest, bytes, ps.dev) === sha256 || (await existingStatus({sha256, bytes})).present)) {
           await syncPath(objects, true);
           return json(res, 200, {stored: true, alreadyPresent: true});
         }
-        await pruneStaleChunkSessions();
         // A pre-upgrade directory is resumable by its original owner only.
         const legacyId = sha256+'-'+bytes;
         const uploadId = sessions.get(legacyId)?.owner === owner ? legacyId : scopedUploadId(sha256,bytes,owner);
@@ -939,7 +1076,8 @@ export async function receiver({
         }
         const hold = sessions.get(uploadId);
         if (!hold) { req.resume(); return json(res,409,{error:'resume_required'}); }
-        releaseSpace = await reserveSpace(p, hold.uploaded.has(index) ? expected : 0);
+        const fresh = !hold.uploaded.has(index);
+        releaseSpace = await reserveSpace(p, fresh ? 0 : expected+blockSize);
         if (!releaseSpace) {
           req.resume(); return json(res, 507, {error: 'insufficient_storage'});
         }
@@ -960,15 +1098,24 @@ export async function receiver({
           },
         });
         return await finishUpload(res, [tmpPart, tmpPart + '.sha256'], async () => {
-          await pipeline(req, counter, createWriteStream(tmpPart, {flush:true, flags: 'wx', mode: 0o600}));
+          const writer = createWriteStream(tmpPart, {flush:true, flags: 'wx', mode: 0o600});
+          if (fresh) {
+            hold.inFlight.set(index,{writer,sidecar:0});
+            const releaseReservation=releaseSpace;
+            releaseSpace=()=>{ hold.inFlight.delete(index); releaseReservation(); };
+          }
+          await pipeline(req, counter, writer);
           if (received !== expected) return [422, {error: 'chunk_length_mismatch'}];
           const sha256 = chunkHasher.digest('hex');
           if (clientHash && clientHash !== sha256) return [422, {error:'chunk_hash_mismatch'}];
           await writeFile(tmpPart + '.sha256', sha256, {flag:'wx', mode:0o600, flush:true});
+          if (fresh) hold.inFlight.get(index).sidecar=blockSize;
           await rename(tmpPart, finalPart);
           await rename(tmpPart + '.sha256', finalPart + '.sha256');
           await syncPath(sessionDir, true);
-          if (!hold.uploaded.has(index)) {
+          if (fresh) {
+            hold.inFlight.delete(index);
+            hold.sidecars-=blockSize;
             hold.uploaded.add(index);
             hold.remaining -= expected;
           }
@@ -989,7 +1136,7 @@ export async function receiver({
         } catch {
           // A success response may have been lost after the session was retired.
           const [, hash, size] = parsed;
-          if (Number.isSafeInteger(Number(size)) && Number(size) <= MAX &&
+          if (Number.isSafeInteger(Number(size)) && Number(size) <= MAX && owns(device,hash,Number(size)) &&
               await digestFile(join(objects, hash), Number(size), ps.dev) === hash) {
             await syncPath(objects, true);
             return json(res,200,{stored:true,alreadyPresent:true});
@@ -998,7 +1145,7 @@ export async function receiver({
         }
         if (meta.owner !== owner) return json(res,403,{error:'upload_owner_mismatch'});
         const dest = join(objects, meta.sha256);
-        if (await digestFile(dest, meta.bytes, ps.dev) === meta.sha256) {
+        if (owns(device,meta.sha256,meta.bytes) && await digestFile(dest, meta.bytes, ps.dev) === meta.sha256) {
           await syncPath(objects, true);
           await retire(uploadId);
           return json(res, 200, {stored: true, alreadyPresent: true});
@@ -1010,7 +1157,7 @@ export async function receiver({
         if (!sessions.has(uploadId) || !await reserveSpace(p, meta.bytes, reservation(uploadId, meta, uploaded))) {
           return json(res, 507, {error: 'insufficient_storage'});
         }
-        const temp = join(objects, '.incoming-' + randomUUID());
+        const temp = incoming();
         const hasher = createHash('sha256');
         let totalWritten = 0;
         async function* chunks() {
@@ -1036,7 +1183,9 @@ export async function receiver({
             }
             return [422, {error: 'content_mismatch'}];
           }
+          if (device && !devices.active(device)) return [401,{error:'unauthorized'}];
           const result = await publishVerifiedObject(temp,meta.sha256,meta.bytes);
+          if (device && result[1].stored) devices.uploaded(device,meta.sha256,meta.bytes);
           if (result[1].stored) await retire(uploadId);
           return result;
         });
@@ -1062,11 +1211,12 @@ export async function receiver({
         if (!Number.isSafeInteger(length) || length<1 || length>MAX_DIRECT) {
           req.resume(); return json(res,411,{error:'valid_content_length_required'});
         }
-        const dest=join(objects,hash), temp=join(objects,'.incoming-'+randomUUID());
+        const dest=join(objects,hash), temp=incoming();
         if (await realpath(objects)!==objects || (await stat(objects)).dev!==ps.dev) {
           req.resume(); return json(res,503,{error:'storage_unavailable'});
         }
-        if (await digestFile(dest,length,ps.dev)===hash || (await existingStatus({sha256:hash,bytes:length})).present) {
+        if (owns(device,hash,length) &&
+            (await digestFile(dest,length,ps.dev)===hash || (await existingStatus({sha256:hash,bytes:length})).present)) {
           req.resume(); await syncPath(objects, true);
           return json(res,200,{stored:true,alreadyPresent:true});
         }
@@ -1082,13 +1232,16 @@ export async function receiver({
         return await finishUpload(res, [temp], async () => {
           await pipeline(req,t,createWriteStream(temp,{flush:true,flags:'wx',mode:0o600}));
           if (bytes!==length || h.digest('hex')!==hash) return [422, {error:'content_mismatch'}];
-          return publishVerifiedObject(temp,hash,length);
+          if (device && !devices.active(device)) return [401,{error:'unauthorized'}];
+          const result=await publishVerifiedObject(temp,hash,length);
+          if (device && result[1].stored) devices.uploaded(device,hash,length);
+          return result;
         });
       }
 
       const receiptMatch = url.pathname.match(/^\/v1\/receipts\/([a-f0-9]{64})$/);
       if (req.method === 'GET' && receiptMatch) {
-        const receipt = await receipts.get(receiptMatch[1]);
+        const receipt = await receipts.get(receiptMatch[1],master,device);
         return receipt ? json(res,200,receipt) : json(res,404,{error:'unknown_receipt'});
       }
       if (req.method === 'POST' && url.pathname === '/v1/receipts/batch') {
@@ -1098,7 +1251,7 @@ export async function receiver({
             ids.some(id => typeof id !== 'string' || !HASH.test(id))) {
           return json(res,400,{error:'invalid_receipt_ids'});
         }
-        return json(res,200,{receipts: await receipts.getBatch(ids)});
+        return json(res,200,{receipts: await receipts.getBatch(ids,master,device)});
       }
       if (req.method==='POST' && url.pathname==='/v1/items/commit') {
         const body = await readJSON(req);
@@ -1114,6 +1267,7 @@ export async function receiver({
         const replicaReady = await replicaOnline();
         let backupVerified = true;
         for (const resource of body.resources) {
+          if (!owns(device,resource.sha256,resource.bytes)) return json(res,403,{error:'upload_required'});
           const current = await currentResource(resource, replicaReady, true);
           if (!current.present || !current.sourcePath) return json(res,409,{error:'incomplete_item'});
           backupVerified &&= current.backed;
@@ -1130,10 +1284,31 @@ export async function receiver({
       req.resume(); return json(res,404,{error:'not_found'});
     } catch (err) {
       if (!res.headersSent && !res.destroyed) json(res,err.status??500,{error:err.status===400?'bad_request':'not_verified'});
-    } finally { release?.(); releaseSpace?.(); running[pool]--; }
+    } finally {
+      release?.();
+      releaseSpace?.();
+      if (device) {
+        const requests=deviceRequests.get(device);
+        requests.delete(req);
+        if (!requests.size) deviceRequests.delete(device);
+      }
+      if (release && revokedSessions.size) for (const id of revokedSessions) await retireRevoked(id);
+      running[pool]--;
+      releaseStorageWhenIdle();
+    }
   });
-  server.once('close',()=>devices?.close());
+  server.once('shutdown',()=>shutdown.abort());
+  server.once('close',()=>{ shutdown.abort(); closed=true; releaseStorageWhenIdle(); });
   return server;
+}
+
+export function closeReceiver(server) {
+  server.emit('shutdown');
+  // Leave time inside Compose's stop_grace_period to unlink staging
+  // files and close the registry even if a peer stopped sending bytes.
+  const timeout=setTimeout(()=>server.closeAllConnections(),25_000);
+  timeout.unref();
+  server.close(()=>clearTimeout(timeout));
 }
 
 export function receiverAddress(env) {
@@ -1157,14 +1332,26 @@ if (process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1]))
   const existing=index ? {index,originals,backups} : undefined;
   const exportDir=process.env.LUMINA_TRANSFER_EXPORT_DIR || undefined;
   const options = {primary:root,backup,trustLoopbackProxy:process.env.LUMINA_TRANSFER_TRUST_PROXY==='1',existing,
+    trustedProxies:process.env.LUMINA_TRANSFER_TRUSTED_PROXIES,
+    pairingTtlDays:process.env.LUMINA_TRANSFER_PAIRING_TTL_DAYS || undefined,
     exportDir,targetLabel:process.env.LUMINA_TRANSFER_TARGET_ID,pairingKey:process.env.LUMINA_TRANSFER_PAIRING_KEY || undefined,
     token:process.env.LUMINA_TRANSFER_TOKEN};
   const mode = receiverMode(exportDir,options.targetLabel,process.env.LUMINA_TRANSFER_EXPORT_EXPECTED === '1');
   if (process.argv.includes('--check')) {
+    proxyAllowlist(options.trustedProxies);
+    pairingLifetime(options.pairingTtlDays);
     await checkReceiverStorage(options);
     console.log('Storage checks passed (' + mode + '). Verify the external replica and a sample separately.');
   } else {
     const server=await receiver(options);
+    let stopping=false;
+    const shutdown=()=>{
+      if (stopping) return;
+      stopping=true;
+      closeReceiver(server);
+    };
+    process.on('SIGTERM',shutdown);
+    process.on('SIGINT',shutdown);
     server.listen(address,()=>console.log('Transfer receiver ready (' + mode + '); use an authenticated trusted HTTPS reverse proxy for device access'));
   }
 }

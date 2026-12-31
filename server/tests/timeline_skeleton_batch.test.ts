@@ -546,6 +546,11 @@ describe('Timeline Binary Skeleton, Batch Items, Batch Thumbnails & 100k Coverin
       assert.equal(deleted.contentKey, live.contentKey);
       assert.equal((await send('restoreChecked', [{ ...deleted, deletedAt: 'stale' }])).statusCode, 409);
       assert.equal((await read('1', true)).deletedAt, deleted.deletedAt);
+      await fsPromises.unlink(motionFile);
+      const missing = await send('restoreChecked', [deleted]);
+      assert.equal(missing.statusCode, 409);
+      assert.deepEqual(missing.json().restoreIssues, [{ mediaId: checkedId, reason: 'missing' }]);
+      await fsPromises.writeFile(motionFile, motion);
       const restored = await send('restoreChecked', [deleted]);
       assert.equal(restored.statusCode, 200, restored.body);
       assert.deepEqual(restored.json().restoredIds, [checkedId]);

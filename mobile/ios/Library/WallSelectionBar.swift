@@ -73,7 +73,7 @@ struct WallSelectionBar: View {
     private var tools: SelectionTools {
         SelectionTools(
             selection: selection,
-            canRemoveFromAlbum: AlbumMembershipActions.canRemoveFrom(album),
+            canRemoveFromAlbum: album?.allowsMemberRemoval(writableNAS: !store.offline && store.api?.session.isReadOnly == false) == true,
             nasReadOnly: store.api?.session.isReadOnly == true
         ) { command in
             switch command {

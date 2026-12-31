@@ -10,10 +10,12 @@ private actor TopicAnalyzer {
     private let url = URL.cachesDirectory.appending(path: "LuminaTopics-v1.json")
     private struct Cache: Codable { let photos: [String: TopicRecord]; var petIndex: Bool }
     private var saved: [String: TopicRecord]?
+    private var generation = 0
     private let manager = PHCachingImageManager()
 
-    func restore(_ local: [LocalPhoto]) -> [String: TopicRecord] {
-        guard !Task.isCancelled else { return [:] }
+    func restore(_ local: [LocalPhoto], token: Int) -> [String: TopicRecord] {
+        guard !Task.isCancelled, token >= generation else { return [:] }
+        generation = token
         let cache = saved ?? (try? JSONDecoder().decode(Cache.self, from: Data(contentsOf: url)).photos) ?? [:]
         var records = [String: TopicRecord]()
         for item in local where item.modified != nil {
@@ -24,12 +26,20 @@ private actor TopicAnalyzer {
         return records
     }
 
-    func clear() {
+    func clear(token: Int) {
+        guard token >= generation else { return }
+        generation = token
         saved = [:]
         save()
     }
 
-    func save() {
+    func commit(_ updates: [String: TopicRecord], token: Int) {
+        guard token == generation else { return }
+        saved?.merge(updates) { _, new in new }
+        save()
+    }
+
+    private func save() {
         guard let records = saved else { return }
         if records.isEmpty { try? FileManager.default.removeItem(at: url); return }
         try? JSONEncoder().encode(Cache(photos: records, petIndex:true)).write(to: url, options: [.atomic,.completeFileProtection])
@@ -61,9 +71,7 @@ private actor TopicAnalyzer {
         case .downMirrored: orientation = .downMirrored
         default: orientation = .up
         }
-        let labels = try classify(cg, orientation: orientation)
-        saved?[photo.id] = TopicRecord(stamp: photo.modified, topics: labels)
-        return labels
+        return try classify(cg, orientation: orientation)
     }
 
     func analyze(_ data: Data) throws -> [SceneTopic] {
@@ -148,6 +156,7 @@ struct TopicAlbum: Identifiable, Sendable {
 @MainActor @Observable
 final class VisionIndex {
     private let analyzer = TopicAnalyzer()
+    private var revocation: Task<Void, Never>?
     private var remoteRecords = [String: [SceneTopic]]()
     private var scope: UUID?
     private var generation = 0
@@ -176,7 +185,10 @@ final class VisionIndex {
         topics = []
         running = false
         localTopics = []
-        Task { await analyzer.clear() }
+        completed = 0; total = 0; skipped = 0; failed = 0; issue = nil
+        // The analyzer serializes synchronous Vision work and disk writes. Drain
+        // that queue and clear before a new grant can restore any old records.
+        revocation = Task { [analyzer, token = generation] in await analyzer.clear(token: token) }
     }
 
     func rebuild(store: GalleryStore, enabled: Bool) async {
@@ -191,7 +203,10 @@ final class VisionIndex {
         skipped = 0; failed = 0; completed = 0; issue = nil
         let local = store.local
         let remote = includeNAS && !store.offline && store.canSaveRemote ? store.remote : []
-        let cached = await analyzer.restore(local)
+        await revocation?.value
+        guard !Task.isCancelled, generation == token else { return }
+        revocation = nil
+        let cached = await analyzer.restore(local, token: token)
         guard !Task.isCancelled, generation == token else { return }
         if !enabled && cached.isEmpty && remoteRecords.isEmpty {
             topics = []; localTopics = []
@@ -244,7 +259,7 @@ final class VisionIndex {
         guard enabled, !todo.isEmpty else { return }
         running = true
         defer { if generation == token { running = false } }
-        var dirty = false
+        var pending = [String: TopicRecord]()
         var nextUpdate = Date()
         for (offset, item) in todo.enumerated() {
             if Task.isCancelled || generation != token { break }
@@ -253,14 +268,15 @@ final class VisionIndex {
                 if let p = item.local {
                     labels = try await analyzer.analyze(p)
                     guard generation == token else { return }
-                    dirty = true
+                    pending[p.id] = TopicRecord(stamp: p.modified, topics: labels)
                 } else if let p = item.remote, let api, store.visibleScope == api.session.scope {
                     let (data, persist) = try await api.thumbnailData(p, large: false)
-                    guard persist, api.matchesAccess(store.api), generation == token else { continue }
+                    guard api.matchesAccess(store.api), generation == token else { return }
+                    guard persist else { throw TransferError.unavailable }
                     labels = try await analyzer.analyze(data)
                     guard generation == token && api.matchesAccess(store.api) else { return }
                     remoteRecords[p.revision] = labels
-                } else { continue }
+                } else { throw TransferError.unavailable }
                 collect(item, labels)
             } catch {
                 if Task.isCancelled || generation != token { break }
@@ -275,11 +291,11 @@ final class VisionIndex {
                 publish()
                 nextUpdate = Date().addingTimeInterval(1.5)
             }
-            if dirty && (offset == 0 || (offset + 1).isMultiple(of: 512)) {
-                await analyzer.save()
-                dirty = false
+            if !pending.isEmpty && (offset == 0 || (offset + 1).isMultiple(of: 512)) {
+                await analyzer.commit(pending, token: token)
+                pending.removeAll(keepingCapacity: true)
             }
         }
-        if dirty { await analyzer.save() }
+        if generation == token && !pending.isEmpty { await analyzer.commit(pending, token: token) }
     }
 }

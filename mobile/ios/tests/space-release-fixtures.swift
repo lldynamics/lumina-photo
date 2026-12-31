@@ -3,6 +3,66 @@ import SQLite3
 import Photos
 
 @main struct SpaceReleaseFixtures {
+    @MainActor private static func pairedReceipts() async throws {
+        let master = CredentialStore.loadToken()
+        defer { CredentialStore.testToken = master }
+        let owner = "0123456789abcdef0123456789abcdef"
+        let signature = String(repeating: "c", count: 64)
+        let target = String(repeating: "a", count: 64)
+        let part = AssetPart(sha256: String(repeating: "b", count: 64), bytes: 13, role: "photo")
+        let original = "d4f62accfcdb5423fd3ef07664af37878958446fcb2da1838288a4e95b60c40c"
+        let collision = "db0e3195f92593c11c0610a1dfce5f541287b6d49e0bbe17347dde4a9be250cb"
+        func accepts(_ id: String?, _ current: String?) -> Bool {
+            PhotoReleasePlan.accepts(id, target: target, device: "ios-test", parts: [part], owner: current)
+        }
+        precondition(accepts(original, nil) && accepts(original, owner) && accepts(collision, owner))
+        precondition(!accepts(nil, owner) && !accepts(collision, nil) && !accepts(collision, String(repeating: "d", count: 32)))
+        precondition(NASClient().pairingOwner == nil)
+        CredentialStore.testToken = "lb1.\(owner).iPad.\(signature)"
+        precondition(NASClient().pairingOwner == owner)
+        CredentialStore.testToken = "lb2.\(owner.uppercased()).iPhone.1700000000000.\(signature)"
+        precondition(NASClient().pairingOwner == nil)
+        CredentialStore.testToken = "lb2.\(owner).iPhone.1700000000000.\(signature)"
+        let client = NASClient()
+        precondition(client.pairingOwner == owner)
+        let scope = client.scope(for: client.snapshot).key
+        let id = "repaired"
+        let db = TransferStore(url: URL(fileURLWithPath: CommandLine.arguments[1]).appending(path: "paired.sqlite"))
+        let work = UploadModel(store: db)
+        let rid = try PhotoReleasePlan.receiptID(target: "target", device: NASClient.deviceId, parts: [part], owner: owner)
+        let asset = PHAsset(parts: [part])
+        UploadModel.assets[id] = asset
+        defer { UploadModel.assets[id] = nil }
+        let receipt = Receipt(id: id, label: id, parts: [part], totalBytes: part.bytes, reused: false,
+                              fromLocalCache: false, cleanupAllowedByAsset: true, backupVerified: false, serverEligible: false,
+                              syntheticOnly: false, ingestStatus: "pending", receiptId: rid, createdAt: asset.creationDate,
+                              isVideo: false, scope: scope, resourceCount: 1, pairingOwner: owner)
+        let record = CachedSyncRecord(modificationTime: 123, albumPaths: [], favorite: false, syncedAt: Date(), receipt: receipt)
+        try db.finish(id, endpoint: work.queueEndpoint, record: record)
+        let saved = try db.cached(id, scope: scope)!
+        precondition(saved.isFromPairing(owner) && !saved.isFromPairing(nil) && !saved.isFromPairing(String(repeating: "d", count: 32)))
+        let refreshed = try await UploadModel.refreshReceiptWindow([saved.receipt], client: client, status: client.snapshot)
+        precondition(refreshed[0].verifiedBackup && refreshed[0].releaseProofAt != nil)
+        let scan = try await work.scanSpaceRelease(client: client, filter: .init())
+        precondition(scan.candidates.map(\.id) == [id])
+        let checked = try await work.verifySpaceRelease(client: client, scan: scan, selectedIDs: [id])
+        precondition(checked.allPassed)
+        let before = SystemPhotoRemoval.calls.count
+        CredentialStore.testToken = "lb1.\(String(repeating: "d", count: 32)).iPad.\(signature)"
+        let other = NASClient()
+        let foreign = try await UploadModel.refreshReceiptWindow([saved.receipt], client: other, status: other.snapshot)
+        precondition(!foreign[0].verifiedBackup && foreign[0].releaseProofAt == nil)
+        do {
+            _ = try await work.commitSpaceRelease(client: other, result: checked)
+            preconditionFailure("An unrelated device accepted a pairing-specific receipt")
+        } catch PhotoReleaseError.changed {}
+        precondition(SystemPhotoRemoval.calls.count == before)
+        CredentialStore.testToken = client.token
+        _ = try await work.commitSpaceRelease(client: client, result: checked)
+        precondition(SystemPhotoRemoval.calls.count == before + 1 && SystemPhotoRemoval.calls.last == [id])
+        print("PASS receiver identity vectors, pairing ownership, refresh, scan, recheck and release")
+    }
+
     @MainActor private static func cursorScan(_ seed: CachedSyncRecord) async throws {
         let url = URL(fileURLWithPath: CommandLine.arguments[1]).appending(path: "pages.sqlite")
         let db = TransferStore(url: url), client = NASClient(), work = UploadModel(store: db)
@@ -431,12 +491,26 @@ import Photos
         UploadModel.assets["first"]?.readFailed = false
 
         let probe = NASClient()
-        let rows = scan1.candidates.prefix(2).map { $0.record.receipt }
+        // The scan cursor deliberately marks its copies as cache-only. Keep the
+        // original upload receipts separate to exercise both refresh paths.
+        let scanRows = scan1.candidates.prefix(2).map { $0.record.receipt }
+        let rows = try scanRows.map { try store.cached($0.id, scope: scope)!.receipt }
+        precondition(scanRows.allSatisfy(\.fromLocalCache) && rows.allSatisfy { !$0.fromLocalCache })
         probe.receiptStatusByID[rows[0].receiptId!] = "pending"
         let refreshed = try await UploadModel.refreshReceiptWindow(rows, client: probe, status: probe.snapshot)
         precondition(probe.receiptBatchCalls == 1 && probe.verifyBatchCalls == 1)
         precondition(refreshed[0].ingestStatus == "pending" && !refreshed[0].serverEligible)
         precondition(refreshed[1].ingestStatus == "imported" && refreshed[1].serverEligible)
+        precondition(probe.bindingCalls == 1 && refreshed[1].releaseProofAt != nil)
+        let cached = try await UploadModel.refreshReceiptWindow([scanRows[1]], client: probe, status: probe.snapshot)
+        precondition(cached[0].independentlyBacked && !cached[0].verifiedBackup && cached[0].releaseProofAt == nil)
+        probe.catalogVerified = nil
+        let legacy = try await UploadModel.refreshReceiptWindow(rows, client: probe, status: probe.snapshot)
+        precondition(legacy.allSatisfy { !$0.serverEligible && $0.releaseProofAt == nil })
+        probe.snapshot.exportEnabled = false
+        probe.ingestStatus = "disabled"
+        let receiveOnly = try await UploadModel.refreshReceiptWindow(rows, client: probe, status: probe.snapshot)
+        precondition(receiveOnly[1].serverEligible)
         print("PASS batch receipt refresh uses fresh ingest states and local read errors remain distinct")
 
         // Mid-verification pause after first slice (clip-big), then resume remaining
@@ -532,6 +606,26 @@ import Photos
             preconditionFailure("must refuse unmounted backup")
         } catch PhotoReleaseError.unavailable {}
         client.snapshot.backupMounted = true
+
+        for key in [\ServerStatus.boundWritesSupported, \.targetBound, \.exportReady] {
+            client.snapshot[keyPath: key] = nil
+            do {
+                _ = try await work.commitSpaceRelease(client: client, result: fullPass)
+                preconditionFailure("missing receiver capability must block deletion")
+            } catch PhotoReleaseError.unavailable {}
+            client.snapshot[keyPath: key] = true
+        }
+        for proof in [nil, false] {
+            client.catalogVerified = proof
+            let denied = try await work.verifySpaceRelease(client: client, scan: scan1, selectedIDs: ["first"])
+            precondition(denied.passed.isEmpty && denied.skippedBuckets.first?.reason == .ingestPendingOrFailed)
+            do {
+                _ = try await work.commitSpaceRelease(client: client, result: fullPass)
+                preconditionFailure("historical import status must not replace fresh catalog proof")
+            } catch PhotoReleaseError.changed {}
+        }
+        client.catalogVerified = true
+        precondition(SystemPhotoRemoval.calls.isEmpty)
 
         client.snapshot.exportEnabled = false
         do {
@@ -726,5 +820,6 @@ import Photos
         client.offline = false
         precondition(!work.running && !UIApplication.shared.isIdleTimerDisabled)
         print("PASS fatal network errors propagate without false skipping")
+        try await pairedReceipts()
     }
 }

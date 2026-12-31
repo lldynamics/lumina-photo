@@ -1,6 +1,33 @@
 import MapKit
 import SwiftUI
 
+// A relock changes the visible collection even if the selected NAS and year don't change.
+struct OverviewSource: Equatable {
+    let nas: Bool
+    let revision: Int
+    let access: GalleryAPI?
+    let offline: Bool
+
+    @MainActor init(_ store: GalleryStore, nas: Bool) {
+        self.nas = nas
+        revision = store.revision
+        access = nas ? store.api : nil
+        offline = nas && store.offline
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.nas == rhs.nas && lhs.revision == rhs.revision && lhs.offline == rhs.offline &&
+            (lhs.access?.matchesAccess(rhs.access) ?? (rhs.access == nil))
+    }
+
+    func online() throws -> GalleryAPI {
+        guard let access else { throw GalleryError.login }
+        guard !access.session.isLocked else { throw GalleryError.expired }
+        guard !offline else { throw URLError(.notConnectedToInternet) }
+        return access
+    }
+}
+
 struct TravelAlbum: View {
     @Environment(GalleryStore.self) private var store
     @State var nas: Bool
@@ -15,11 +42,15 @@ struct TravelAlbum: View {
     private var regions: [String] { Set(cities.map(\.region)).sorted() }
     private var active: [LibraryReport.Visit] { region.isEmpty ? stops : stops.filter { $0.region == region } }
     private var scope: String? { year.isEmpty ? nil : year }
+    private var source: OverviewSource { OverviewSource(store, nas: nas) }
+    @State private var request = UUID()
 
     var body: some View {
         List {
-            TripDraftSection(preset: .footprint(year: year, region: region, visits: stops))
-            if store.api != nil && store.canRead {
+            if !loading && issue == nil {
+                TripDraftSection(preset: .footprint(year: year, region: region, visits: stops))
+            }
+            if store.canRead && (store.api != nil || nas) {
                 Picker("来源", selection: $nas) {
                     Text("本机").tag(false)
                     Text("NAS").tag(true)
@@ -83,7 +114,7 @@ struct TravelAlbum: View {
                                     Image(systemName: "mappin.and.ellipse").foregroundStyle(.teal)
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(stop.city).font(.headline)
-                                        Text(stop.day).font(.caption).foregroundStyle(.secondary)
+                                        Text(stop.day.contains("~") ? WallDate.title(stop.day) : stop.day).font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer()
                                     Text("\(stop.count) 项").foregroundStyle(.secondary)
@@ -96,7 +127,7 @@ struct TravelAlbum: View {
         }
         .navigationTitle("旅行足迹")
         .onAppear { if store.api != nil && !store.canRead { nas = true } }
-        .task(id: "\(nas)-\(store.revision)") { await update() }
+        .task(id: source) { await update() }
         .onChange(of: year) { _, _ in selectYear() }
         .refreshable { await update() }
     }
@@ -110,28 +141,33 @@ struct TravelAlbum: View {
 
     private func selectYear() {
         region = ""
-        stops = report.visits.filter { year.isEmpty || $0.day.hasPrefix(year + "-") }
+        stops = report.visits.filter { year.isEmpty || $0.includes(year: year) }
         cities = report.cities(in: scope)
     }
 
     private func update() async {
+        let origin = source, ticket = UUID()
+        request = ticket
         loading = true
         issue = nil
-        defer { if !Task.isCancelled { loading = false } }
+        defer { if !Task.isCancelled && request == ticket { loading = false } }
         do {
             let next: LibraryReport
-            if nas, let api = store.api { next = try await api.get("mobile/overview") }
+            if nas { next = try await origin.online().get("mobile/overview") }
             else { next = await Task.detached(priority: .utility) { [local = store.local] in
                 LibraryReport.local(local, records: [:])
             }.value }
             try Task.checkCancellation()
+            guard request == ticket, origin == source else { return }
             report = next
             if !next.years.contains(year) { year = "" }
             selectYear()
         } catch {
-            guard !Task.isCancelled else { return }
-            issue = error.localizedDescription
-            if let scope = store.visibleScope { await store.handle(error, scope: scope) }
+            guard !Task.isCancelled, request == ticket, origin == source else { return }
+            report = LibraryReport()
+            stops = []; cities = []
+            issue = origin.offline ? "NAS 离线，请连接后重试。" : error.localizedDescription
+            if let api = origin.access, !origin.offline { await store.handle(error, scope: api.session.scope) }
         }
     }
 }

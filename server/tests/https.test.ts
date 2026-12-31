@@ -14,6 +14,7 @@ import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
 import { ScanManager } from '../src/media/scanner.js';
+import { rootIdentity } from '../src/media/libraryRoots.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 import { buildApp } from '../src/app.js';
 import { exiftool } from '../src/media/metadata.js';
@@ -196,7 +197,8 @@ test('native HTTPS validates the certificate, protects cookies and does not acce
   } finally { interfaces.mock.restore(); }
   const photos = path.join(root, 'photos');
   await fs.mkdir(photos);
-  db.prepare('INSERT INTO libraries(name,root_path,created_at) VALUES(?,?,?)').run('fixture', photos, 'now');
+  db.prepare('INSERT INTO libraries(name,root_path,root_identity,created_at) VALUES(?,?,?,?)')
+    .run('fixture', photos, rootIdentity(photos), 'now');
   const shareBody = JSON.stringify({ shareType: 'folder', libraryId: 1, folderPath: '', passcode: 'synthetic-share' });
   const created = await request({ path: '/api/shares', method: 'POST', headers: {
     'content-type': 'application/json', 'content-length': Buffer.byteLength(shareBody),

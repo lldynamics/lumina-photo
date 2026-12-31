@@ -13,7 +13,9 @@ struct TransferSnapshot: Codable, Hashable {
     var lastSuccess: Date?
     var date = Date()
     var fraction: Double { total == 0 ? 0 : min(1, Double(done) / Double(total)) }
-    var isStale: Bool { running && Date().timeIntervalSince(date) > 300 }
+    var staleDate: Date? { running ? date.addingTimeInterval(301) : nil }
+    func isStale(at now: Date) -> Bool { running && now.timeIntervalSince(date) > 300 }
+    var isStale: Bool { isStale(at: Date()) }
     static let group = "group.com.lumina.photo"
     static let key = "transferProgress"
     private static let cachedContainerURL: URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
@@ -23,6 +25,11 @@ struct TransferSnapshot: Codable, Hashable {
     }
     static var inbox: URL? {
         cachedContainerURL?.appending(path: "ShareInbox", directoryHint: .isDirectory)
+    }
+    static func remainingInboxCapacity(existing: Int64, staged: Int64) -> Int64 {
+        let limit: Int64 = 8 * 1024 * 1024 * 1024
+        guard (0...limit).contains(existing), staged >= 0 else { return 0 }
+        return max(0, limit - existing - staged)
     }
     static func read() -> Self {
         guard let data = defaults?.data(forKey: key), let snapshot = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
@@ -43,6 +50,15 @@ struct DownloadSnapshot: Codable, Hashable, Sendable {
     var speed = ""
     var running = false
     var fraction: Double { total == 0 ? 0 : min(1, Double(done) / Double(total)) }
+
+    func display(stale: Bool) -> Self {
+        guard stale else { return self }
+        var copy = self
+        copy.title = String(localized: "下载状态待更新")
+        copy.speed = ""
+        copy.running = false
+        return copy
+    }
 }
 
 #if os(iOS)
@@ -83,6 +99,32 @@ struct PhotoCard:Codable,Sendable {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:TransferSnapshot.group)?.appending(path:"PhotoCards")
     }
     static let enabledKey = "photoCardsAvailable"
+    // The app replaces both manifests and their shared blobs as one generation.
+    // Expiry must inspect both under the same coordination as that replacement.
+    static func updating(_ root: URL, _ body: (URL) throws -> Void) throws {
+        var coordinationError: NSError?
+        var bodyError: Error?
+        NSFileCoordinator().coordinate(writingItemAt: root, options: .forReplacing, error: &coordinationError) { url in
+            do { try body(url) } catch { bodyError = error }
+        }
+        if let coordinationError { throw coordinationError }
+        if let bodyError { throw bodyError }
+    }
+
+    static func removeExpired(in root: URL, at now: Date) throws {
+        try updating(root) { directory in
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: directory.path) else { return }
+            for name in ["history", "random"] {
+                let file = directory.appending(path: name)
+                guard fm.fileExists(atPath: file.path) else { continue }
+                let cards = try PropertyListDecoder().decode([Self].self, from: Data(contentsOf: file))
+                if cards.contains(where: { $0.token != nil && ($0.routeExpiry ?? .distantPast) > now }) { return }
+            }
+            try fm.removeItem(at: directory)
+        }
+    }
+
     static func cycleKey(_ history: Bool) -> String {
         history ? "photoCardsCycleHistory" : "photoCardsCycleRandom"
     }
@@ -116,7 +158,10 @@ struct PhotoCard:Codable,Sendable {
 
     static func readEntry(_ history: Bool, at date: Date) -> (card: Self?, canCycle: Bool) {
         let candidates = pool(from: loadEntries(history), history: history, at: date)
-        guard !candidates.isEmpty else { return (nil, false) }
+        guard !candidates.isEmpty else {
+            if let root { try? removeExpired(in: root, at: date) }
+            return (nil, false)
+        }
         let offset = TransferSnapshot.defaults?.integer(forKey: cycleKey(history)) ?? 0
         let idx = ((offset % candidates.count) + candidates.count) % candidates.count
         return (candidates[idx], candidates.count > 1)

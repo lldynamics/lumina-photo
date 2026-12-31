@@ -12,6 +12,7 @@ import { useSelection, useSelectionActions } from '../context/SelectionContext';
 import { useModalFocus } from '../hooks/useModalFocus';
 import { flattenAlbumOptions, flattenFolderTrees } from '../lib/folderTree';
 import { mediaOriginalUrl } from '../lib/format';
+import { boundedShareBlob } from '../lib/shareFile';
 import { galleryFetch } from '../lib/gallerySession';
 import { loadRecentFolderKeys, resolveRecentFolders, resolveSelectionFavoriteAction, supportsWebFileShare } from '../lib/mobileOrganize';
 import { AlbumPickerList, FolderTargetPickerContent, RatingPicker, TagPickerContent } from './shared/SelectionPickers';
@@ -20,6 +21,7 @@ const BAR_BTN = 'flex-1 flex flex-col items-center justify-center gap-0.5 min-h-
 const MORE_BTN = 'w-full px-3.5 py-3 rounded-xl border border-[var(--lumina-border)] bg-[var(--lumina-surface)] flex items-center gap-3 text-left font-medium hover:bg-[var(--lumina-surface-muted)] transition-colors';
 const MAX_NATIVE_SHARE_ITEMS = 10;
 const MAX_NATIVE_SHARE_BYTES = 150 * 1024 * 1024;
+const SHARE_SIZE_ERROR = '所选原文件总大小超过 150 MiB，请使用「导出选中」打包下载';
 
 function MovePicker({ variant, close }: { variant: 'sheet' | 'popover'; close: () => void }) {
   const catalog = useCatalog();
@@ -106,6 +108,7 @@ export const SelectionActions: React.FC<{ desktop?: boolean }> = ({ desktop }) =
   const ov = useOverlayActions();
   const sel = useSelectionActions();
   const { selectedIds, batchBusy } = useSelection();
+  const { privateSession } = useCatalog();
   const favorite = resolveSelectionFavoriteAction(selectedIds, sel.loadedItemMapRef.current, nav.section);
   const canCompare = selectedIds.size >= 2 && selectedIds.size <= 4;
   const button = `${BAR_BTN} lg:flex-none lg:flex-row lg:gap-1.5 lg:text-[13px] lg:px-2.5 lg:min-h-9 lg:rounded-xl lg:hover:bg-[var(--lumina-surface-muted)] disabled:opacity-50 [&_svg]:size-5 lg:[&_svg]:size-4`;
@@ -121,7 +124,7 @@ export const SelectionActions: React.FC<{ desktop?: boolean }> = ({ desktop }) =
     {canCompare && <button type="button" disabled={batchBusy} onClick={ov.openCompareSelection} title="并排对比 2–4 张照片" className={button}>
       <Columns2 /><span>对比</span>
     </button>}
-    {!nav.isViewingLockedFolder && <button type="button" disabled={batchBusy} onClick={ov.openShareSelection} className={button}>
+    {!privateSession && !nav.isViewingLockedFolder && <button type="button" disabled={batchBusy} onClick={ov.openShareSelection} className={button}>
       <Share2 /><span>分享</span>
     </button>}
     <button type="button" disabled={batchBusy} onClick={() => ov.setMobileSelectionSheet('more')} className={button}>
@@ -175,7 +178,10 @@ export const MobileSelectionBar: React.FC = () => {
   const setSheet = ov.setMobileSelectionSheet;
   const [sharingNative, setSharingNative] = useState(false);
   const { offset: sheetDragY, handlers: sheetHandlers } = useSheetDrag(Boolean(sheet && !batchBusy), () => setSheet(null));
-  const canNativeShare = useMemo(() => supportsWebFileShare(), []) && !nav.isViewingLockedFolder;
+  const canNativeShare = useMemo(() => supportsWebFileShare(), []) && !nav.isViewingLockedFolder && !catalog.privateSession;
+  const shareRequest = React.useRef<AbortController | null>(null);
+  React.useLayoutEffect(() => () => shareRequest.current?.abort(),
+    [catalog.isCurrent, selectedIds, canNativeShare, sheet]);
   const sheetModalRef = useModalFocus(Boolean(sheet), () => { if (!batchBusy) setSheet(null); });
 
   useEffect(() => {
@@ -185,7 +191,7 @@ export const MobileSelectionBar: React.FC = () => {
   if (selectedCount <= 0) return null;
 
   const handleBatchNativeShare = async () => {
-    if (sharingNative) return;
+    if (sharingNative || !canNativeShare || !catalog.isCurrent() || shareRequest.current) return;
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
     if (ids.length > MAX_NATIVE_SHARE_ITEMS) {
@@ -194,22 +200,22 @@ export const MobileSelectionBar: React.FC = () => {
     }
     const estimatedBytes = ids.reduce((sum, id) => sum + (sel.loadedItemMapRef.current.get(id)?.fileSize ?? 0), 0);
     if (estimatedBytes > MAX_NATIVE_SHARE_BYTES) {
-      catalog.showToast('所选原文件总大小超过 150 MB，请使用「导出选中」打包下载');
+      catalog.showToast(SHARE_SIZE_ERROR);
       return;
     }
+    const request = shareRequest.current = new AbortController();
+    const current = () => !request.signal.aborted && catalog.isCurrent() && sel.selectedIdsRef.current === selectedIds;
     setSharingNative(true);
     try {
       const files: File[] = [];
       let totalBytes = 0;
       for (const id of ids) {
-        const res = await galleryFetch(mediaOriginalUrl(id), { credentials: 'same-origin' });
+        if (!current()) return;
+        const res = await galleryFetch(mediaOriginalUrl(id), { credentials: 'same-origin', signal: request.signal });
         if (!res.ok) throw new Error('拉取原图失败');
-        const blob = await res.blob();
+        const blob = await boundedShareBlob(res, MAX_NATIVE_SHARE_BYTES - totalBytes, SHARE_SIZE_ERROR);
+        if (!current()) return;
         totalBytes += blob.size;
-        if (totalBytes > MAX_NATIVE_SHARE_BYTES) {
-          catalog.showToast('所选原文件总大小超过 150 MB，请使用「导出选中」打包下载');
-          return;
-        }
         const meta = sel.loadedItemMapRef.current.get(id);
         const filename = meta?.filename || `photo-${id}`;
         files.push(new File([blob], filename, { type: blob.type || 'application/octet-stream' }));
@@ -219,11 +225,13 @@ export const MobileSelectionBar: React.FC = () => {
         return;
       }
       await navigator.share({ files, title: `${files.length} 个媒体文件` });
-      setSheet(null);
+      if (current()) setSheet(null);
     } catch (err) {
-      if ((err as { name?: string })?.name === 'AbortError') return;
+      if (!current() || (err as { name?: string })?.name === 'AbortError') return;
       catalog.showToast((err as Error).message || '系统分享失败，可改用「导出选中」');
     } finally {
+      request.abort();
+      shareRequest.current = null;
       setSharingNative(false);
     }
   };
@@ -318,7 +326,7 @@ export const MobileSelectionBar: React.FC = () => {
                     <RatingPicker variant="grid" onSelectRating={(rating) => { setSheet(null); void sel.handleBatchAction('rate', { rating }); }} />
                   </div>
 
-                  {!nav.isViewingLockedFolder && (
+                  {!catalog.privateSession && !nav.isViewingLockedFolder && (
                     <button type="button" onClick={() => { setSheet(null); ov.setToolDialog({ kind: 'addSelection' }); }}
                       className="flex items-center justify-center gap-2 w-full min-h-11 rounded-xl bg-[var(--lumina-accent-soft)] text-[var(--lumina-accent-text)] font-medium border border-[var(--lumina-accent-border)]">
                       <HeartHandshake className="size-4" />加入家庭相册
@@ -335,7 +343,7 @@ export const MobileSelectionBar: React.FC = () => {
               {sheet === 'more' && (
                 <div className="grid grid-cols-1 gap-2 text-sm">
                   <p className="text-xs text-zinc-500 dark:text-zinc-400">相册整理</p>
-                  <button type="button" className={MORE_BTN} onClick={() => setSheet('organize')}><Sparkles className="size-4" />评分、标签、整理状态{nav.isViewingLockedFolder ? '' : '与家庭相册'}</button>
+                  <button type="button" className={MORE_BTN} onClick={() => setSheet('organize')}><Sparkles className="size-4" />评分、标签、整理状态{nav.isViewingLockedFolder || catalog.privateSession ? '' : '与家庭相册'}</button>
                   {canNativeShare && selectedCount <= MAX_NATIVE_SHARE_ITEMS && (
                     <button
                       type="button"

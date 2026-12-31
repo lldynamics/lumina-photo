@@ -48,6 +48,20 @@ export function pickVersion(photo: MediaItem) {
     photo.mtimeMs, photo.fileSize, photo.mediaType, photo.hasLivePhoto, photo.contentKey]));
 }
 
+// Match the NAS draft contract. Unseen cards beyond the cursor may still
+// lack a revision, but local-only identities must never leave the browser.
+export function requireRemotePickVersions(draft: TriageSnapshot, batch?: readonly number[]) {
+  const ids = batch ?? draft.ids;
+  if (ids.length > 100_000) throw new Error('一次最多同步 10 万项，请缩小挑片范围后重试。');
+  for (const [index, id] of ids.entries()) {
+    const version = draft.versions[id];
+    if (!batch && version === undefined && index > draft.marks.length && id !== draft.preferred) continue;
+    if (typeof version !== 'string' || !/^[a-f0-9]{64}$/.test(version)) {
+      throw new Error('缺少 NAS 原件版本，请刷新挑片范围并核对原件后重试。本机进度已保留。');
+    }
+  }
+}
+
 export function pickAdvance(d: TriageSnapshot, item: MediaItem, mark: PickMark): TriageSnapshot {
   if (item.id !== d.ids[d.marks.length] || pickVersion(item) !== d.versions[item.id]) {
     throw new Error('挑片位置已变化，请重新核对');

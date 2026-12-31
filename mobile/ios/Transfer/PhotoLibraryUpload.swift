@@ -179,11 +179,13 @@ extension UploadModel {
     // Explicit, read-only promotion of history to a freshly verified local original.
     // Deletion still performs its own independent recheck and system confirmation.
     func inspectHistory(_ candidates: [Receipt], client: NASClient) async {
-        guard !running, !preflighting, !preparingQueue, !candidates.isEmpty else { return }
+        guard !running, !preflighting, !preparingQueue, !checkingStatus, !restoreFailed, !candidates.isEmpty else { return }
+        let generation = queueGeneration
         running = true
-        defer { running = false }
+        defer { running = false; publishGalleryChanges() }
         do {
-            let status = try await client.fetchStatus()
+            let status = try await fetchReceiverStatus(client)
+            let client = try client.boundForWriting(status)
             let scope = client.scope(for: status)
             guard !status.syntheticOnly, scope.stable, client.canonicalEndpoint == queueEndpoint,
                   candidates.allSatisfy({ $0.scope == scope.key && $0.fromLocalCache }) else { throw TransferError.changedTarget }
@@ -195,15 +197,17 @@ extension UploadModel {
                     guard let i = resultIndexes[old.id], results[i].fromLocalCache,
                           !old.syntheticOnly, let target = status.targetId, status.backupMounted, status.exportEnabled != nil,
                           let rid = old.receiptId,
-                          rid == (try PhotoReleasePlan.receiptID(target: target, device: NASClient.deviceId, parts: old.parts)) else { continue }
+                          client.acceptsReceipt(old, target: target) else { continue }
                     let current = try Self.asset(old.id)
                     let staged = try await Self.stage(current, allowNetwork: false, requireExactCleanupPolicy: true, hashOnly: true)
                     defer { try? FileManager.default.removeItem(at: staged.dir) }
                     let parts = staged.items.map(\.part)
                     guard staged.cleanupAllowed, !parts.isEmpty, parts.count == old.parts.count,
                           zip(parts, old.parts).allSatisfy({ $0.0.sha256 == $0.1.sha256 && $0.0.bytes == $0.1.bytes && $0.0.role == $0.1.role }) else { continue }
+                    let proofStarted = Date()
                     let check = try await client.verify(parts)
-                    guard check.complete, check.backupVerified, check.cleanupEligible, !check.syntheticOnly,
+                    guard status.readyForRelease, check.confirmsCatalog(exportEnabled: status.exportEnabled),
+                          check.complete, check.backupVerified, check.cleanupEligible, !check.syntheticOnly,
                           check.items.allSatisfy({ $0.present && $0.backed }) else { continue }
                     var fresh = old
                     fresh.ingestStatus = try await Self.recheckIngest(old, client: client, status: status)
@@ -216,7 +220,16 @@ extension UploadModel {
                     fresh.backupVerified = true
                     fresh.remoteChecked = true
                     fresh.lastVerified = Date()
+                    fresh.releaseProofAt = proofStarted
                     try Task.checkCancellation()
+                    guard generation == queueGeneration, !restoreFailed else { return }
+                    if var record = try store.cached(old.id, scope: scope.key),
+                       record.receipt.receiptId == rid, record.receipt.parts == old.parts,
+                       record.modificationTime == stamp.timeIntervalSince1970 {
+                        record.receipt = fresh
+                        try store.updateRecord(record)
+                        galleryChanges.record(old.id, scope: scope.key)
+                    }
                     recordReceipt(fresh)
                     count += 1
                 } catch let error as URLError { throw error }
@@ -278,12 +291,12 @@ extension UploadModel {
         return (all, plan)
     }
 
-    static func resourceFilename(_ resource: PHAssetResource) -> String {
+    nonisolated static func resourceFilename(_ resource: PHAssetResource) -> String {
         if #available(iOS 27.0, *) { return resource.filename ?? "未命名项目" }
         return resource.originalFilename
     }
 
-    static func stage(
+    nonisolated static func stage(
         _ asset: PHAsset,
         allowNetwork: Bool,
         requireExactCleanupPolicy: Bool,

@@ -347,7 +347,7 @@ struct CollectionGrid: View {
                                     Button("隐私与隐藏设置", systemImage: "lock.shield") { folderPrivacy = link }
                                 }
                             }
-                            if allowPin {
+                            if allowPin && !link.unlocked && !(link.filter["folderPath"] != nil && store.hasUnlockedFolders) {
                                 Button(keys.contains(link.id) ? "取消置顶" : "置顶", systemImage: "pin") {
                                     var order = pins.split(separator:"\n").map(String.init)
                                     if keys.contains(link.id) { order.removeAll { $0 == link.id } } else { order.append(link.id) }
@@ -643,7 +643,7 @@ struct AlbumsHome: View {
                                                 if store.api?.session.isGlobalAdmin == true {
                                                     Button("隐私与隐藏设置", systemImage: "lock.shield") { treePrivacyFolder = link }
                                                 }
-                                            } else {
+                                            } else if store.api?.session.isReadOnly == false {
                                                 if !link.unlocked {
                                                     Button("创建分享链接", systemImage: "link") {
                                                         treeShareTarget = .folder(libraryId: lid, path: path, title: link.title)
@@ -723,6 +723,7 @@ struct AlbumsHome: View {
         }
         .galleryToast($treeToast)
         .onAppear { nasPins = UserDefaults.standard.string(forKey: nasKey) ?? "" }
+        .onChange(of: store.visibleScope) { nasPins = UserDefaults.standard.string(forKey: nasKey) ?? "" }
         .onChange(of: store.sync.layoutRevision) { _, _ in nasPins = UserDefaults.standard.string(forKey: nasKey) ?? "" }
         .onChange(of: nasPins) { _, value in
             if store.api != nil, (UserDefaults.standard.string(forKey: nasKey) ?? "") != value {

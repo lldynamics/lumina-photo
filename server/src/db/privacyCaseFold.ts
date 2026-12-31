@@ -12,6 +12,13 @@ export function privacyExactPath(value: string): string {
   return process.platform === 'darwin' ? value.normalize('NFC') : value;
 }
 
+// Mutations must keep compatibility characters and multi-character case
+// expansions (e.g. ß and ss) distinct. Only normalize canonical spellings
+// where the filesystem also treats them as aliases.
+export function filesystemCaseFold(value: string): string {
+  return privacyExactPath(value).toLowerCase();
+}
+
 /** Prefix equality is checked by the caller, potentially using normalized
  * spellings. Segment boundaries are stable even when Unicode lengths differ. */
 export function replaceFolderPrefix(value: string, target: string, source: string): string {

@@ -325,6 +325,53 @@ export function rootAttachment(root: string): string | null {
   return identifyRoot(root)?.attachment ?? null;
 }
 
+// SQLite NOCASE folds ASCII only. Lazily index the remaining spellings once
+// per connection. TEMP triggers follow writes and rollbacks without putting
+// a JS function in the persistent schema or in exported backups.
+function unicodeOwners(db: DatabaseSync, library: number, key: string) {
+  const version = db.prepare('PRAGMA main.data_version').get()!.data_version;
+  if (!db.prepare("SELECT 1 FROM sqlite_temp_schema WHERE name='lumina_unicode_paths'").get()) {
+    const addPaths = `
+      INSERT OR IGNORE INTO lumina_unicode_paths
+        SELECT NEW.library_id, lumina_privacy_fold(NEW.rel_path), NEW.id
+        WHERE length(NEW.rel_path) != length(CAST(NEW.rel_path AS BLOB));
+      INSERT OR IGNORE INTO lumina_unicode_paths
+        SELECT NEW.library_id, lumina_privacy_fold(NEW.live_photo_rel_path), NEW.id
+        WHERE length(NEW.live_photo_rel_path) != length(CAST(NEW.live_photo_rel_path AS BLOB));`;
+    db.exec(`
+      CREATE TEMP TABLE lumina_unicode_version (revision INTEGER);
+      CREATE TEMP TABLE lumina_unicode_paths (
+        library_id INTEGER, folded TEXT, media_id INTEGER,
+        PRIMARY KEY(library_id, folded, media_id)
+      ) WITHOUT ROWID;
+      CREATE INDEX temp.lumina_unicode_media ON lumina_unicode_paths(media_id);
+      CREATE TEMP TRIGGER lumina_unicode_add AFTER INSERT ON main.media
+        BEGIN ${addPaths} END;
+      CREATE TEMP TRIGGER lumina_unicode_move
+        AFTER UPDATE OF id,library_id,rel_path,live_photo_rel_path ON main.media
+        BEGIN DELETE FROM lumina_unicode_paths WHERE media_id=OLD.id; ${addPaths} END;
+      CREATE TEMP TRIGGER lumina_unicode_delete AFTER DELETE ON main.media
+        BEGIN DELETE FROM lumina_unicode_paths WHERE media_id=OLD.id; END;
+    `);
+  }
+  // Other connections do not install our TEMP triggers. Rebuild after an
+  // external commit. Record the version last so an interrupted fill retries.
+  if (db.prepare('SELECT revision FROM temp.lumina_unicode_version').get()?.revision !== version) {
+    db.exec(`
+      DELETE FROM temp.lumina_unicode_version;
+      DELETE FROM temp.lumina_unicode_paths;
+      INSERT OR IGNORE INTO temp.lumina_unicode_paths
+        SELECT library_id,lumina_privacy_fold(rel_path),id FROM media
+        WHERE length(rel_path) != length(CAST(rel_path AS BLOB))
+        UNION ALL
+        SELECT library_id,lumina_privacy_fold(live_photo_rel_path),id FROM media
+        WHERE live_photo_rel_path IS NOT NULL AND length(live_photo_rel_path) != length(CAST(live_photo_rel_path AS BLOB));
+    `);
+    db.prepare('INSERT INTO temp.lumina_unicode_version VALUES(?)').run(version);
+  }
+  return db.prepare('SELECT media_id AS id FROM temp.lumina_unicode_paths WHERE library_id=? AND folded=?').all(library, key);
+}
+
 /** Indexed lookups cover the primary and motion tracks of historical nested libraries. */
 export function retainedFileLookup(db: DatabaseSync, excluded: Set<number>) {
   const roots = db.prepare('SELECT id, root_path FROM libraries').all().map(row => {
@@ -336,10 +383,6 @@ export function retainedFileLookup(db: DatabaseSync, excluded: Set<number>) {
      UNION ALL SELECT id FROM media WHERE library_id = ? AND live_photo_rel_path = ? ${collation}`);
   const exact = byPath('');
   const insensitive = byPath('COLLATE NOCASE');
-  // SQLite NOCASE only folds ASCII. Keep the indexed path for ordinary names
-  // and check other case pairs explicitly on case-insensitive volumes.
-  const unicode = db.prepare(`SELECT id FROM media WHERE library_id = ? AND
-    (lumina_privacy_fold(rel_path) = ? OR lumina_privacy_fold(live_photo_rel_path) = ?)`);
   const kept = (row: Record<string, unknown>) => !excluded.has(toNumber(row.id));
   return (candidate: string) => {
     const canonical = canonicalTargetBestEffort(candidate);
@@ -355,7 +398,7 @@ export function retainedFileLookup(db: DatabaseSync, excluded: Set<number>) {
       const nonAscii = rel.replace(/[\x00-\x7f]/g, '');
       if (nonAscii.toUpperCase() === nonAscii.toLowerCase() && rel.normalize('NFC') === rel.normalize('NFD')) return false;
       const key = privacyCaseFold(rel);
-      return unicode.all(root.id, key, key).some(kept);
+      return insensitive.all(root.id, key, root.id, key).some(kept) || unicodeOwners(db, root.id, key).some(kept);
     });
   };
 }

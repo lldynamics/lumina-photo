@@ -21,6 +21,8 @@ struct WallInspectorPane: View {
 
     var body: some View {
         let favorite = store.favoriteState(for: focused)
+        let writableNAS = store.api?.session.isReadOnly == false
+        let canEdit = focused.local != nil || writableNAS
         let isLiked = favorite.liked
         VStack(spacing: 0) {
             HStack {
@@ -37,13 +39,14 @@ struct WallInspectorPane: View {
             HStack(spacing: 6) {
                 Button {
                     actions.favorite([focused], value: !isLiked, store: store, work: work,
-                                     both: focused.local != nil && focused.remote != nil)
+                                     both: favorite.paired)
                 } label: {
                     Image(systemName: favorite.symbol)
                         .foregroundStyle(isLiked ? Color.pink : Color.primary)
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .tint(isLiked ? .pink : nil)
+                .disabled(!canEdit)
                 .accessibilityLabel(isLiked ? "取消收藏" : "收藏")
                 if !focused.video {
                     Button { edit() } label: {
@@ -55,7 +58,7 @@ struct WallInspectorPane: View {
                         Image(systemName: "macwindow.badge.plus").frame(maxWidth: .infinity, minHeight: 44)
                     }.accessibilityLabel("在新窗口打开")
                 }
-                if let remote = focused.remote, store.api != nil, !store.offline {
+                if let remote = focused.remote, writableNAS, !store.offline {
                     Button {
                         share(.selection([remote.id], title: remote.filename))
                     } label: {
@@ -66,7 +69,7 @@ struct WallInspectorPane: View {
                     Image(systemName: "trash").frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .tint(.red)
-                .disabled(store.changingPhotos || actions.busy)
+                .disabled(!canEdit || store.changingPhotos || actions.busy)
                 .accessibilityLabel("删除")
             }
             .buttonStyle(.bordered)
@@ -79,7 +82,7 @@ struct WallInspectorPane: View {
                 }
                 Button("加入相册", systemImage: "rectangle.stack.badge.plus") {
                     addToAlbum()
-                }
+                }.disabled(!canEdit)
             }.font(.subheadline).buttonStyle(.bordered).padding(.vertical, 6)
             Text("方向键切换 · F 收藏 · 0–5 评星").font(.caption2).foregroundStyle(.secondary)
             PhotoDetails(item: focused).id(focused.id + String(ratingRevision))

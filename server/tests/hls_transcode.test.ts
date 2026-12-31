@@ -18,6 +18,7 @@ import { registerShareRoutes } from '../src/routes/shares.js';
 import { hlsSlots, privateVideoSlots, streamSlots } from '../src/media/encodeSlots.js';
 import type { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 import { openCheckedReadFile } from '../src/media/osTrash.js';
+import { encodeHlsWithFallback } from '../src/media/videoHls.js';
 import {
   acquireReusableFileLease,
   buildHlsMasterPlaylist,
@@ -30,6 +31,8 @@ import {
   hlsCacheKey,
   isActiveVideoCacheFile,
   isHdrColorTransfer,
+  pruneCacheDirectory,
+  watchTranscodeProgress,
 } from '../src/media/videoPipeline.js';
 
 function createHlsTestApp(
@@ -69,6 +72,44 @@ function createHlsTestApp(
   return { app, cfg };
 }
 
+test('paused transcodes recheck permission and only real progress renews their bounded grace period', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  let stops = 0;
+  const paused = watchTranscodeProgress(() => true, undefined, () => { stops++; });
+  t.mock.timers.tick(60_000);
+  assert.equal(stops, 0);
+  paused.progress();
+  t.mock.timers.tick(60_000);
+  assert.equal(stops, 0);
+  t.mock.timers.tick(60_000);
+  assert.equal(stops, 1);
+  const revoked = watchTranscodeProgress(() => true, () => { throw new Error('revoked'); }, () => { stops++; });
+  t.mock.timers.tick(5000);
+  t.mock.timers.tick(5000);
+  assert.equal(stops, 2);
+  revoked.clear();
+  t.mock.timers.tick(120_000);
+  assert.equal(stops, 2);
+});
+
+test('HLS pruning removes only empty inactive sessions, including abandoned nested directories', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-hls-prune-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  for (const name of ['active', 'empty/nested', 'old', 'busy']) await fs.mkdir(path.join(root, name), { recursive: true });
+  await fs.writeFile(path.join(root, 'old', 'seg.ts'), 'expired');
+  await fs.writeFile(path.join(root, 'busy', 'incomplete.tmp'), 'busy');
+  const options = {
+    dirPath: root, inFlight: new Map(), maxBytes: 1, targetFraction: 0.5, recursive: true,
+    fileFilter: (name: string) => name.endsWith('.ts'),
+    canRemoveDir: (dir: string) => path.basename(dir) !== 'active',
+  };
+  await pruneCacheDirectory(options);
+  assert.deepEqual((await fs.readdir(root)).sort(), ['active', 'busy']);
+  await fs.mkdir(path.join(root, 'abandoned'));
+  await pruneCacheDirectory(options);
+  assert.deepEqual((await fs.readdir(root)).sort(), ['active', 'busy']);
+});
+
 test('buildHlsPlaylist emits deterministic VOD playlist and rejects invalid durations', () => {
   const m3u8 = buildHlsPlaylist(10.5, 4, '720');
   assert.ok(m3u8.startsWith('#EXTM3U\n'));
@@ -80,6 +121,23 @@ test('buildHlsPlaylist emits deterministic VOD playlist and rejects invalid dura
   assert.ok(m3u8.trimEnd().endsWith('#EXT-X-ENDLIST'));
   assert.throws(() => buildHlsPlaylist(0), { statusCode: 422 });
   assert.throws(() => buildHlsPlaylist(-5), { statusCode: 422 });
+  assert.throws(() => buildHlsPlaylist(400_001, 4, '720', () => assert.fail('must reject before expanding segments')), { statusCode: 422 });
+  assert.throws(() => buildHlsPlaylist(5, NaN), { statusCode: 422 });
+});
+
+test('HDR HLS retries failed hardware output in software, then without tonemapping', async () => {
+  const attempts: unknown[] = [];
+  await encodeHlsWithFallback('videotoolbox', true, async (encoder, tonemap, retry) => {
+    attempts.push([encoder, tonemap, retry]);
+    if (encoder || tonemap) throw new Error('unsupported');
+  });
+  assert.deepEqual(attempts, [['videotoolbox', true, false], [null, true, true], [null, false, true]]);
+  let calls = 0;
+  await assert.rejects(encodeHlsWithFallback(null, false, async () => {
+    calls++;
+    throw new Error('no further fallback');
+  }), /no further fallback/);
+  assert.equal(calls, 1);
 });
 
 test('buildHlsSegmentArgs sets short-edge scaling, MPEG-TS offset and encoder flags', () => {
@@ -175,6 +233,27 @@ test('authenticated HLS playlist and on-demand MPEG-TS segment routes transcode,
   const seg1Cached = await app.inject({ method: 'GET', url: '/api/media/1/hls/seg-00001.ts?quality=720' });
   assert.equal(seg1Cached.statusCode, 200);
   assert.deepEqual(seg1Cached.rawPayload, seg1.rawPayload);
+
+  // Another share can publish its own encoding between cache lookup and open.
+  const statFile = fs.stat.bind(fs);
+  const replacement = Buffer.concat([seg1.rawPayload, seg1.rawPayload.subarray(0, 188)]);
+  let replaced = false;
+  const race = t.mock.method(fs, 'stat', async (...args: Parameters<typeof statFile>) => {
+    const previous = await statFile(...args);
+    const file = String(args[0]);
+    if (!replaced && path.basename(file) === 'seg-00001.ts') {
+      replaced = true;
+      await fs.writeFile(file + '.tmp.ts', replacement);
+      await fs.rename(file + '.tmp.ts', file);
+    }
+    return previous;
+  });
+  const republished = await app.inject('/api/media/1/hls/seg-00001.ts?quality=720');
+  race.mock.restore();
+  assert.equal(replaced, true);
+  assert.equal(republished.statusCode, 200);
+  assert.deepEqual(republished.rawPayload, replacement);
+  assert.equal(Number(republished.headers['content-length']), republished.rawPayload.length);
 
   // 6. Revoked access blocks cached segment immediately.
   accessGranted = false;
@@ -313,6 +392,15 @@ test('HDR tone-mapping, ABR master playlist, remux fast-path and stripMetadata c
   const openedA = await openCheckedReadFile(sampleFile, root);
   const openedB = await openCheckedReadFile(sampleFile, root);
   try {
+    const first = new AbortController();
+    const abandoned = acquireReusableFileLease(openedA, tmpDir, first.signal, undefined, 0);
+    const waiting = acquireReusableFileLease(openedB, tmpDir, new AbortController().signal, undefined, 0);
+    first.abort();
+    const [cancelled, active] = await Promise.allSettled([abandoned, waiting]);
+    assert.equal(cancelled.status, 'rejected');
+    assert.equal(active.status, 'fulfilled');
+    assert.deepEqual(await fs.readFile(active.value.file), await fs.readFile(sampleFile));
+    await active.value.remove();
     const leaseA = await acquireReusableFileLease(openedA, tmpDir, new AbortController().signal, undefined, 0);
     const leaseB = await acquireReusableFileLease(openedB, tmpDir, new AbortController().signal, undefined, 0);
     assert.equal(leaseA.file, leaseB.file, 'concurrent callers share a single leased file copy');

@@ -1,4 +1,4 @@
-import { pruneCacheDirectory, spawnFfmpeg } from './videoJobs.js';
+import { pruneCacheDirectory, sendAccessGuardedStream, spawnFfmpeg } from './videoJobs.js';
 import {
   isHdrColorTransfer,
   probeVideo,
@@ -7,6 +7,7 @@ import {
   detectTonemapFilterAvailable,
   detectHardwareVideoEncoder,
   HLS_SEGMENT_SECONDS,
+  hlsSegmentCount,
   buildHlsMasterPlaylist,
   buildHlsPlaylist,
   canRemuxHlsStream,
@@ -26,10 +27,25 @@ import { fileRevision } from './hash.js';
 import { hlsSlots } from './encodeSlots.js';
 import { openCheckedReadFile } from './osTrash.js';
 
+// A worker can continue on behalf of any remaining viewer. Every viewer
+// must also pass its own check before it receives the resulting bytes.
+class HlsViewers extends Set<() => void> {
+  check = () => {
+    let failure: unknown;
+    for (const check of this) {
+      try {
+        check();
+        return;
+      } catch (error) { failure = error; }
+    }
+    throw failure ?? new Error('请求已关闭');
+  };
+}
+
 interface HlsJobEntry {
   promise: Promise<string>;
   controller: AbortController;
-  subscribers: number;
+  viewers: HlsViewers;
   settled: boolean;
 }
 
@@ -52,8 +68,8 @@ function releaseHlsFile(segPath: string): void {
 // does not copy the entire source video to tmpDir on every 4-second segment.
 interface HlsSourceLease {
   file: string;
-  size: bigint;
-  refs: number;
+  viewers: HlsViewers;
+  controller: AbortController;
   ready: Promise<void>;
   idleTimer: NodeJS.Timeout | null;
 }
@@ -62,7 +78,7 @@ const hlsSourceLeasePaths = new Set<string>();
 const HLS_LEASE_IDLE_MS = 60_000;
 
 export function isActiveHlsFile(file: string): boolean {
-  return hlsActiveFiles.has(file) || hlsSegmentJobs.has(file) || hlsSourceLeasePaths.has(file);
+  return hlsActiveFiles.has(file) || hlsSourceLeasePaths.has(file);
 }
 
 export async function acquireReusableFileLease(
@@ -73,10 +89,10 @@ export async function acquireReusableFileLease(
   idleMs = HLS_LEASE_IDLE_MS,
 ): Promise<{ file: string; fd: undefined; remove: () => Promise<void> }> {
   signal.throwIfAborted();
+  checkAccess?.();
   const rev = fileRevision(opened.stat);
-  const key = createHash('sha256').update(`hls-src-v1|${rev}`).digest('hex').slice(0, 40);
+  const key = createHash('sha256').update(`hls-src-v1|${tmpDir}|${rev}`).digest('hex').slice(0, 40);
   const leaseDir = path.join(tmpDir, 'hls-sources');
-  const leaseFile = path.join(leaseDir, `${key}.src`);
 
   let lease = hlsSourceLeases.get(key);
   if (lease) {
@@ -84,14 +100,15 @@ export async function acquireReusableFileLease(
       clearTimeout(lease.idleTimer);
       lease.idleTimer = null;
     }
-    lease.refs++;
   } else {
     const size = Number(opened.stat.size);
     if (!Number.isSafeInteger(size) || size <= 0) throw new Error('视频尺寸无效');
+    const controller = new AbortController();
+    const viewers = new HlsViewers();
+    const leaseFile = path.join(leaseDir, `${key}.${randomUUID()}.src`);
     const ready = (async () => {
-      const existing = await fsPromises.stat(leaseFile).catch(() => null);
-      if (existing && existing.isFile() && BigInt(existing.size) === opened.stat.size) return;
       const space = await fsPromises.statfs(tmpDir, { bigint: true });
+      controller.signal.throwIfAborted();
       if (space.bavail * space.bsize < opened.stat.size + BigInt(DISK_RESERVE)) {
         throw Object.assign(new Error('可用空间不足，无法准备视频输入'), { statusCode: 507 });
       }
@@ -100,61 +117,54 @@ export async function acquireReusableFileLease(
       try {
         await pipeline(
           opened.handle.createReadStream({ start: 0, end: size - 1, autoClose: false }),
-          createAccessGuardTransform(checkAccess),
+          createAccessGuardTransform(viewers.check),
           fs.createWriteStream(tmpCopy, { flags: 'wx', mode: 0o600 }),
-          { signal },
+          { signal: controller.signal },
         );
         if (fileRevision(await opened.handle.stat({ bigint: true })) !== rev) {
           throw new Error('视频源文件在准备期间已变化');
         }
+        viewers.check();
         await fsPromises.rename(tmpCopy, leaseFile);
       } catch (err) {
         await fsPromises.rm(tmpCopy, { force: true }).catch(() => debugFallback('videoPipeline.removeLeaseCopy'));
         throw err;
       }
     })();
-    lease = { file: leaseFile, size: opened.stat.size, refs: 1, ready, idleTimer: null };
+    lease = { file: leaseFile, controller, viewers, ready, idleTimer: null };
     hlsSourceLeases.set(key, lease);
     hlsSourceLeasePaths.add(leaseFile);
   }
 
-  let released = false;
-  const release = async () => {
-    if (released) return;
-    released = true;
-    const current = hlsSourceLeases.get(key);
-    if (!current || current !== lease) return;
-    current.refs = Math.max(0, current.refs - 1);
-    if (current.refs === 0) {
-      if (idleMs <= 0) {
-        hlsSourceLeases.delete(key);
-        hlsSourceLeasePaths.delete(current.file);
-        await fsPromises.rm(current.file, { force: true }).catch(() => debugFallback('videoPipeline.removeLease'));
-      } else {
-        current.idleTimer = setTimeout(() => {
-          if (hlsSourceLeases.get(key) === current && current.refs === 0) {
-            hlsSourceLeases.delete(key);
-            hlsSourceLeasePaths.delete(current.file);
-            void fsPromises.rm(current.file, { force: true }).catch(() => debugFallback('videoPipeline.removeLease'));
-          }
-        }, idleMs).unref();
-      }
-    }
+  const current = lease;
+  const viewer = () => { signal.throwIfAborted(); checkAccess?.(); };
+  current.viewers.add(viewer);
+  const dispose = async () => {
+    if (hlsSourceLeases.get(key) !== current || current.viewers.size) return;
+    hlsSourceLeases.delete(key);
+    current.controller.abort();
+    await current.ready.catch(() => debugFallback('videoPipeline.discardIncompleteLease'));
+    hlsSourceLeasePaths.delete(current.file);
+    await fsPromises.rm(current.file, { force: true }).catch(() => debugFallback('videoPipeline.removeLease'));
   };
-
+  const release = async (failed = false) => {
+    if (!current.viewers.delete(viewer) || current.viewers.size) return;
+    if (failed || idleMs <= 0) await dispose();
+    else current.idleTimer = setTimeout(() => void dispose(), idleMs).unref();
+  };
+  const cancel = () => { void release(true); };
+  signal.addEventListener('abort', cancel, { once: true });
   try {
-    await lease.ready;
-    return { file: lease.file, fd: undefined, remove: release };
+    // The copy may still be using this caller's opened handle. Keep it
+    // alive until ready settles, even when only another viewer remains.
+    await current.ready;
+    viewer();
+    return { file: current.file, fd: undefined, remove: () => release() };
   } catch (err) {
-    if (hlsSourceLeases.get(key) === lease) {
-      lease.refs = Math.max(0, lease.refs - 1);
-      if (lease.refs === 0) {
-        hlsSourceLeases.delete(key);
-        hlsSourceLeasePaths.delete(lease.file);
-        await fsPromises.rm(lease.file, { force: true }).catch(() => debugFallback('videoPipeline.removeLease'));
-      }
-    }
+    await release(true);
     throw err;
+  } finally {
+    signal.removeEventListener('abort', cancel);
   }
 }
 
@@ -256,7 +266,7 @@ export async function serveHlsMasterPlaylist(
   const opened = await openCheckedReadFile(opts.filePath, opts.libraryRoot);
   try {
     opts.checkAccess?.();
-    await resolveVideoDurationSec(opts.filePath, opened.stat, opts.durationMs);
+    hlsSegmentCount(await resolveVideoDurationSec(opts.filePath, opened.stat, opts.durationMs));
     let width = opts.width ?? 0;
     let height = opts.height ?? 0;
     if (width <= 0 || height <= 0) {
@@ -311,6 +321,25 @@ export async function serveHlsPlaylist(
   }
 }
 
+export async function encodeHlsWithFallback(
+  encoder: HardwareVideoEncoder,
+  tonemap: boolean,
+  encode: (encoder: HardwareVideoEncoder, tonemap: boolean, retry: boolean) => Promise<void>,
+) {
+  let retry = false;
+  for (;;) {
+    try {
+      await encode(encoder, tonemap, retry);
+      return;
+    } catch (err) {
+      if (encoder) encoder = null;
+      else if (tonemap) tonemap = false;
+      else throw err;
+      retry = true;
+    }
+  }
+}
+
 export async function serveHlsSegment(
   req: FastifyRequest,
   reply: FastifyReply,
@@ -333,6 +362,7 @@ export async function serveHlsSegment(
   const quality = opts.quality ?? '1080';
   const opened = await openCheckedReadFile(opts.filePath, opts.libraryRoot);
   let closedOpened = false;
+  let heldSegment: string | undefined;
   const closeOpened = async () => {
     if (!closedOpened) {
       closedOpened = true;
@@ -347,7 +377,7 @@ export async function serveHlsSegment(
       getCachedVideoMeta(opts.filePath, opened.stat).catch(() => null),
       detectTonemapFilterAvailable().catch(() => false),
     ]);
-    const totalSegments = Math.max(1, Math.ceil(durationSec / HLS_SEGMENT_SECONDS));
+    const totalSegments = hlsSegmentCount(durationSec);
     if (opts.segmentIndex >= totalSegments) {
       return reply.code(404).send({ error: 'HLS 分片超出视频范围' });
     }
@@ -367,18 +397,23 @@ export async function serveHlsSegment(
     const segName = `seg-${String(opts.segmentIndex).padStart(5, '0')}.ts`;
     const segPath = path.join(sessionDir, segName);
 
+    retainHlsFile(segPath);
+    heldSegment = segPath;
     const existing = await fsPromises.stat(segPath).catch(() => null);
     if (!existing || !existing.isFile() || existing.size <= 0) {
       if (await diskSpace(opts.cfg).check() === 'blocked') {
         return reply.code(507).send({ error: DISK_MESSAGE });
       }
-      let entry = hlsSegmentJobs.get(segPath);
-      if (!entry) {
+      // Only merge active jobs charged to the same quota. Completed
+      // segments are still reusable across equivalent output profiles.
+      const jobKey = `${segPath}|${opts.shareId ?? 'gallery'}`;
+      let entry = hlsSegmentJobs.get(jobKey);
+      if (!entry || entry.controller.signal.aborted) {
         const expectedRevision = fileRevision(opened.stat);
         const controller = new AbortController();
         const created: HlsJobEntry = {
           controller,
-          subscribers: 0,
+          viewers: new HlsViewers(),
           settled: false,
           promise: Promise.resolve(''),
         };
@@ -390,13 +425,13 @@ export async function serveHlsSegment(
           try {
             releaseSlot = await hlsSlots.acquire(controller.signal, opts.shareId);
             controller.signal.throwIfAborted();
-            opts.checkAccess?.();
+            created.viewers.check();
             await fsPromises.mkdir(sessionDir, { recursive: true });
             jobOpened = await openCheckedReadFile(opts.filePath, opts.libraryRoot);
             if (fileRevision(jobOpened.stat) !== expectedRevision) throw new Error('视频文件已变化');
-            const input = await acquireHlsSeekableInput(jobOpened, opts.cfg.tmpDir, controller.signal, opts.checkAccess);
+            const input = await acquireHlsSeekableInput(jobOpened, opts.cfg.tmpDir, controller.signal, created.viewers.check);
             try {
-              opts.checkAccess?.();
+              created.viewers.check();
               const hwEncoder = remux ? null : await detectHardwareVideoEncoder(controller.signal);
               const encodeWith = (encoder: HardwareVideoEncoder, useRemux: boolean, useTonemap: boolean, fd = input.fd) =>
                 spawnFfmpeg(
@@ -417,14 +452,14 @@ export async function serveHlsSegment(
               const retryWithFallback = async (encoder: HardwareVideoEncoder, useTonemap: boolean) => {
                 controller.signal.throwIfAborted();
                 await fsPromises.rm(tmpPath, { force: true }).catch(() => debugFallback('videoPipeline.removeSegment'));
-                opts.checkAccess?.();
+                created.viewers.check();
                 if (input.fd === undefined) {
                   await encodeWith(encoder, false, useTonemap);
                 } else {
                   const fresh = await openCheckedReadFile(opts.filePath, opts.libraryRoot);
                   try {
                     if (fileRevision(fresh.stat) !== expectedRevision) throw new Error('视频文件已变化');
-                    opts.checkAccess?.();
+                    created.viewers.check();
                     await encodeWith(encoder, false, useTonemap, fresh.handle.fd);
                   } finally {
                     await fresh.handle.close().catch(() => debugFallback('videoPipeline.closeRetryInput'));
@@ -444,24 +479,14 @@ export async function serveHlsSegment(
                     await retryWithFallback(null, false);
                   }
                 }
-              } else if (hwEncoder) {
-                try {
-                  await encodeWith(hwEncoder, false, hdrTonemap);
-                } catch {
-                  await retryWithFallback(null, hdrTonemap);
-                }
               } else {
-                try {
-                  await encodeWith(null, false, hdrTonemap);
-                } catch (err) {
-                  if (!hdrTonemap) throw err;
-                  await retryWithFallback(null, false);
-                }
+                await encodeHlsWithFallback(hwEncoder, hdrTonemap, (encoder, tonemap, retry) =>
+                  retry ? retryWithFallback(encoder, tonemap) : encodeWith(encoder, false, tonemap));
               }
             } finally {
               await input.remove();
             }
-            opts.checkAccess?.();
+            created.viewers.check();
             await fsPromises.rename(tmpPath, segPath);
             if (Date.now() - lastHlsPruneAt > 60_000) {
               lastHlsPruneAt = Date.now();
@@ -471,7 +496,8 @@ export async function serveHlsSegment(
                 recursive: true,
                 maxBytes: Math.min(2 * 1024 * 1024 * 1024, Math.max(128 * 1024 * 1024, Math.floor(opts.cfg.lgCacheMaxBytes / 2))),
                 fileFilter: (name) => name.endsWith('.ts') && !name.includes('.tmp.'),
-                canDelete: (full) => !hlsActiveFiles.has(full) && !hlsSegmentJobs.has(full),
+                canDelete: (full) => !hlsActiveFiles.has(full),
+                canRemoveDir: (dir) => !Array.from(hlsActiveFiles.keys()).some(file => path.dirname(file) === dir),
                 targetFraction: 0.75,
               }).catch(() => debugFallback('videoPipeline.pruneSegments'));
             }
@@ -484,22 +510,23 @@ export async function serveHlsSegment(
             created.settled = true;
             releaseHlsFile(segPath);
             releaseSlot?.();
-            if (hlsSegmentJobs.get(segPath) === created) hlsSegmentJobs.delete(segPath);
+            if (hlsSegmentJobs.get(jobKey) === created) hlsSegmentJobs.delete(jobKey);
           }
         })();
-        hlsSegmentJobs.set(segPath, created);
+        hlsSegmentJobs.set(jobKey, created);
         entry = created;
       }
 
       // Reference-counted subscription: disconnecting one client only aborts FFmpeg
       // when zero active subscribers remain waiting on this segment.
-      entry.subscribers++;
+      const viewer = () => opts.checkAccess?.();
+      entry.viewers.add(viewer);
       let unsubscribed = false;
       const unsubscribe = () => {
         if (unsubscribed) return;
         unsubscribed = true;
-        entry!.subscribers = Math.max(0, entry!.subscribers - 1);
-        if (entry!.subscribers === 0 && !entry!.settled) {
+        entry!.viewers.delete(viewer);
+        if (!entry!.viewers.size && !entry!.settled) {
           entry!.controller.abort(new Error('请求已关闭'));
         }
       };
@@ -529,28 +556,28 @@ export async function serveHlsSegment(
     opts.checkAccess?.();
     if (req.raw.aborted || reply.raw.destroyed) return reply;
 
-    const segStat = existing && existing.isFile() && existing.size > 0 ? existing : await fsPromises.stat(segPath);
-    retainHlsFile(segPath);
-    let releasedActive = false;
-    const releaseActive = () => {
-      if (releasedActive) return;
-      releasedActive = true;
-      releaseHlsFile(segPath);
-    };
-    const stream = fs.createReadStream(segPath);
-    const guarded = createAccessGuardTransform(opts.checkAccess, () => stream.destroy());
-    reply.raw.once('close', releaseActive);
-    guarded.once('close', releaseActive);
-    stream.once('error', (err) => guarded.destroy(err));
-    stream.pipe(guarded);
-
-    return reply
-      .code(200)
-      .header('Content-Type', 'video/mp2t')
-      .header('Content-Length', String(segStat.size))
-      .header('Cache-Control', 'private, no-store')
-      .send(guarded);
+    // A second share can publish a different encoding at the same path.
+    // The length and stream must belong to the same open file.
+    const segment = await fsPromises.open(segPath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    try {
+      const stat = await segment.stat();
+      if (!stat.isFile() || stat.size <= 0) throw new Error('HLS 分片文件无效');
+      opts.checkAccess?.();
+      if (req.raw.aborted || reply.raw.destroyed) return reply;
+      reply.code(200)
+        .header('Content-Type', 'video/mp2t')
+        .header('Content-Length', String(stat.size))
+        .header('Cache-Control', 'private, no-store');
+      const stream = segment.createReadStream();
+      stream.once('close', () => releaseHlsFile(segPath));
+      heldSegment = undefined;
+      return sendAccessGuardedStream(reply, stream, opts.checkAccess);
+    } finally {
+      if (heldSegment) await segment.close();
+    }
   } finally {
+    if (heldSegment) releaseHlsFile(heldSegment);
     await closeOpened();
   }
 }

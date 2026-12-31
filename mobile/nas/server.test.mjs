@@ -1,14 +1,19 @@
 import test from 'node:test';
+import {MAX_PROOF_MS,signTransfer,validTransfer} from './transferSigning.mjs';
+import {createReceiptStore,receiptIdentity} from './receipts.mjs';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,readFile,stat,rm,unlink,symlink,readdir,rename} from 'node:fs/promises';
+import {mkdtemp,mkdir,realpath,writeFile,readFile,stat,rm,unlink,symlink,readdir,rename} from 'node:fs/promises';
 import {readdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {createHash} from 'node:crypto';
+import {createHash,randomBytes} from 'node:crypto';
 import {once} from 'node:events';
 import {request} from 'node:http';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {checkReceiverStorage,finishUpload,receiver,receiverAddress,receiverMode} from './server.mjs';
+process.env.LUMINA_TRANSFER_INBOX_KEY = randomBytes(32).toString('hex');
+const signedAck = value => JSON.stringify(signTransfer('ack',value));
+
 test('failed storage and cleanup keep both causes and remove other staged files before replying', async t => {
   const root = await mkdtemp(join(tmpdir(), 'lumina-finish-'));
   t.after(() => rm(root, {recursive:true, force:true}));
@@ -110,6 +115,13 @@ test('old iPhone copies skip transfer only for byte-matching originals, require 
   assert.equal((await verify([photo,motion])).complete,false,'stale catalog and equal length are insufficient');
 });
 
+test('receipt identities match the iOS space release vectors for a first pairing and a new owner', () => {
+  const parts = [{role:'photo',sha256:'b'.repeat(64),bytes:13}];
+  const key = owner => receiptIdentity('a'.repeat(64),'ios-test',parts,owner);
+  assert.equal(key(), 'd4f62accfcdb5423fd3ef07664af37878958446fcb2da1838288a4e95b60c40c');
+  assert.equal(key('0123456789abcdef0123456789abcdef'), 'db0e3195f92593c11c0610a1dfce5f541287b6d49e0bbe17347dde4a9be250cb');
+});
+
 test('sample restore reads only the matching independent parts of a device receipt, without changing cleanup', async t=>{
   const {createHmac}=await import('node:crypto');
   const root=await mkdtemp(join(tmpdir(),'lumina-readback-'));
@@ -133,7 +145,19 @@ test('sample restore reads only the matching independent parts of a device recei
   for(const [index,part] of resources.entries()) await writeFile(join(primary,'objects',part.sha256),[data,video][index]);
   const commit={deviceId:'uploading phone',filename:'fixture.heic',resources};
   assert.equal((await call('items/commit',a,{...commit,deviceId:'  '})).status,400);
+  const prove=(auth,i,body=[data,video][i])=>fetch(base+'objects/'+resources[i].sha256,{
+    method:'PUT',headers:{Authorization:'Bearer '+auth},body,
+  });
+  assert.equal((await call('items/commit',a,commit)).status,403);
+  assert.equal((await prove(a,0,Buffer.alloc(data.length))).status,422);
+  assert.equal((await prove(a,0)).status,200);
+  assert.equal((await call('items/commit',a,commit)).status,403);
+  assert.equal((await prove(a,1)).status,200);
   const {receiptId,committedAt}=await (await call('items/commit',a,commit)).json();
+  // iOS verifies this exact identity both at commit and before releasing originals.
+  const identity = [targetId,commit.deviceId,resources.map(r => r.role + ':' + r.sha256).sort()];
+  const receiptDigest = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+  assert.equal(receiptId, receiptDigest(identity), 'first pairing must keep the legacy iOS receipt ID');
   const body={...commit,serverId,targetId,receiptId,index:0};
   const sample=(changes,auth=a)=>call('restore/sample',auth,{...body,...changes});
   assert.equal((await sample({})).status,409);
@@ -150,10 +174,27 @@ test('sample restore reads only the matching independent parts of a device recei
   await unlink(photo); await writeFile(photo,data);
   const motion=join(backup,'objects',resources[1].sha256);
   await writeFile(motion,video);
-  const retry=await (await call('items/commit',other,{...commit,favorite:true})).json();
+  assert.equal((await call('items/commit',other,{...commit,favorite:true})).status,403);
+  assert.equal((await call('items/commit',other,{...commit,deviceId:'independent'})).status,403);
+  const retry=await (await call('items/commit',a,commit)).json();
   assert.equal(retry.receiptId,receiptId);
   assert.equal(retry.committedAt,committedAt);
+  assert.equal((await call('receipts/'+receiptId,other)).status,404);
+  assert.equal((await call('receipts/'+receiptId,token)).status,200);
+  assert.equal((await (await call('receipts/batch',other,{ids:[receiptId]})).json()).receipts[receiptId],null);
+  assert.equal((await (await call('verify',other,{resources})).json()).complete,false);
+  assert.equal((await (await call('verify/precheck',other,{items:[commit]})).json()).items[0].complete,false);
   assert.equal((await sample({},other)).status,403);
+  for (const i of [0,1]) assert.equal((await prove(other,i)).status,200);
+  const independent=await (await call('items/commit',other,{...commit,favorite:true})).json();
+  assert.notEqual(independent.receiptId,receiptId);
+  assert.equal(independent.receiptId,receiptDigest([...identity,'b'.repeat(32)]));
+  const pairedRetry=await (await call('items/commit',other,{...commit,favorite:true})).json();
+  assert.equal(pairedRetry.receiptId,independent.receiptId);
+  assert.equal(pairedRetry.committedAt,independent.committedAt);
+  assert.equal((await sample({receiptId:independent.receiptId},other)).status,200);
+  assert.equal((await sample({},other)).status,403);
+  assert.equal((await sample({receiptId:independent.receiptId},a)).status,403);
   assert.equal((await sample({},'unpaired')).status,401);
   const verdict=await (await call('verify',a,{resources})).json();
   assert.equal(verdict.cleanupEligible,false);
@@ -529,6 +570,13 @@ test('bound writes reject a new target on the same receiver before staging, retr
   assert.equal((await send(upload+'/complete',{},headers)).status,201);
   assert.equal((await other(path,data,headers,'PUT')).status,412);
   assert.equal((await other('bound/verify',entry,headers)).status,412);
+  for (const [route,body] of [['verify/batch',{items:[entry]}],['verify/precheck',{items:[entry]}],
+    ['receipts/batch',{ids:['1'.repeat(64)]}]]) {
+    assert.equal((await other('bound/'+route,body,headers)).status,412);
+    const verified=await send('bound/'+route,body,headers);
+    assert.equal(verified.status,200);
+    for (const [name,value] of Object.entries(headers)) assert.equal(verified.headers.get(name),value);
+  }
   assert.equal((await other('bound/items/commit',entry,headers)).status,412);
   assert.deepEqual(await readdir(join(p,'manifests')),[]);
   for (const reply of [await send(path,data,headers,'PUT'),await send('bound/verify',entry,headers),
@@ -734,10 +782,15 @@ test('receipt follows the exact handoff, retries reuse files, and album changes 
   assert.deepEqual(req.albumPaths,[...new Set(entry.albumPaths)].sort());
   assert.equal(req.favorite,true);
   const poll = async () => (await send('receipts/'+first.receiptId)).json();
-  const ack = {receiptId:first.receiptId,requestId:req.requestId,ingestStatus:'imported'};
+  const ack = {receiptId:first.receiptId,targetLabel:req.targetLabel,requestId:req.requestId,ingestStatus:'imported'};
   await writeFile(join(queue,'acks',name),JSON.stringify({...ack,requestId:'stale'}));
   assert.equal((await poll()).ingestStatus,'pending');
+  assert.ok(validTransfer('delivery',req));
   await writeFile(join(queue,'acks',name),JSON.stringify(ack));
+  assert.equal((await poll()).ingestStatus,'pending','an unsigned ACK cannot settle a receipt');
+  await writeFile(join(queue,'acks',name),'');
+  assert.equal((await poll()).ingestStatus,'pending','invalid JSON is isolated to its receipt');
+  await writeFile(join(queue,'acks',name),signedAck(ack));
   await unlink(join(exp,first.exportedPaths[0]));
   await unlink(join(queue,name));
   assert.equal((await poll()).ingestStatus,'imported');
@@ -750,7 +803,7 @@ test('receipt follows the exact handoff, retries reuse files, and album changes 
   assert.equal((await requests()).length,1);
   const newName = (await requests())[0];
   const next = JSON.parse(await readFile(join(queue,newName),'utf8'));
-  await writeFile(join(queue,'acks',newName),JSON.stringify({...ack,requestId:next.requestId,ingestStatus:'failed'}));
+  await writeFile(join(queue,'acks',newName),signedAck({...ack,requestId:next.requestId,ingestStatus:'failed'}));
   assert.equal((await poll()).ingestStatus,'failed');
   const retry = await commit({...entry,albumPaths:['旅行/露营','纪念']});
   assert.equal(retry.ingestStatus,'pending');
@@ -767,7 +820,7 @@ test('old gallery cannot turn an historical ACK and two receiver copies into a l
   const queue = join(exp,'.lumina-transfer');
   const name = (await readdir(queue)).find(name=>name.endsWith('.json'));
   const entry = JSON.parse(await readFile(join(queue,name),'utf8'));
-  await writeFile(join(queue,'acks',name),JSON.stringify({receiptId:entry.receiptId,requestId:entry.requestId,ingestStatus:'imported'}));
+  await writeFile(join(queue,'acks',name),signedAck({receiptId:entry.receiptId,targetLabel:entry.targetLabel,requestId:entry.requestId,ingestStatus:'imported'}));
   // No main-service proof handler is started (old gallery). The receiver
   // must not treat the old ACK as current, even though backup bytes match.
   const verdict = await (await send('verify',{resources:[part]})).json();
@@ -835,10 +888,20 @@ test('paired devices use independent credentials, persistent revocation and no s
   assert.equal((await send(phone,'devices/revoke',a)).status,403);
   assert.equal((await send(phone,'devices/revoke',b)).status,403);
   assert.equal((await send(pad)).status,200);
+  const chunks=join(primary,'.chunks');
+  const extra=JSON.stringify(resource(video,'video'));
+  const pending=await (await upload(pad,'','POST',extra)).json();
+  const leftover=await readFile(join(chunks,pending.uploadId,'meta.json'));
   assert.equal((await send(token,'devices/revoke',b)).status,200);
+  assert.deepEqual(await readdir(chunks),[]);
   assert.equal((await send(pad)).status,401);
   await new Promise(resolve=>s.close(resolve));
+  // A power loss between durable revocation and cleanup cannot restore
+  // the reservation, even if the entire staging directory is still there.
+  await mkdir(join(chunks,pending.uploadId));
+  await writeFile(join(chunks,pending.uploadId,'meta.json'),leftover);
   s=await start();
+  assert.deepEqual(await readdir(chunks),[]);
   assert.equal((await send(pad)).status,401);
   assert.equal((await send(phone)).status,200);
   assert.equal((await send(token)).status,200);
@@ -900,6 +963,11 @@ test('chunk sessions isolate device retries, keep legacy parts across restarts a
   assert.deepEqual((await (await phone('',meta)).json()).uploadedChunks,[0]);
   assert.equal((await pairedAgain('/'+next.uploadId+'/0',bytes.subarray(0,2*chunkSize),'PUT')).status,200);
   assert.equal((await pairedAgain('/'+next.uploadId+'/complete')).status,201);
+  // A different pairing's upload is not evidence that this device has
+  // the remaining bytes. Resume them before accepting the duplicate.
+  assert.equal((await phone('/'+legacy+'/complete')).status,409);
+  assert.equal((await phone('/'+legacy+'/1',bytes.subarray(chunkSize,2*chunkSize),'PUT')).status,200);
+  assert.equal((await phone('/'+legacy+'/2',bytes.subarray(2*chunkSize),'PUT')).status,200);
   assert.equal((await phone('/'+legacy+'/complete')).status,200);
   assert.deepEqual(await readdir(chunks),[]);
   assert.deepEqual(await readdir(join(primary,'objects')),[meta.sha256]);
@@ -1024,9 +1092,12 @@ test('lightweight batch precheck and batch receipt lookup advertise capabilities
   for (const name of reqFiles) {
     const reqObj = JSON.parse(await readFile(join(queueDir, name), 'utf8'));
     if (reqObj.receiptId === c1.receiptId) {
-      await writeFile(join(queueDir, 'acks', name), JSON.stringify({requestId: reqObj.requestId, receiptId: reqObj.receiptId, ingestStatus: 'imported'}));
+      await writeFile(join(queueDir, 'acks', name), signedAck({targetLabel:reqObj.targetLabel,requestId: reqObj.requestId, receiptId: reqObj.receiptId, ingestStatus: 'imported'}));
     }
   }
+  const corrupt = reqFiles.find(name => name.startsWith(c2.receiptId + '-'));
+  assert.ok(corrupt);
+  await writeFile(join(queueDir,'acks',corrupt),'{');
   const unknownId = '0'.repeat(64);
   const rbRes = await fetch(base + '/v1/receipts/batch', {
     method: 'POST', headers, body: JSON.stringify({ids: [c1.receiptId, c2.receiptId, unknownId, c1.receiptId]}),
@@ -1111,6 +1182,9 @@ test('receiver keeps storage identity across same-volume directory replacement',
   await rename(exp,exp+'-old');
   await mkdir(exp);
   assert.equal((await status()).targetBound,false);
+  const offlineProof=await (await send('verify',entry)).json();
+  assert.equal(offlineProof.catalogVerified,false);
+  assert.equal(offlineProof.cleanupEligible,false);
   assert.equal((await send('items/commit',entry)).status,503);
   assert.deepEqual(await readdir(exp),[]);
 
@@ -1119,4 +1193,373 @@ test('receiver keeps storage identity across same-volume directory replacement',
   assert.equal((await status()).primaryReady,false);
   assert.equal((await send('objects/'+part.sha256,data,{},'PUT')).status,503);
   assert.deepEqual(await readdir(join(p,'objects')),[]);
+});
+
+test('device lifetimes, pre-enrollment revocation and statistics remain independent of object authorization', async t=>{
+  const {createHmac}=await import('node:crypto');
+  const {DatabaseSync}=await import('node:sqlite');
+  const {openDevices}=await import('./devices.mjs');
+  const {realpath}=await import('node:fs/promises');
+  const root=await realpath(await mkdtemp(join(tmpdir(),'lumina-paired-test-')));
+  t.after(async()=>rm(root,{recursive:true,force:true}));
+  const pairingKey=randomBytes(32).toString('hex');
+  const device='3'.repeat(32);
+  const sign=identity=>'Bearer '+identity+'.'+createHmac('sha256',pairingKey).update(identity).digest('hex');
+  const issue=at=>sign('lb2.'+device+'.iPhone.'+at);
+  const legacy=sign('lb1.'+device+'.iPhone');
+  const valid=issue(Date.now());
+  const unused='4'.repeat(32);
+  const registry=join(root,'.lumina-devices.sqlite');
+  await assert.rejects(openDevices(root,pairingKey,0),/TTL_DAYS/);
+  let devices=await openDevices(root,pairingKey,1);
+  try {
+    assert.equal(devices.authenticate(issue(Date.now()-86_401_000)),null);
+    assert.equal(devices.authenticate(issue(Date.now()+61_000)),null);
+    assert.equal(devices.authenticate(valid),device);
+    assert.equal(devices.authenticate(legacy),device);
+    devices.revoke(unused);
+    assert.equal(devices.authenticate(sign('lb2.'+unused+'.iPhone.'+Date.now())),null);
+    const hash=resource(data).sha256;
+    devices.uploaded(device,hash,data.length);
+    assert.equal(devices.owns(device,hash,data.length),true);
+    const db=new DatabaseSync(registry);
+    try {
+      db.exec('UPDATE devices SET seen=0; UPDATE pairing_epoch SET started=0; BEGIN IMMEDIATE');
+      assert.equal(devices.authenticate(valid),device);
+      devices.committed(device);
+      assert.throws(()=>devices.revoke(device),/locked/);
+    } finally { db.close(); }
+    devices.close();
+    devices=await openDevices(root,pairingKey,1);
+    assert.equal(devices.authenticate(legacy),null);
+    assert.equal(devices.authenticate(valid),device);
+    assert.equal(devices.owns(device,hash,data.length),true);
+    assert.equal(devices.authenticate(sign('lb1.'+unused+'.iPad')),null);
+    await rename(registry,registry+'.saved');
+    await writeFile(registry,'replacement');
+    assert.throws(()=>devices.authenticate(valid),/changed/);
+    devices.committed(device);
+    assert.equal(await readFile(registry,'utf8'),'replacement');
+  } finally { devices.close(); }
+});
+
+test('receiver recovery reaps only owned orphan files after the last live lease closes', async t=>{
+  const {randomUUID}=await import('node:crypto');
+  const root=await mkdtemp(join(tmpdir(),'lumina-staging-test-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const primary=join(root,'primary'),backup=join(root,'backup'),exportDir=join(root,'export');
+  for(const dir of [primary,backup,exportDir]) await mkdir(dir);
+  const start=async()=>{
+    const s=await receiver({primary,backup,exportDir,token,syntheticOnly:true});
+    s.listen(0,'127.0.0.1');
+    await once(s,'listening');
+    t.after(()=>{ if (s.listening) s.close(); });
+    return s;
+  };
+  const first=await start();
+  const {id}=JSON.parse(await readFile(join(primary,'.transfer-server.json'),'utf8'));
+  const incoming=join(primary,'objects','.incoming-'+id+'-'+randomUUID());
+  const marker=join(exportDir,'.lumina-export-'+id+'-'+randomUUID());
+  const nested=join(exportDir,'2026','07','.lumina-export-'+id+'-'+randomUUID());
+  const other=join(exportDir,'.lumina-export-'+randomUUID()+'-'+randomUUID());
+  const retiring=join(primary,'.chunks','.retiring-'+randomUUID());
+  await mkdir(join(exportDir,'2026','07'),{recursive:true});
+  await mkdir(retiring);
+  for(const f of [incoming,marker,nested,other,join(retiring,'part-1')]) await writeFile(f,data);
+  const second=await start();
+  for(const f of [incoming,marker,nested,other]) assert.deepEqual(await readFile(f),data);
+  await new Promise(resolve=>first.close(resolve));
+  await new Promise(resolve=>second.close(resolve));
+  const third=await start();
+  for(const f of [incoming,marker,nested,retiring]) await assert.rejects(stat(f),{code:'ENOENT'});
+  assert.deepEqual(await readFile(other),data);
+  await new Promise(resolve=>third.close(resolve));
+});
+
+test('only explicitly trusted proxy IPs and CIDRs may set the right-most forwarded address',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'lumina-proxy-test-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const primary=join(root,'primary'),backup=join(root,'backup');
+  await mkdir(primary); await mkdir(backup);
+  const options={primary,backup,token,syntheticOnly:true,authMaxFailures:1};
+  for (const value of ['*','127.0.0.1/0','::1/129','127.0.0.1/32/32'])
+    await assert.rejects(receiver({...options,trustedProxies:value}),/TRUSTED_PROXIES/);
+  for (const trustedProxies of ['192.0.2.0/24','127.0.0.1','10.1.1.1, 127.0.0.0/8']) {
+    const s=await receiver({...options,trustedProxies});
+    s.listen(0,'127.0.0.1');
+    await once(s,'listening');
+    try {
+      const query=credential=>fetch('http://127.0.0.1:'+s.address().port+'/v1/status',
+        {headers:{Authorization:'Bearer '+credential,'X-Forwarded-For':'192.0.2.2, 192.0.2.9'}});
+      assert.equal((await query('wrong')).status,401);
+      assert.equal((await query(token)).status,trustedProxies==='192.0.2.0/24'?200:429);
+    } finally { await new Promise(resolve=>s.close(resolve)); }
+  }
+});
+
+async function syntheticReceiptStore(t, beforeHash) {
+  const root = await realpath(await mkdtemp(join(tmpdir(),'lumina-publish-')));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  const primary = join(root,'primary'), dir = join(root,'export'), manifestsRoot = join(primary,'manifests');
+  await mkdir(manifestsRoot,{recursive:true});
+  await mkdir(dir);
+  const {dev,ino} = await stat(dir);
+  const receipts = await createReceiptStore({
+    primary, manifestsRoot, exportRoot:{dir,dev,ino}, targetLabel:'7'.repeat(64), syntheticOnly:true,
+    reserveSpace: async () => () => {}, isAuthorized: () => true,
+    async digestFile(file) {
+      await beforeHash?.();
+      return resource(await readFile(file)).sha256;
+    },
+  });
+  const sourcePath = join(primary,'source.jpg');
+  await writeFile(sourcePath,data);
+  return {primary,dir,receipts,queue:join(dir,'.lumina-transfer'),photo:{...resource(data),sourcePath}};
+}
+
+test('phone publication rolls back only its own files and rejects duplicate live resource names', async t => {
+  const {dir,receipts,photo,queue} = await syntheticReceiptStore(t);
+  const entry = {filename:'img.JPG'};
+  const still = {...photo,role:'live-photo'};
+  const movie = {...resource(video,'live-video'),filename:'img.mov',sourcePath:join(dir,'absent.mov')};
+  await assert.rejects(receipts.commit(entry,[still,{...movie,filename:'img.jpg'}]),{status:400});
+  await assert.rejects(receipts.commit(entry,[still,movie]),{code:'ENOENT'});
+  const folder = join(dir,'Unsorted');
+  assert.deepEqual(await readdir(folder),[]);
+  await writeFile(join(folder,entry.filename),data);
+  await assert.rejects(receipts.commit(entry,[still,movie]),{code:'ENOENT'});
+  assert.deepEqual(await readFile(join(folder,entry.filename)),data);
+  assert.deepEqual(await readdir(queue),['acks']);
+});
+
+test('interrupted export without a journal keeps the scan barrier and all originals',async t=>{
+  const {randomUUID}=await import('node:crypto');
+  const {primary,dir,receipts}=await syntheticReceiptStore(t);
+  const backup=join(primary,'..','backup');
+  await mkdir(backup);
+  const serverId=receipts.serverId;
+  const marker=join(dir,'.lumina-export-'+serverId+'-'+randomUUID());
+  const record=JSON.stringify({serverId,receiptId:'f'.repeat(64)});
+  await writeFile(marker,record);
+  await writeFile(join(dir,'still.jpg'),data);
+  await assert.rejects(receiver({primary,backup,exportDir:dir,token,syntheticOnly:true}),/Missing interrupted delivery/);
+  assert.equal(await readFile(marker,'utf8'),record);
+  assert.deepEqual(await readFile(join(dir,'still.jpg')),data);
+});
+
+for (const smb of [false,true]) test('interrupted ' + (smb ? 'SMB copy' : 'Live link') + ' stays fenced until recovery and retry',async t=>{
+  const {default:fs}=await import('node:fs/promises');
+  const {syncBuiltinESMExports}=await import('node:module');
+  const {primary,dir,receipts,photo,queue}=await syntheticReceiptStore(t);
+  const backup=join(primary,'..','backup');
+  await mkdir(backup);
+  const still={...photo,role:'live-photo'};
+  const motion={...resource(video,'live-video'),filename:'img.mov',sourcePath:join(primary,'movie')};
+  const dest=join(dir,'Unsorted','img.jpg');
+  const commit=()=>receipts.commit({filename:'img.jpg'},[still,motion]);
+  const originalUnlink=fs.unlink;
+  // Stop rollback at the first file, leaving exactly the on-disk state of
+  // a receiver killed between publishing the still and publishing the movie.
+  const blocked=t.mock.method(fs,'unlink',async file=>{
+    if (file===dest) throw Object.assign(new Error('interrupted'),{code:'EBUSY'});
+    return originalUnlink(file);
+  });
+  const noLinks=smb && t.mock.method(fs,'link',async()=>{ throw Object.assign(new Error('SMB'),{code:'ENOTSUP'}); });
+  syncBuiltinESMExports();
+  try { await assert.rejects(commit(),{code:'EBUSY'}); }
+  finally {
+    blocked.mock.restore();
+    if (noLinks) noLinks.mock.restore();
+    syncBuiltinESMExports();
+  }
+  if (smb) await fs.truncate(dest,4);
+  const requestFile=(await readdir(queue)).find(name=>name.endsWith('.json'));
+  const draft=JSON.parse(await readFile(join(queue,requestFile)));
+  assert.ok(validTransfer('publication',draft));
+  assert.equal(validTransfer('delivery',draft),false);
+  const start=(label='7')=>receiver({primary,backup,exportDir:dir,token,syntheticOnly:true,targetLabel:label.repeat(64)});
+  await assert.rejects(start('6'),/original export target/);
+  await rename(dest,dest+'.old');
+  await writeFile(dest,'unrelated replacement');
+  await assert.rejects(start(),/Interrupted delivery changed/);
+  assert.equal(await readFile(dest,'utf8'),'unrelated replacement');
+  assert.deepEqual(JSON.parse(await readFile(join(queue,requestFile))),draft);
+  await rename(dest,join(dir,'other.jpg'));
+  await rename(dest+'.old',dest);
+  const server=await start();
+  t.after(()=>server.close());
+  assert.equal((await readdir(dir)).some(name=>name.startsWith('.lumina-export-')),false);
+  assert.deepEqual(await readdir(join(dir,'Unsorted')),[]);
+  const recovered=(await readdir(queue)).find(name=>name.startsWith('.recovered-'));
+  assert.deepEqual(await readFile(join(queue,recovered,'img.jpg')),smb ? data.subarray(0,4) : data);
+  assert.equal(await readFile(join(dir,'other.jpg'),'utf8'),'unrelated replacement');
+  await writeFile(motion.sourcePath,video);
+  assert.deepEqual((await commit()).exportedPaths,['Unsorted/img.jpg','Unsorted/img.mov']);
+  const files=(await readdir(queue)).filter(name=>name.endsWith('.json'));
+  assert.equal(files.length,1);
+  assert.ok(validTransfer('delivery',JSON.parse(await readFile(join(queue,files[0])))));
+  assert.deepEqual(await readFile(dest),data);
+  assert.deepEqual(await readFile(join(dir,'Unsorted','img.mov')),video);
+});
+
+test('phone publication rechecks waiting commits and setup against the original directory identity', async t => {
+  const started = Promise.withResolvers(), proceed = Promise.withResolvers();
+  const {primary,dir,receipts,photo} = await syntheticReceiptStore(t,async () => {
+    started.resolve();
+    await proceed.promise;
+  });
+  const first = receipts.commit({filename:'first.jpg'},[photo]);
+  await started.promise;
+  const second = receipts.commit({filename:'second.jpg'},[photo]);
+  const checked = Promise.all([first,second].map(p => assert.rejects(p,{status:503})));
+  try {
+    await rename(primary,primary+'-old');
+    await mkdir(join(primary,'manifests'),{recursive:true});
+  } finally { proceed.resolve(); }
+  await checked;
+  await assert.rejects(receipts.publishSetup({targetBound:true}),{status:503});
+  assert.deepEqual(await readdir(join(dir,'Unsorted')),[]);
+  assert.deepEqual(await readdir(join(primary,'manifests')),[]);
+});
+
+test('large proof waits use the phone budget and require a signed reply on the original inode', async t => {
+  const {queue,receipts} = await syntheticReceiptStore(t);
+  const pending = receipts.catalogProof([[{...resource(video,'video'),bytes:16*1024**3}]]);
+  let name;
+  for (let i=0; i<100 && !name; i++) {
+    name = (await readdir(queue)).find(file => file.startsWith('proof-'));
+    if (!name) await sleep(10);
+  }
+  assert.ok(name);
+  const file = join(queue,name);
+  const bytes = await readFile(file), req = JSON.parse(bytes);
+  assert.ok(validTransfer('proof',req));
+  const remaining = req.expiresAt - Date.now();
+  assert.ok(remaining > 120_000 && remaining <= MAX_PROOF_MS);
+  const response = {requestId:req.requestId,requestDigest:resource(bytes).sha256,catalogVerified:[true]};
+  await writeFile(file,JSON.stringify(response));
+  await sleep(250);
+  await rename(file,file+'.saved');
+  await writeFile(file,JSON.stringify(signTransfer('proof-reply',response)));
+  await sleep(400);
+  await rename(file+'.saved',file);
+  await writeFile(file,JSON.stringify(signTransfer('proof-reply',{...response,catalogVerified:[false]})));
+  assert.deepEqual(await pending,[false]);
+  assert.deepEqual(await readdir(queue),['acks']);
+});
+
+test('chunk reservations count only unwritten bytes and direct uploads retire expired sessions', async t=>{
+  const {default:fs}=await import('node:fs/promises');
+  const {syncBuiltinESMExports}=await import('node:module');
+  const {p,send}=await transferFixture(t,false);
+  const chunkSize=256*1024;
+  const bytes=Buffer.alloc(2*chunkSize,93);
+  const meta={...resource(bytes,'video'),chunkSize};
+  const info=await (await send('status')).json();
+  const {bsize}=await fs.statfs(p);
+  const budget=info.minFreeBytes+2*bytes.length+2*bsize;
+  let written=0;
+  // Model just enough free blocks for the upload, its digests and assembly.
+  // Verify the real pipeline using a deterministic free-space measurement.
+  const meter=t.mock.method(fs,'statfs',async()=>({bsize,bavail:Math.ceil((budget-written)/bsize)}));
+  syncBuiltinESMExports();
+  try {
+    const first=await send('uploads',meta);
+    assert.equal(first.status,201);
+    const {uploadId}=await first.json();
+    const chunkPath='uploads/'+uploadId+'/';
+    const client=request(new URL(first.url+'/'+uploadId+'/0'),{
+      method:'PUT',headers:{Authorization:'Bearer '+token,'Content-Length':chunkSize},
+    });
+    client.on('error',()=>{});
+    try {
+      const response=once(client,'response');
+      client.write(bytes.subarray(0,chunkSize/2));
+      const dir=join(p,'.chunks',uploadId);
+      for (let attempts=0; attempts<200; attempts++) {
+        const name=(await readdir(dir)).find(name=>name.startsWith('.part-0-'));
+        if (name && (await stat(join(dir,name))).size===chunkSize/2) break;
+        if (attempts===199) assert.fail('partial write was not staged');
+        await sleep(10);
+      }
+      written=chunkSize/2;
+      assert.equal((await send(chunkPath+'1',bytes.subarray(chunkSize),{},'PUT')).status,200);
+      client.end(bytes.subarray(chunkSize/2,chunkSize));
+      const [res]=await response;
+      res.resume();
+      assert.equal(res.statusCode,200);
+    } finally { client.destroy(); }
+    written=bytes.length+2*bsize;
+    assert.equal((await send(chunkPath+'complete',{})).status,201);
+    written=0;
+    const stale=await (await send('uploads',resource(video,'video'))).json();
+    const dir=join(p,'.chunks',stale.uploadId);
+    const old=new Date(Date.now()-49*3600_000);
+    await fs.utimes(dir,old,old);
+    const later=Date.now()+65_000;
+    t.mock.method(Date,'now',()=>later);
+    assert.equal((await send('objects/'+resource(data).sha256,data,{},'PUT')).status,201);
+    await assert.rejects(stat(dir),{code:'ENOENT'});
+  } finally {
+    meter.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('receiver shutdown cancels a pending gallery proof without approving cleanup', {timeout:5000},async t=>{
+  const {closeReceiver}=await import('./server.mjs');
+  const root=await mkdtemp(join(tmpdir(),'lumina-stop-proof-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const [primary,backup,exportDir]=['primary','backup','export'].map(name=>join(root,name));
+  for(const dir of [primary,backup,exportDir]) await mkdir(dir);
+  const s=await receiver({primary,backup,exportDir,token,syntheticOnly:true,targetLabel:'8'.repeat(64)});
+  s.listen(0,'127.0.0.1'); await once(s,'listening');
+  t.after(()=>{s.closeAllConnections(); if (s.listening) s.close();});
+  const part=resource(data);
+  for (const dir of [primary,backup]) await writeFile(join(dir,'objects',part.sha256),data);
+  const result=fetch('http://127.0.0.1:'+s.address().port+'/v1/verify',{
+    method:'POST',headers:{Authorization:'Bearer '+token,Connection:'close'},body:JSON.stringify({resources:[part]}),
+  }).then(res=>res.json());
+  const queue=join(exportDir,'.lumina-transfer');
+  const hasProof=async()=>(await readdir(queue)).some(name=>name.startsWith('proof-'));
+  for(let i=0; i<100 && !await hasProof(); i++) await sleep(10);
+  assert.ok(await hasProof());
+  const closed=once(s,'close');
+  closeReceiver(s);
+  const verdict=await result;
+  await closed;
+  assert.equal(verdict.backupVerified,true);
+  assert.equal(verdict.catalogVerified,false);
+  assert.equal(verdict.cleanupEligible,false);
+  assert.equal(await hasProof(),false);
+});
+
+test('receiver shutdown drains an active direct upload before releasing staging',async t=>{
+  const {closeReceiver}=await import('./server.mjs');
+  const root=await mkdtemp(join(tmpdir(),'lumina-shutdown-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const primary=join(root,'primary'), backup=join(root,'backup');
+  await mkdir(primary); await mkdir(backup);
+  const s=await receiver({primary,backup,token,syntheticOnly:true});
+  s.listen(0,'127.0.0.1'); await once(s,'listening');
+  t.after(()=>{s.closeAllConnections(); if (s.listening) s.close();});
+  const body=Buffer.alloc(128*1024,4),hash=resource(body).sha256;
+  const client=request('http://127.0.0.1:'+s.address().port+'/v1/objects/'+hash,{
+    method:'PUT',headers:{Authorization:'Bearer '+token,'Content-Length':body.length,'Connection':'close'},
+  });
+  try {
+    const start=once(s,'request'),result=once(client,'response');
+    client.write(body.subarray(0,8192));
+    await start;
+    const closed=once(s,'close');
+    closeReceiver(s);
+    assert.equal(s.listening,false);
+    client.end(body.subarray(8192));
+    const [res]=await result;
+    res.resume();
+    assert.equal(res.statusCode,201);
+    await closed;
+    assert.deepEqual(await readdir(join(primary,'objects')),[hash]);
+    assert.deepEqual(await readFile(join(primary,'objects',hash)),body);
+  } finally { client.destroy(); }
 });

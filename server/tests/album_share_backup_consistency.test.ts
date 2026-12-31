@@ -53,6 +53,27 @@ async function fixture(t: TestContext) {
   return { root, lib1, lib2, cfg, db, app };
 }
 
+test('album creation checks edit pages inside the transaction before creating any rows', async (t) => {
+  const { app, db } = await fixture(t);
+  const versions = await app.inject('/api/timeline/items?ids=1,3&editCheck=1&contentKey=1');
+  assert.equal(versions.statusCode, 200);
+  const expectedEditPages = [versions.json().editVersion];
+  assert.match(expectedEditPages[0], /^[a-f0-9]{64}$/);
+  const create = (mediaIds: number[]) => app.inject({
+    method: 'POST', url: '/api/albums',
+    payload: { name: 'Weekend', mediaIds, requireAll: true, expectedEditPages },
+  });
+  assert.equal((await create([3, 1])).statusCode, 409);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM albums').get()?.n, 0);
+  const result = await create([1, 3]);
+  assert.equal(result.statusCode, 201);
+  assert.equal(result.json().addedCount, 2);
+  db.prepare('UPDATE media SET mtime_ms=mtime_ms+1 WHERE id=3').run();
+  assert.equal((await create([1, 3])).statusCode, 409);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM albums').get()?.n, 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM album_media').get()?.n, 2);
+});
+
 test('familyPicks lets authorized owners rebuild a project after a photo is trashed or locked while blocking restricted members', async (t) => {
   const db = openDatabase(':memory:');
   db.exec('PRAGMA foreign_keys=ON');

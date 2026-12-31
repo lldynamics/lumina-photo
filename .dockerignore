@@ -6,6 +6,7 @@ mobile/nas/*
 !mobile/nas/server.mjs
 !mobile/nas/devices.mjs
 !mobile/nas/receipts.mjs
+!mobile/nas/transferSigning.mjs
 .lumina-build
 dist
 desktop

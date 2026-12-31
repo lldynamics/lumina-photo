@@ -86,6 +86,10 @@ struct PhotosHome: View {
     private var choice: WallFilter { .init(source: store.source, favorites: favorites, status: filter) }
     private var newer: Int { store.available(favorites, newer: true) }
     private var remaining: Int { store.available(favorites, newer: false) }
+    private var nextPage: (@MainActor () async -> Void)? {
+        guard remaining > 0, choice.pagesNAS else { return nil }
+        return { await store.loadMore(favorites: favorites) }
+    }
     private func clearFilters() { store.source = .all; favorites = false; filter = .all }
     private var order: WallOrder {
         store.source == .phone ? store.wallOrder : store.catalog?.order ?? store.wallOrder
@@ -234,9 +238,7 @@ struct PhotosHome: View {
 
     var body: some View {
         @Bindable var gallery = store
-        GalleryWall(grid: grid, home: true, paging: viewerPaging, bulk: bulkSource, nextPage: remaining > 0 && choice.pagesNAS ? {
-            Task { await store.loadMore(favorites: favorites) }
-        } : nil) {
+        GalleryWall(grid: grid, home: true, paging: viewerPaging, bulk: bulkSource, nextPage: nextPage) {
             if store.canRead || store.api != nil {
                 PhotoFilters(source: $gallery.source, favorites: $favorites, filter: $filter)
                     .animation(.snappy(duration: 0.22), value: choice.count)
@@ -337,6 +339,8 @@ struct PhotosHome: View {
     }
 
     @State private var viewerLoading = false
+    @State private var computation = UUID()
+    @State private var publishedKey: String?
 
     private var bulkSource: SelectionSource {
         let limited = store.offline && choice.pagesNAS
@@ -375,7 +379,10 @@ struct PhotosHome: View {
         }, load: { previous in
             let original = choice
             viewerLoading = true
-            defer { viewerLoading = false }
+            defer {
+                viewerLoading = false
+                if publishedKey != key || grid.feed?.revision != store.revision { queueTick &+= 1 }
+            }
             await store.extend(newer: previous, favorites: original.favorites)
             guard original == choice, !Task.isCancelled else { return }
             // A full-screen cover can suspend the wall's .task. Publish the
@@ -385,14 +392,17 @@ struct PhotosHome: View {
     }
 
     private func rebuildWall() async {
+        let job = UUID()
+        computation = job
         computing = true
         defer {
-            if !Task.isCancelled {
+            if job == computation {
                 computing = false
                 scheduleQueueRefresh()
             }
         }
         let inputKey = sourceKey
+        let requestedKey = key
         if statusRows?.key != inputKey { statusRows = nil }
         let cached = statusRows
         problem = cached?.problem
@@ -459,8 +469,9 @@ struct PhotosHome: View {
             let next = try GridSnapshot(feed.items, position: position, tail: tail, feed: feed, check: Task.checkCancellation)
             return (next, all)
         }
-        guard let result, !Task.isCancelled, inputKey == sourceKey else { return }
+        guard let result, !Task.isCancelled, inputKey == sourceKey, job == computation else { return }
         if result.0.revision != grid.revision { grid = result.0 }
+        publishedKey = requestedKey
         if selection.status.dependsOnQueue && cached == nil { statusRows = (inputKey, result.1, problem) }
         appliedQueue = generation
     }

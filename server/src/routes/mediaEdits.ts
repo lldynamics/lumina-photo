@@ -84,12 +84,28 @@ export function rememberEditedOriginal(
   }
 }
 
-export function manualDateBuckets(date: Date) {
-  const year = date.getFullYear();
-  if (!Number.isFinite(year) || year < 1 || year > 9999) {
+// Older clients omit the zone and historically edit in the server's zone.
+// One formatter per request handles all dates, including daylight transitions.
+export function editDateFormatter(timeZone: unknown) {
+  try {
+    if (timeZone !== undefined && (typeof timeZone !== 'string' || timeZone.length > 100)) throw new RangeError();
+    return new Intl.DateTimeFormat('en-US-u-ca-gregory-nu-latn', {
+      timeZone, year: 'numeric', month: '2-digit', day: '2-digit', era: 'short',
+    });
+  } catch {
+    throw Object.assign(new Error('请检查拍摄时间的时区'), { statusCode: 400 });
+  }
+}
+
+export function manualDateBuckets(date: Date, formatter = editDateFormatter(undefined)) {
+  const parts = Number.isFinite(date.getTime()) ? formatter.formatToParts(date) : [];
+  const value = (name: string) => parts.find(part => part.type === name)?.value;
+  const year = value('year');
+  if (value('era') !== 'AD' || !year || Number(year) > 9999) {
     throw Object.assign(new Error('拍摄时间必须在 0001 至 9999 年之间'), { statusCode: 400 });
   }
-  return formatBucketsFromDate(date);
+  const monthBucket = year.padStart(4, '0') + '-' + value('month');
+  return formatBucketsFromDate(date, { monthBucket, dayBucket: monthBucket + '-' + value('day') });
 }
 
 export function editSelectionChanged() {

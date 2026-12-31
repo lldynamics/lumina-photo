@@ -35,9 +35,9 @@ export const BatchDateModal: React.FC<{
   const initialized = useRef<string | null>(null);
   const [mode, setMode] = useState<'offset' | 'set' | 'keep' | 'estimate'>('offset');
   const [historicalDraft, setHistoricalDraft] = useState(historicalDateDraft());
-  const [days, setDays] = useState(0);
-  const [hours, setHours] = useState(8);
-  const [minutes, setMinutes] = useState(0);
+  const [days, setDays] = useState('0');
+  const [hours, setHours] = useState('8');
+  const [minutes, setMinutes] = useState('0');
   const [explicitDate, setExplicitDate] = useState('');
   const [incrementSec, setIncrementSec] = useState(true);
   const [applyLocation, setApplyLocation] = useState(false);
@@ -51,14 +51,15 @@ export const BatchDateModal: React.FC<{
     if (!preview.data || initialized.current === selectionKey) return;
     initialized.current = selectionKey;
     setMode('offset'); setHistoricalDraft(historicalDateDraft());
-    setDays(0); setHours(8); setMinutes(0);
+    setDays('0'); setHours('8'); setMinutes('0');
     setExplicitDate(toDatetimeLocalValue(sampleItem?.takenAt ?? new Date().toISOString()));
     setIncrementSec(true); setApplyLocation(false);
     setLocationDraft(sampleItem?.locationName ?? '');
     clearError();
   }, [clearError, selectionKey, preview.data, sampleItem]);
 
-  const totalOffsetMinutes = days * 24 * 60 + hours * 60 + minutes;
+  const validOffset = [days, hours, minutes].every(value => /^[-+]?\d+$/.test(value) && Number.isSafeInteger(Number(value)));
+  const totalOffsetMinutes = validOffset ? Number(days) * 1440 + Number(hours) * 60 + Number(minutes) : NaN;
 
   const previewDate = useMemo(() => {
     if (!sampleItem) return null;
@@ -79,9 +80,9 @@ export const BatchDateModal: React.FC<{
   const handleApplyPreset = (totalMins: number) => {
     const sign = totalMins < 0 ? -1 : 1;
     const abs = Math.abs(totalMins);
-    setDays(Math.floor(abs / 1440) * sign);
-    setHours(Math.floor((abs % 1440) / 60) * sign);
-    setMinutes((abs % 60) * sign);
+    setDays(String(Math.floor(abs / 1440) * sign));
+    setHours(String(Math.floor((abs % 1440) / 60) * sign));
+    setMinutes(String((abs % 60) * sign));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -89,6 +90,7 @@ export const BatchDateModal: React.FC<{
     const expectedEditPages = preview.data?.expectedEditPages;
     if (preview.loading || !expectedEditPages?.length) return;
     if (mode === 'keep' && !applyLocation) return act.setError('请选择修改时间或勾选修改地点');
+    if (mode === 'offset' && !validOffset) return act.setError('请为天、小时和分钟填写整数，不偏移的项目填 0');
     if (mode === 'offset' && (!Number.isFinite(totalOffsetMinutes) || (sampleItem && Number.isNaN(new Date(sampleItem.takenAtTs + totalOffsetMinutes * 60_000).getTime())))) {
       return act.setError('偏移后的拍摄时间超出有效范围');
     }
@@ -171,7 +173,7 @@ export const BatchDateModal: React.FC<{
             <div className="grid grid-cols-3 gap-2">
               {numInputs.map((f) => (
                 <Field key={f.label} label={f.label}>
-                  <input type="number" value={f.val} onChange={(e) => f.set(Number(e.target.value) || 0)} className={INPUT_CLS} />
+                  <input type="text" value={f.val} onChange={(e) => f.set(e.target.value)} className={INPUT_CLS} />
                 </Field>
               ))}
             </div>

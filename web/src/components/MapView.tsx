@@ -1,3 +1,4 @@
+import { useSessionProofVersion } from '../hooks/useSessionProofVersion';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft, Compass, Crosshair, Filter, Globe2, Layers, MapPin, RotateCcw, Search, Settings, ZoomIn, ZoomOut,
@@ -60,6 +61,7 @@ export const MapView: React.FC<{
   onReplaceSelection, onClearSelection, onLoadedItemsChange, onOrderedIdsChange, onOpenLightbox,
   onBucketsLoaded, onContextMenuTile, onTotalCountChange,
 }) => {
+  useSessionProofVersion();
   const [data, setData] = useState<LocationsSummaryResponse | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [clusterError, setClusterError] = useState(false);

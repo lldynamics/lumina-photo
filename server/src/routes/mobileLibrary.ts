@@ -1,4 +1,6 @@
 import { registerPickDrafts } from './pickDrafts.js';
+import { isDeepStrictEqual } from 'node:util';
+import { initialAdjustments } from '../../../shared/photoAdjustments.js';
 import { statfs } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -18,6 +20,21 @@ interface Change {
   bytes?: number;
   contentKey?: string;
   sourceVersion?: string;
+}
+
+function samePayload(previous: unknown, change: Change) {
+  if (previous === change.payload) return true;
+  if (typeof previous !== 'string' || change.kind !== 'adjust') return false;
+  try {
+    const old = JSON.parse(previous);
+    if (!old || typeof old !== 'object' || Array.isArray(old)) return false;
+    return isDeepStrictEqual(
+      { ...initialAdjustments, ...old },
+      { ...initialAdjustments, ...JSON.parse(change.payload) },
+    );
+  } catch {
+    return false;
+  }
 }
 
 function account(req: FastifyRequest) {
@@ -169,7 +186,7 @@ export function registerMobileLibrary(app: FastifyInstance, db: DatabaseSync, da
       LEFT JOIN media m ON p.item=m.id LEFT JOIN live_fingerprints lf ON lf.media_id=m.id`);
     const result = withTransaction(db,()=>changes.map(c=>{
       const current = c.kind === 'wall' ? wall.get(user.id,...allowed.params) : read.get(user.id,c.kind,c.item);
-      const same = current?.payload === c.payload && (c.kind !== 'wall' || current.item === c.item);
+      const same = current && samePayload(current.payload, c) && (c.kind !== 'wall' || current.item === c.item);
       const conflict = !same && Number(current?.revision ?? 0) !== c.revision;
       const revision = conflict || same ? Number(current?.revision ?? 0) :
         Number(write.run(user.id,c.kind,c.item,c.payload,Date.now(),c.item).lastInsertRowid);

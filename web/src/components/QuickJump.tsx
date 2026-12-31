@@ -1,7 +1,7 @@
 import { debugFallback } from '../lib/debug';
 import { useEffect, useRef, useState } from 'react';
 import { useCatalog } from '../context/CatalogContext';
-import { useNavigationActions } from '../context/NavigationContext';
+import { useNavigationActions, useNavigationState } from '../context/NavigationContext';
 import { useAnyOverlayOpen, useOverlayActions } from '../context/OverlayContext';
 import { api } from '../lib/api';
 import { flattenAlbumOptions, flattenFolderTrees } from '../lib/folderTree';
@@ -41,6 +41,7 @@ export function QuickJump() {
 function JumpDialog({ search, close }: { search: boolean; close: () => void }) {
   const catalog = useCatalog();
   const nav = useNavigationActions();
+  const { section, activeFolderLockState } = useNavigationState();
   const ov = useOverlayActions();
   const [query, setQuery] = useState('');
   const [people, setPeople] = useState<PersonSummary[]>([]);
@@ -49,6 +50,7 @@ function JumpDialog({ search, close }: { search: boolean; close: () => void }) {
   const list = useRef<HTMLDivElement>(null);
   useEffect(() => {
     input.current?.focus();
+    setPeople([]);
     const controller = new AbortController();
     if (!search) void api.getPeople(false, controller.signal).then(({ people }) => {
       if (!controller.signal.aborted) setPeople(people);
@@ -78,7 +80,13 @@ function JumpDialog({ search, close }: { search: boolean; close: () => void }) {
     add('足迹地图', () => nav.selectSection('map'));
     if (catalog.canEdit) {
       add('操作 · 导入照片', () => ov.openImport());
-      add('操作 · 快速挑片', () => ov.setTriageOpen(true));
+      add('操作 · 快速挑片', () => {
+        if (section === 'trash' || activeFolderLockState) {
+          nav.clearFilters();
+          nav.selectSection('inbox');
+        }
+        ov.setTriageOpen(true);
+      });
       add('操作 · 增量扫描图库', () => void catalog.scanAll());
     }
     add('操作 · 进入沉浸浏览', () => nav.setImmersive(true));

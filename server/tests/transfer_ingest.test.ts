@@ -14,9 +14,18 @@ import { AutoIngestManager } from '../src/media/autoIngest.js';
 import { rootIdentity } from '../src/media/libraryRoots.js';
 import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
-import { TRANSFER_QUEUE, watchIgnored } from '../src/media/transferIngest.js';
+import { answerTransferProof, TRANSFER_QUEUE, watchIgnored } from '../src/media/transferIngest.js';
+import { ImportSource } from '../src/media/importSource.js';
 import { diskSpace } from '../src/services/diskSpace.js';
 import { FFMPEG_BIN } from '../src/media/videoPipeline.js';
+
+import { MAX_PROOF_MS, signTransfer, validTransfer } from '../../mobile/nas/transferSigning.mjs';
+import { receiverTarget } from '../src/media/receiverSetup.js';
+
+process.env.LUMINA_TRANSFER_INBOX_KEY = randomUUID();
+const delivery = (id: number, targetLibraryId: number, payload: object) => JSON.stringify(signTransfer('delivery',{
+  metadataOnly:false, targetLabel:receiverTarget({id,targetLibraryId,targetFolderPath:''}), ...payload,
+}));
 
 after(() => exiftool.end());
 
@@ -51,7 +60,7 @@ test('phone receipts survive a second-item 507 and retry without losing assignme
     const name = sha256 + '-' + requestId + '.json';
     names.push(name);
     await writeFile(join(inbox,file),photo);
-    await writeFile(join(queue,name),JSON.stringify({
+    await writeFile(join(queue,name),delivery(id,1,{
       receiptId:sha256,requestId,deviceId:'test',deviceName:'Fixture',favorite:true,
       albumPaths:['Test'],resources:[{role:'photo',sha256,bytes:photo.length}],exportedPaths:[file],
     }));
@@ -93,7 +102,7 @@ test('phone receipts survive a second-item 507 and retry without losing assignme
     }));
     const request = { receiptId, requestId, deviceId:'test', deviceName:'Test', albumPaths:['Edited'], favorite:true,
       resources, exportedPaths };
-    await writeFile(join(queue,name),JSON.stringify(request));
+    await writeFile(join(queue,name),delivery(id,1,request));
     await writeFile(join(inbox,exportedPaths[0]),photos[0]);
     await writeFile(join(inbox,exportedPaths[2]),base);
     await writeFile(join(inbox,exportedPaths[3]),metadata);
@@ -124,7 +133,7 @@ test('phone receipts survive a second-item 507 and retry without losing assignme
     assert.equal(db.prepare('SELECT bytes FROM transfer_history WHERE receipt=?').get(receiptId)?.bytes,photos[0].length + photos[1].length);
     const changed = randomUUID();
     const update = receiptId + '-' + changed + '.json';
-    await writeFile(join(queue,update),JSON.stringify({...request, requestId:changed, albumPaths:['Edited','Trip']}));
+    await writeFile(join(queue,update),delivery(id,1,{...request, metadataOnly:true, requestId:changed, albumPaths:['Edited','Trip']}));
     assert.equal((await retry.runWatcherNow(id)).importedCount,0);
     assert.equal(JSON.parse(await readFile(join(queue,'acks',update),'utf8')).ingestStatus,'imported');
     assert.equal(db.prepare('SELECT imported FROM transfer_history WHERE receipt=?').get(receiptId)?.imported,2);
@@ -157,7 +166,7 @@ test('phone receipts survive a second-item 507 and retry without losing assignme
     const resources = [jpeg, raw].map((data, index) => ({
       role: index ? 'raw-photo' : 'photo', sha256: digest(data), bytes: data.length,
     }));
-    await writeFile(join(queue, name), JSON.stringify({ receiptId, requestId, deviceId: 'test', deviceName: 'Test',
+    await writeFile(join(queue, name), delivery(id,2,{ receiptId, requestId, deviceId: 'test', deviceName: 'Test',
       albumPaths: ['RAW'], favorite: true, resources, exportedPaths }));
     await writeFile(join(inbox, exportedPaths[0]), jpeg);
     await writeFile(join(inbox, exportedPaths[1]), raw);
@@ -178,7 +187,7 @@ test('phone receipts survive a second-item 507 and retry without losing assignme
     const nextId = digest(second);
     const nextRequest = randomUUID();
     const nextName = nextId + '-' + nextRequest + '.json';
-    await writeFile(join(queue, nextName), JSON.stringify({ receiptId: nextId, requestId: nextRequest,
+    await writeFile(join(queue, nextName), delivery(id,2,{ receiptId: nextId, requestId: nextRequest,
       deviceId: 'test', deviceName: 'Test', albumPaths: ['RAW'], favorite: true,
       resources: [{ role: 'photo', sha256: nextId, bytes: second.length }, resources[1]],
       exportedPaths: ['second.jpg', 'second.dng'] }));
@@ -205,7 +214,7 @@ test('phone receipts survive a second-item 507 and retry without losing assignme
       const name = receiptId + '-' + requestId + '.json';
       requests.push(name);
       await writeFile(join(inbox,file),data);
-      await writeFile(join(queue,name),JSON.stringify({
+      await writeFile(join(queue,name),delivery(id,1,{
         receiptId,requestId,deviceId:'test',deviceName:'Test',albumPaths:[],exportedPaths:[file],
         resources:[{role,bytes:data.length,sha256:receiptId}],
       }));
@@ -226,7 +235,7 @@ test('phone receipts survive a second-item 507 and retry without losing assignme
     const receiptId = digest(still);
     const requestId = randomUUID();
     const name = receiptId + '-' + requestId + '.json';
-    await writeFile(join(queue,name), JSON.stringify({
+    await writeFile(join(queue,name), delivery(id,1,{
       receiptId, requestId, deviceId:'test', deviceName:'Test', albumPaths:[],
       exportedPaths:['pair.jpg','pair.mov'], resources:[
         {role:'live-photo',bytes:still.length,sha256:receiptId},
@@ -255,6 +264,40 @@ test('phone receipts survive a second-item 507 and retry without losing assignme
     assert.deepEqual(await readFile(join(library,'pair.jpg')),still);
     assert.deepEqual(await readFile(join(library,'pair.mov')),video);
     assert.equal(db.prepare('SELECT count(*) n FROM media WHERE live_photo_rel_path IS NOT NULL').get()?.n,1);
+  });
+
+  await t.test('MP4 phone delivery and a fresh catalog proof recover a lazy Live Photo fingerprint', async () => {
+    const still = await sharp({create:{width:64,height:48,channels:3,background:'pink'}}).jpeg().toBuffer();
+    const movie = join(inbox,'motion.mp4');
+    await promisify(execFile)(FFMPEG_BIN,['-loglevel','error','-f','lavfi','-i','color=pink:s=64x48:d=1','-c:v','libx264',movie]);
+    await writeFile(join(inbox,'motion.jpg'),still);
+    const resources = [still,await readFile(movie)].map((data,i) => ({
+      role: i ? 'live-video' : 'live-photo', bytes:data.length, sha256:createHash('sha256').update(data).digest('hex'),
+    }));
+    const receiptId = resources[0].sha256;
+    const requestId = randomUUID();
+    const name = receiptId + '-' + requestId + '.json';
+    await writeFile(join(queue,name),delivery(id,1,{receiptId,requestId,deviceId:'test',deviceName:'Test',
+      albumPaths:[],resources,exportedPaths:['motion.jpg','motion.mp4']}));
+    const result = await retry.runWatcherNow(id,{isAutoTrigger:true});
+    assert.equal(result.importedCount,1,JSON.stringify(result.errors));
+    assert.equal(JSON.parse(await readFile(join(queue,'acks',name),'utf8')).ingestStatus,'imported');
+    await scanner.queueLibraryScan(1);
+    const media = db.prepare("SELECT id FROM media WHERE rel_path='motion.jpg' AND live_photo_rel_path='motion.mp4'").get();
+    assert.ok(media);
+    db.prepare('UPDATE media SET full_hash=NULL WHERE id=?').run(media.id);
+    db.prepare('DELETE FROM live_fingerprints WHERE media_id=?').run(media.id);
+    const proofName = 'proof-' + requestId + '.json';
+    const proof = signTransfer('proof',{requestId,expiresAt:Date.now()+60000,groups:[resources],
+      targetLabel:receiverTarget({id,targetLibraryId:1,targetFolderPath:''})});
+    await writeFile(join(queue,proofName),JSON.stringify(proof));
+    await using source = new ImportSource(inbox);
+    assert.equal(await answerTransferProof(db,source,id,1,'',proofName,() => true),true);
+    const response = JSON.parse(await readFile(join(queue,proofName),'utf8'));
+    assert.equal(validTransfer('proof-reply',response),true);
+    assert.deepEqual(response.catalogVerified,[true]);
+    assert.equal(db.prepare('SELECT full_hash FROM media WHERE id=?').get(media.id)?.full_hash,receiptId);
+    assert.equal(db.prepare('SELECT motion_hash FROM live_fingerprints WHERE media_id=?').get(media.id)?.motion_hash,resources[1].sha256);
   });
 });
 
@@ -291,7 +334,7 @@ test('iPhone handoff correlates the imported object, adds nested albums, and ack
     };
     assert.equal(watchIgnored(inbox, join(queue, name)), false);
     assert.equal(watchIgnored(inbox, join(acks, name)), true);
-    await writeFile(join(queue, name), JSON.stringify(manifest));
+    await writeFile(join(queue, name), delivery(watcher.id,1,manifest));
     return name;
   }
   const ack = async (name: string) => JSON.parse(await readFile(join(acks, name), 'utf8')).ingestStatus;
@@ -311,12 +354,41 @@ test('iPhone handoff correlates the imported object, adds nested albums, and ack
   assert.equal(history().length, 1);
   assert.equal(history()[0].backup_verified, 0, 'test receipt must not claim a real secondary backup');
 
-  const update = await enqueue(['家庭/旅行','家庭/精选','家庭/节日']);
+  db.prepare('UPDATE media SET full_hash=NULL').run();
+  const update = await enqueue(['家庭/旅行','家庭/精选','家庭/节日'], {metadataOnly:true});
   assert.equal((await manager.runWatcherNow(watcher.id)).importedCount, 0);
   assert.equal(await ack(update), 'imported');
+  assert.equal(db.prepare('SELECT full_hash FROM media').get()?.full_hash,sha256);
   assert.deepEqual(albums(), ['旅行','精选','节日'].sort());
   assert.equal(history().length, 1, 'a metadata update must not add a second history row');
   assert.deepEqual(await readdir(queue), ['acks']);
+
+  await t.test('catalog proofs allow bounded clock skew but reject stale or unauthenticated requests', async () => {
+    await using source = new ImportSource(inbox);
+    for (const [ttl,authenticated,expected] of [
+      [MAX_PROOF_MS + 10000,true,true],[-5000,true,true],[-30000,true,false],[60000,false,false],
+    ] as const) {
+      const requestId = randomUUID();
+      const name = 'proof-' + requestId + '.json';
+      const body = {requestId,expiresAt:Date.now()+ttl,groups:[[unit]],targetLabel:receiverTarget(watcher)};
+      await writeFile(join(queue,name),JSON.stringify(authenticated ? signTransfer('proof',body) : body));
+      assert.equal(await answerTransferProof(db,source,watcher.id,1,'',name,() => true),expected);
+      const reply = JSON.parse(await readFile(join(queue,name),'utf8'));
+      if (expected) {
+        assert.ok(validTransfer('proof-reply',reply));
+        assert.deepEqual(reply.catalogVerified,[true]);
+      } else assert.equal(reply.catalogVerified,undefined);
+      await rm(join(queue,name));
+    }
+  });
+
+  await t.test('a metadata-only request for a purged binding fails and retires', async () => {
+    const name = await enqueue([], {metadataOnly:true},'9'.repeat(64));
+    const run = await manager.runWatcherNow(watcher.id);
+    assert.equal(run.errorCount,1);
+    assert.equal(await ack(name),'failed');
+    assert.ok(!(await readdir(queue)).includes(name));
+  });
 
   await t.test('a metadata-only request must not confirm a missing or replaced original', async () => {
     const original = join(library, file);
@@ -482,5 +554,20 @@ test('iPhone handoff correlates the imported object, adds nested albums, and ack
     assert.deepEqual(db.prepare('SELECT name FROM albums WHERE parent_id IS NULL AND description=? ORDER BY name').all(label).map(a => a.name), ['iPhone', '日出']);
     assert.equal(db.prepare("SELECT count(*) AS n FROM albums WHERE name='私人'").get()?.n, 1);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  });
+
+  await t.test('mismatched targets and unsigned requests cannot become ordinary inbox imports', async () => {
+    await writeFile(join(inbox,'unclaimed.jpg'),photo);
+    const name = await enqueue([], {targetLabel:'f'.repeat(64),exportedPaths:['unclaimed.jpg']});
+    const pending = join(queue,name);
+    await assert.rejects(manager.runWatcherNow(watcher.id),/目标与当前收件箱不符/);
+    const rejected = JSON.parse(await readFile(join(acks,name),'utf8'));
+    assert.equal(rejected.ingestStatus,'failed');
+    assert.ok(validTransfer('ack',rejected));
+    const manifest = JSON.parse(await readFile(pending,'utf8'));
+    manifest.targetLabel = receiverTarget(watcher);
+    await writeFile(pending,JSON.stringify(manifest));
+    await assert.rejects(manager.runWatcherNow(watcher.id),/清单未通过验证/);
+    assert.deepEqual(await readFile(join(inbox,'unclaimed.jpg')),photo);
   });
 });

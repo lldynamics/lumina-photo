@@ -22,7 +22,8 @@ enum Access { case readWrite }
 }
 enum CredentialStore {
     static func loadEndpoint() -> String { "https://synthetic.invalid" }
-    static func loadToken() -> String { "test-device-credential" }
+    @MainActor static var testToken = "test-device-credential"
+    @MainActor static func loadToken() -> String { testToken }
 }
 struct PHAsset {
     enum Source { case typeUserLibrary, shared }
@@ -62,7 +63,8 @@ struct LocalPhoto {
     var snapshot = ServerStatus(
         ok: true, syntheticOnly: false, backupMounted: true, exportEnabled: true,
         serverId: "server", targetId: "target",
-        verifyBatchSupported: true, precheckSupported: true, receiptBatchSupported: true
+        boundWritesSupported: true, verifyBatchSupported: true, precheckSupported: true, receiptBatchSupported: true,
+        targetBound: true, exportReady: true
     )
     var ingestStatus = "imported"
     var receiptStatusByID = [String: String]()
@@ -75,6 +77,14 @@ struct LocalPhoto {
     var precheckCalls = 0
     var verifyBatchCalls = 0
     var receiptBatchCalls = 0
+    var catalogVerified: Bool? = true
+    var bindingCalls = 0
+    func boundForWriting(_ status: ServerStatus) throws -> NASClient {
+        guard status.boundWritesSupported == true, status.serverId == snapshot.serverId,
+              status.targetId == snapshot.targetId else { throw TransferError.changedTarget }
+        bindingCalls += 1
+        return self
+    }
 
     func scope(for status: ServerStatus) -> TransferScope {
         TransferScope(endpoint: canonicalEndpoint, serverId: status.serverId, targetId: status.targetId)
@@ -137,7 +147,7 @@ struct LocalPhoto {
         let complete = !items.isEmpty && items.allSatisfy(\.present)
         let backupVerified = complete && items.allSatisfy(\.backed)
         return Verdict(items: items, complete: complete, backupVerified: backupVerified,
-                       syntheticOnly: synthetic, cleanupEligible: eligible)
+                       syntheticOnly: synthetic, cleanupEligible: eligible, catalogVerified: catalogVerified)
     }
 
     func verifyBatch(_ groups: [[AssetPart]], supported: Bool) async throws -> [Verdict] {

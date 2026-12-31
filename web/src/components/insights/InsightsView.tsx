@@ -51,7 +51,7 @@ export default function InsightsView() {
         <section key={sync ? 'sync' : year} data-scroll-container="true" aria-label={sync ? '跨设备同步' : '图库统计'} className="flex-1 min-h-0 overflow-y-auto">
           <div className="mx-auto max-w-6xl px-3 sm:px-5 pb-6">
             {sync ? (
-              replica.data ? <SyncPanel replica={replica.data} reload={replica.reload} /> :
+              replica.data ? <SyncPanel replica={replica.data} reload={replica.reload} loading={replica.loading} /> :
                 <LoadNotice error={replica.error} retry={replica.reload} label="正在读取同步记录…" />
             ) : !all.data || !overview.data ? (
               <LoadNotice error={all.error || overview.error} retry={reload} />

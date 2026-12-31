@@ -52,21 +52,31 @@ struct YearInPhotos: View {
     @State private var progress: String?
     @State private var issue: String?
     @State private var retry = 0
+    private struct Schedule: Equatable {
+        let source: OverviewSource
+        let retry: Int
+    }
+    private struct Query: Equatable {
+        let scope: Schedule?
+        let year: String
+    }
+    private var schedule: Schedule { Schedule(source: OverviewSource(store, nas: nas), retry: retry) }
+    @State private var loaded: Schedule?
 
     var body: some View {
         List {
-            if store.canRead && store.api != nil {
+            if store.canRead && (store.api != nil || nas) {
                 Picker("来源", selection: $nas) {
                     Text("本机").tag(false)
                     Text("NAS").tag(true)
                 }.pickerStyle(.segmented)
             }
-            if !years.isEmpty {
+            if loaded == schedule && !years.isEmpty {
                 Picker("回顾年份", selection: $year) {
                     ForEach(years, id: \.self) { Text($0 + " 年").tag($0) }
                 }
             }
-            if loading { ProgressView("正在整理这一年…") }
+            if loading || (loaded != schedule && issue == nil) { ProgressView("正在整理这一年…") }
             else if let issue {
                 Text(issue)
                 Button("重试") { retry += 1 }
@@ -89,7 +99,7 @@ struct YearInPhotos: View {
                 Section("这一年拍了什么") {
                     LabeledContent("照片", value: "\(report.photos) 张")
                     LabeledContent("视频", value: "\(report.videos) 段")
-                    if let peak = topMonth {
+                    if let peak = report.topMonth {
                         LabeledContent("最常拍摄的月份", value: "\(peak.0) 月 · \(peak.1) 项")
                     }
                     NavigationLink {
@@ -120,8 +130,10 @@ struct YearInPhotos: View {
         }
         .navigationTitle("年度照片报告").navigationBarTitleDisplayMode(.inline)
         .onAppear { if !store.canRead && store.api != nil { nas = true } }
-        .task(id: "\(nas)-\(store.revision)-\(retry)") { await availableYears() }
-        .task(id: "\(year)-\(store.revision)-\(nas)-\(retry)") { await build() }
+        .task(id: schedule) { await availableYears() }
+        .task(id: Query(scope: loaded, year: year)) {
+            if let loaded, loaded == schedule { await build(loaded) }
+        }
         .onChange(of: store.status) { _, _ in playing = nil; movie = nil }
         .fullScreenCover(item: $playing) { StoryPlayer(story: $0, records: store.insights.records) }
         .sheet(item: $movie) { story in
@@ -129,18 +141,20 @@ struct YearInPhotos: View {
         }
     }
 
-    private var topMonth: (String, Int)? {
-        let counts = Dictionary(grouping: report.months, by: \.month).mapValues { $0.reduce(0) { $0 + $1.count } }
-        guard let month = counts.keys.sorted().max(by: { (counts[$0] ?? 0) < (counts[$1] ?? 0) }) else { return nil }
-        return (String(month.suffix(2)), counts[month] ?? 0)
-    }
     private var yearQuery: [String: String] { ["dateFrom": year + "-01-01", "dateTo": year + "-12-31"] }
 
     private func availableYears() async {
+        let request = schedule
+        loaded = nil
+        loading = true
+        issue = nil
+        report = LibraryReport()
+        samples = []; places = []; story = nil
+        playing = nil; movie = nil
         do {
             let values: [String]
-            if nas, let api = store.api {
-                let summary: LibraryReport = try await api.get("mobile/overview")
+            if nas {
+                let summary: LibraryReport = try await request.source.online().get("mobile/overview")
                 values = summary.years
             } else {
                 values = await Task.detached { [photos = store.local] in
@@ -151,17 +165,22 @@ struct YearInPhotos: View {
                 }.value
             }
             try Task.checkCancellation()
+            guard request == schedule else { return }
             years = values
             if !values.contains(year) { year = values.first ?? "" }
+            loaded = request
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, request == schedule else { return }
             years = []
             year = ""
-            issue = error.localizedDescription
+            loading = false
+            issue = request.source.offline ? "NAS 离线，请连接后重试。" : error.localizedDescription
+            if let api = request.source.access, !request.source.offline { await store.handle(error, scope: api.session.scope) }
         }
     }
 
-    private func build() async {
+    private func build(_ request: Schedule) async {
+        let chosenYear = year
         progress = nil
         guard let value = Int(year) else { loading = false; return }
         loading = true
@@ -172,15 +191,19 @@ struct YearInPhotos: View {
         let local: [LocalPhoto]
         do {
             let summary: LibraryReport
-            if nas, let api = store.api {
+            if nas {
+                let api = try request.source.online()
                 local = []
                 summary = try await api.get("mobile/overview", ["year": year])
+                guard request == schedule, year == chosenYear, !Task.isCancelled else { return }
                 var filter = yearQuery
                 filter["type"] = "photo"
                 let all = try await api.selection(filter).ids
+                guard request == schedule, year == chosenYear, !Task.isCancelled else { return }
                 let ids = all.count <= 256 ? all : (0..<256).map { all[$0 * (all.count - 1) / 255] }
                 let batch = try await api.items(GalleryPage(ids: ids, filter: filter))
-                candidates = batch.filter { $0.isMissing != true && $0.isScreenshot != true }.map { GalleryItem(local: nil, remote: $0) }
+                candidates = batch.filter { $0.isMissing != true && $0.isScreenshot != true && $0.deletedAt == nil && $0.estimatedDate == nil }
+                    .map { GalleryItem(local: nil, remote: $0) }
             } else {
                 (local, summary, candidates) = await Task.detached(priority: .userInitiated) { [photos = store.local] in
                     let calendar = Calendar(identifier: .gregorian)
@@ -193,6 +216,7 @@ struct YearInPhotos: View {
             let story = SmartStory(id: "report." + year, title: "\(year) 年度回忆", subtitle: "年度精选", items: candidates)
             let selected = await Task.detached { [records = store.insights.records] in story.selected(records: records) }.value
             try Task.checkCancellation()
+            guard request == schedule, year == chosenYear else { return }
             self.story = story
             samples = selected
             report = summary
@@ -206,14 +230,15 @@ struct YearInPhotos: View {
                 if let name = await CameraInventory.shared.camera(photo) { cameras[name, default: 0] += 1 }
             }
             try Task.checkCancellation()
+            guard request == schedule, year == chosenYear else { return }
             report.devices = cameras.map { .init(name: $0.key, count: $0.value) }
                 .sorted { $0.count == $1.count ? $0.name < $1.name : $0.count > $1.count }
             progress = nil
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, request == schedule, year == chosenYear else { return }
             loading = false
             issue = error.localizedDescription
-            if let scope = store.visibleScope { await store.handle(error, scope: scope) }
+            if let api = request.source.access { await store.handle(error, scope: api.session.scope) }
         }
     }
 }

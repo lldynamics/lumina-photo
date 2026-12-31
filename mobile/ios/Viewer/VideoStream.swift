@@ -107,20 +107,27 @@ final class FilmLoader: NSObject, AVAssetResourceLoaderDelegate, Sendable {
             return true
         }
         let id = ObjectIdentifier(request)
+        let pending = PlaybackRequest(request, data: data, queue: queue)
         let api = self.api
         let photo = self.photo
         let task = Task.detached(priority: .userInitiated) { [weak self] in
+            var failure: Error?
             defer {
-                // Retire only after this delegate call has registered the task.
-                self?.queue.async { [weak self] in
-                    _ = self?.state.withLock { $0.jobs.removeValue(forKey: id) }
+                let error = failure
+                pending.finish(error) { [weak self] in
+                    guard let self else { return false }
+                    return self.state.withLock { state in
+                        guard state.jobs.removeValue(forKey: id) != nil, !state.stopped else { return false }
+                        if let error, !(error is CancellationError) { state.failure = error }
+                        return true
+                    }
                 }
             }
             do {
                 guard let self else { return }
                 guard let range = PlaybackByteRange.remaining(
-                    total: photo.fileSize, requestedOffset: data.requestedOffset, currentOffset: data.currentOffset,
-                    requestedLength: data.requestedLength, toEnd: data.requestsAllDataToEndOfResource
+                    total: photo.fileSize, requestedOffset: pending.offset, currentOffset: pending.current,
+                    requestedLength: pending.length, toEnd: pending.toEnd
                 ) else {
                     throw GalleryError.invalid
                 }
@@ -129,11 +136,11 @@ final class FilmLoader: NSObject, AVAssetResourceLoaderDelegate, Sendable {
                 let chunkStep: Int64 = (end - position) > 2 * 1024 * 1024 ? 2 * 1024 * 1024 : 1024 * 1024
                 while position < end {
                     try Task.checkCancellation()
-                    if request.isCancelled || self.state.withLock(\.stopped) { return }
+                    if self.state.withLock(\.stopped) { return }
                     if let cached = self.cachedSlice(from: position, end: end) {
                         try Task.checkCancellation()
-                        if request.isCancelled || self.state.withLock(\.stopped) { return }
-                        data.respond(with: cached)
+                        if self.state.withLock(\.stopped) { return }
+                        try pending.respond(cached)
                         position += Int64(cached.count)
                         continue
                     }
@@ -144,7 +151,7 @@ final class FilmLoader: NSObject, AVAssetResourceLoaderDelegate, Sendable {
                         for: http, limit: Int(chunkStep) + 65_536
                     )
                     try Task.checkCancellation()
-                    if request.isCancelled || self.state.withLock(\.stopped) { return }
+                    if self.state.withLock(\.stopped) { return }
                     if (response as? HTTPURLResponse)?.statusCode != 206 { try api.check(response) }
                     guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 206,
                           !bytes.isEmpty, Int64(bytes.count) <= last - position + 1,
@@ -155,16 +162,10 @@ final class FilmLoader: NSObject, AVAssetResourceLoaderDelegate, Sendable {
                     else { throw GalleryError.mismatch }
                     let actualEnd = position + Int64(bytes.count) - 1
                     self.rememberChunk(position...actualEnd, data: bytes)
-                    data.respond(with: bytes)
+                    try pending.respond(bytes)
                     position += Int64(bytes.count)
                 }
-                if !request.isCancelled, !Task.isCancelled, !self.state.withLock(\.stopped) { request.finishLoading() }
-            } catch {
-                if !request.isCancelled, !Task.isCancelled, self?.state.withLock(\.stopped) == false {
-                    self?.state.withLock { $0.failure = error }
-                    request.finishLoading(with: error)
-                }
-            }
+            } catch { failure = error }
         }
         let stopped = state.withLock { st in
             if !st.stopped { st.jobs[id] = task }
@@ -237,6 +238,10 @@ struct MoviePage: View {
     private var key: String {
         item.local.map(ReplicaState.localProgressKey) ?? ReplicaState.progressKey(item, scope: store.visibleScope)
     }
+    private var allowPiP: Bool {
+        !motion && (item.remote == nil || (access?.unlockCookie == nil && !store.hasUnlockedFolders
+            && access?.permitsPlayback(with: store.playbackAPI(for: quality)) == true))
+    }
 
     private var transferLabel: String {
         let amount = ByteCountFormatter.string(fromByteCount: downloadProgress.bytes, countStyle: .file)
@@ -286,7 +291,7 @@ struct MoviePage: View {
     var body: some View {
         VStack {
             if let player {
-                SystemMovie(player: player)
+                SystemMovie(player: player, allowPiP: allowPiP, expires: item.remote == nil ? nil : access?.session.expires)
                     .overlay(alignment: .topTrailing) {
                         if let toggleFullscreen {
                             Button(immersive ? "退出全屏" : "全屏播放", systemImage: immersive ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", action: toggleFullscreen)
@@ -331,7 +336,7 @@ struct MoviePage: View {
                     } label: { Label(String(format: "%g×", speed), systemImage: "speedometer") }
                     .accessibilityLabel("播放速度")
                     Spacer()
-                    if AVPictureInPictureController.isPictureInPictureSupported() {
+                    if allowPiP && AVPictureInPictureController.isPictureInPictureSupported() {
                         Label("可在播放器中开启画中画", systemImage: "pip").font(.caption).foregroundStyle(.secondary)
                     }
                 }.padding(.horizontal).frame(maxWidth: 520)
@@ -388,6 +393,7 @@ struct MoviePage: View {
     }
 
     private func play(_ token: UUID) async {
+        guard !Task.isCancelled, token == attempt else { return }
         let active = quality
         let api = store.playbackAPI(for: active)
         let resumeKey = key
@@ -403,6 +409,7 @@ struct MoviePage: View {
         let saved = UserDefaults.standard.object(forKey: resumeKey) as? Double ??
             UserDefaults.standard.double(forKey: legacyKey)
         var position = resumeAt ?? (canTrack && saved > 2 ? saved : 0)
+        resumeAt = nil
         if !position.isFinite || position < 0 || (item.remote?.durationMs).map({ $0 > 0 && position >= Double($0) / 1000 }) == true {
             position = 0
         }
@@ -424,7 +431,7 @@ struct MoviePage: View {
             if UserDefaults.standard.double(forKey: resumeKey) != value {
                 UserDefaults.standard.set(value, forKey: resumeKey)
             }
-            store.sync.track([item])
+            store.sync.track([item], access: store.api)
         }
 
         player = nil
@@ -441,7 +448,8 @@ struct MoviePage: View {
         defer {
             if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
             checkpoint()
-            let pipOwned = !motion && PiPRegistry.shared.isActive(for: engine)
+            let pipOwned = !motion && authorized() && api?.unlockCookie == nil && token == attempt
+                && player === engine && PiPRegistry.shared.isActive(for: engine)
             if pipOwned, let activeEngine = engine {
                 let capturedSource = source
                 let capturedHLS = hlsSource
@@ -455,6 +463,7 @@ struct MoviePage: View {
                     if let capturedAudio { MovieAudioSession.shared.release(capturedAudio) }
                 }
             } else {
+                if PiPRegistry.shared.isActive(for: engine) { PiPRegistry.shared.stopAll() }
                 engine?.pause()
                 source?.stop()
                 hlsSource?.stop()
@@ -618,6 +627,7 @@ struct MoviePage: View {
             if let engine, player === engine {
                 let time = engine.currentTime().seconds
                 if time.isFinite, time > 0 { resumeAt = time + effectiveOffset }
+                if PiPRegistry.shared.isActive(for: engine) { PiPRegistry.shared.stopAll() }
             }
             cloudProgress = nil
             if active == .download, api?.wifiOnly == true, (error as? URLError)?.code == .dataNotAllowed {
@@ -635,9 +645,9 @@ struct MoviePage: View {
             try await api.streamMovie(request, to: url, progress: { bytes, total in
                 progress.update(bytes, total: total)
             }, playable: { final in
-                guard token == attempt, api.permitsPlayback(with: store.api), !store.offline else { throw CancellationError() }
+                guard !Task.isCancelled, token == attempt, api.permitsPlayback(with: store.api), !store.offline else { throw CancellationError() }
                 try await stream.append(final: final)
-                guard token == attempt, api.permitsPlayback(with: store.api), !store.offline else { throw CancellationError() }
+                guard !Task.isCancelled, token == attempt, api.permitsPlayback(with: store.api), !store.offline else { throw CancellationError() }
                 player = stream.player
                 bufferedUntil = final ? nil : offset + stream.received
             })
@@ -647,10 +657,11 @@ struct MoviePage: View {
     private func monitor(_ movie: AVPlayer, quality: MovieQuality, stream: MovieQueue?, loader: FilmLoader?,
                          hlsLoader: HLSLocalProxy?, current: () -> Bool, checkpoint: () -> Void) async throws {
         var lastCheckpoint = ContinuousClock.now
+        let startupDeadline = lastCheckpoint.advanced(by: .seconds(3))
         let shortSide = item.remote.flatMap { photo in photo.width.flatMap { width in photo.height.map { min(width, $0) } } }
         var lastTime = Double.nan
+        var awaitingPlayback = !motion
         while true {
-            try await Task.sleep(for: .milliseconds(250))
             guard current() else { throw GalleryError.expired }
             if let failure = stream?.failure ?? loader?.failure ?? hlsLoader?.failure { throw failure }
             if let hlsLoader, hlsLoader.needsRestart, scene == .active {
@@ -662,6 +673,13 @@ struct MoviePage: View {
             if movie.currentItem?.status == .failed || movie.status == .failed {
                 throw movie.currentItem?.error ?? movie.error ?? TransferError.unavailable
             }
+            // A cancelled, inaccessible or unplayable selection must not evict
+            // another window's PiP. Take over once, across all three sources.
+            if awaitingPlayback, player === movie, movie.timeControlStatus == .playing,
+               movie.currentItem?.status == .readyToPlay {
+                awaitingPlayback = false
+                if !PiPRegistry.shared.isActive(for: movie) { PiPRegistry.shared.stopAll() }
+            }
             stream?.advance()
             let time = movie.currentTime().seconds
             let stalled = stream?.waitingForData == true || ((loader != nil || hlsLoader != nil) &&
@@ -672,6 +690,8 @@ struct MoviePage: View {
                 checkpoint()
                 lastCheckpoint = .now
             }
+            let starting = awaitingPlayback && movie.currentItem != nil && ContinuousClock.now < startupDeadline
+            try await Task.sleep(for: .milliseconds(starting ? 25 : 250))
         }
     }
 }

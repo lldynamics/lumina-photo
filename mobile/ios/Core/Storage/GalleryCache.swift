@@ -37,6 +37,16 @@ actor GalleryCache {
         }
     }
 
+    // An outstanding thumbnail request can still hold this actor. It must
+    // never write back into the next grant's cache.
+    func retireForPrivacyChange() throws {
+        enabled = false
+        rootCreated = false
+        accessTimes.removeAll()
+        do { try FileManager.default.removeItem(at: root) }
+        catch CocoaError.fileNoSuchFile { return }
+    }
+
     private func file(_ name: String) -> URL {
         root.appending(path: ReplicaState.digest(name))
     }

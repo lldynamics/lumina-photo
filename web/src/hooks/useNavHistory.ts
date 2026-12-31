@@ -76,7 +76,8 @@ export function useNavHistory({
     const preserveLaunchQuery = () => {
       try {
         const qs = new URLSearchParams(window.location.search);
-        return qs.has('action') || qs.has('handoff');
+        return qs.has('action') || qs.has('handoff') ||
+          (qs.get('section') === 'folderAlbum' && qs.has('libraryId'));
       } catch {
         return false;
       }
@@ -84,6 +85,12 @@ export function useNavHistory({
     const targetUrlFor = (st: Pick<NavHistoryState, 'section' | 'activeFolder' | 'activeAlbumId' | 'activeSmartAlbumId' | 'activePersonId' | 'activeTagPath'>): string | undefined => {
       if (preserveLaunchQuery()) return undefined;
       return encodeNavToUrl(st, { redactFolder: redactFolderUrl, currentPathname: window.location.pathname });
+    };
+    const reconcileUrl = (state: NavHistoryState) => {
+      const url = targetUrlFor(state);
+      if (url !== undefined && url !== window.location.pathname + window.location.search) {
+        window.history.replaceState(state, '', url);
+      }
     };
     // history.back() is asynchronous. Reconcile the latest destination only
     // after the overlay's base entry has actually become current.
@@ -117,6 +124,7 @@ export function useNavHistory({
         activeTagPath,
         overlayOpen,
       };
+      reconcileUrl(lastStateRef.current);
       return;
     }
 
@@ -169,6 +177,7 @@ export function useNavHistory({
         activeTagPath,
         overlayOpen,
       };
+      reconcileUrl(lastStateRef.current);
       return;
     }
 
@@ -268,7 +277,9 @@ export function useNavHistory({
       const st = ev.state as Partial<NavHistoryState> | null;
       if (!st?.luminaNav) return;
       if (st.authScope !== authScope) {
-        if (lastStateRef.current) window.history.replaceState(lastStateRef.current, '');
+        const current = lastStateRef.current;
+        window.history.replaceState(current, '', current
+          ? encodeNavToUrl(current, { redactFolder: true }) : '/');
         return;
       }
       if (closingEntry !== null && st.entryId === closingEntry && !st.overlayOpen) {

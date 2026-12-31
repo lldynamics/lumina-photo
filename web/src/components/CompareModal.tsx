@@ -315,7 +315,7 @@ export const CompareModal: React.FC<{
                   className="max-w-none max-h-none shrink-0 cursor-grab active:cursor-grabbing"
                 /> : <img
                   src={mediaThumbLgUrl(item.id, undefined, item.mtimeMs)} alt={item.filename} draggable={false}
-                  style={{ transform: `translate(${paneState.pan.x}px, clamp(min(0px, 50cqh - 50%), ${paneState.pan.y}px, max(0px, 50% - 50cqh))) scale(${paneState.scale})` }}
+                  style={{ transform: `translate(${paneState.pan.x}px, ${paneState.pan.y}px) scale(${paneState.scale})` }}
                   className={`max-w-full max-h-full object-contain transition-transform duration-75 ${paneState.scale > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-zoom-in'}`}
                 />}
                 <div className="absolute top-2.5 left-2.5 right-10 flex flex-wrap items-center gap-1.5 pointer-events-none">

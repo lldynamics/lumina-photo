@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, EyeOff, KeyRound, Lock, ShieldAlert, ShieldCheck, Unlock } from 'lucide-react';
 import { useAsyncAction } from '../hooks/useAsync';
+import { useFolderPrivacyWrite } from '../context/CatalogContext';
 import { api } from '../lib/api';
-import type { FolderExclusionScope, FolderPrivacyRuleItem, LibraryFolderTree } from '../lib/types';
+import type { FolderExclusionScope, LibraryFolderTree } from '../lib/types';
 import { ModalShell } from './shared/ModalShell';
 import { INPUT_CLS, Notice, SegmentedControl } from './shared/ui';
 
@@ -26,9 +27,8 @@ export const FolderPrivacyModal: React.FC<{
   open: boolean;
   target: FolderPrivacyTarget | null;
   onClose: () => void;
-  onUpdated: (res: { libraries: LibraryFolderTree[]; rules: FolderPrivacyRuleItem[]; displayOnly?: boolean }) => void;
-  onNotify: (msg: string) => void;
-}> = ({ open, target, onClose, onUpdated, onNotify }) => {
+  onUpdated: (res: { libraries: LibraryFolderTree[]; displayOnly?: boolean; notice: string }) => void;
+}> = ({ open, target, onClose, onUpdated }) => {
   const [scope, setScope] = useState<FolderExclusionScope>(target?.exclusionScope ?? 'none');
   const [isLocked, setIsLocked] = useState(false);
   const [isUnlocked, setIsUnlocked] = useState(false);
@@ -39,6 +39,8 @@ export const FolderPrivacyModal: React.FC<{
   const [forceAdminReset, setForceAdminReset] = useState(false);
   const [success, setSuccess] = useState<string | null>(null);
   const act = useAsyncAction('操作失败');
+  const privacy = useFolderPrivacyWrite();
+  const busy = act.busy || privacy.busy;
   const { clearError } = act;
 
   useEffect(() => {
@@ -58,14 +60,12 @@ export const FolderPrivacyModal: React.FC<{
     onDone: (res: Awaited<ReturnType<typeof api.updateFolderPrivacyRule>>) => string,
   ) => {
     setSuccess(null);
-    const res = await act.run(() => api.updateFolderPrivacyRule(payload), fallback);
-    if (res) {
+    await act.run(() => privacy.run(() => api.updateFolderPrivacyRule(payload), res => {
       const displayOnly = payload.exclusionScope !== undefined && scope !== 'global' && payload.exclusionScope !== 'global';
-      onUpdated({ libraries: res.libraries, rules: res.rules, displayOnly });
       const msg = onDone(res);
       setSuccess(msg);
-      onNotify(msg);
-    }
+      onUpdated({ libraries: res.libraries, displayOnly, notice: msg });
+    }), fallback);
   };
 
   const handleSetLock = (e: React.FormEvent) => {
@@ -115,7 +115,7 @@ export const FolderPrivacyModal: React.FC<{
       maxWidthClass="max-w-lg"
     >
       <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
-        <fieldset disabled={act.busy} className="min-w-0 space-y-2">
+        <fieldset disabled={busy} className="min-w-0 space-y-2">
           <legend className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
             <EyeOff className="w-4 h-4 text-zinc-500" />文件夹显示范围
           </legend>
@@ -163,13 +163,14 @@ export const FolderPrivacyModal: React.FC<{
 
             {isLocked && isUnlocked && (
               <button
-                type="button" disabled={act.busy}
-                onClick={() => void act.run(async () => {
-                  const res = await api.lockFolder({ libraryId: target.libraryId, folderPath: target.folderPath });
-                  setIsUnlocked(false);
-                  onUpdated({ libraries: res.libraries, rules: (await api.getFolderPrivacyRules()).rules });
-                  onNotify('已立即重新上锁该隐私文件夹');
-                }, '上锁失败')}
+                type="button" disabled={busy}
+                onClick={() => void act.run(() => privacy.run(
+                  () => api.lockFolder({ libraryId: target.libraryId, folderPath: target.folderPath }),
+                  res => {
+                    setIsUnlocked(false);
+                    onUpdated({ libraries: res.libraries, notice: '已立即重新上锁该隐私文件夹' });
+                  },
+                ), '上锁失败')}
                 className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-medium flex items-center gap-1 shrink-0 disabled:opacity-50"
               >
                 <Lock className="w-3 h-3" />立即上锁
@@ -183,7 +184,7 @@ export const FolderPrivacyModal: React.FC<{
                 <input type="password" value={newPasscode} onChange={(e) => setNewPasscode(e.target.value)} placeholder="设置文件夹密码（至少 4 位）" autoComplete="new-password" className={pwInputCls} />
                 <input type="password" value={confirmPasscode} onChange={(e) => setConfirmPasscode(e.target.value)} placeholder="再次确认密码" autoComplete="new-password" className={pwInputCls} />
               </div>
-              <button type="submit" disabled={act.busy || newPasscode.trim().length < 4} className="w-full py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-medium flex items-center justify-center gap-1.5 disabled:opacity-50">
+              <button type="submit" disabled={busy || newPasscode.trim().length < 4} className="w-full py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-medium flex items-center justify-center gap-1.5 disabled:opacity-50">
                 <Lock className="w-3.5 h-3.5" />{act.busy ? '处理中...' : '启用访问锁并立即上锁'}
               </button>
             </form>
@@ -212,7 +213,7 @@ export const FolderPrivacyModal: React.FC<{
                 <span>忘记原文件夹密码？以管理员权限直接重置 / 解除</span>
               </label>
               <button
-                type="submit" disabled={act.busy}
+                type="submit" disabled={busy}
                 className={`w-full py-2 rounded-xl text-white font-medium flex items-center justify-center gap-1.5 disabled:opacity-50 ${lockMode === 'remove' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-amber-600 hover:bg-amber-700'}`}
               >
                 {lockMode === 'remove' ? <><Unlock className="w-3.5 h-3.5" />{act.busy ? '解除中...' : '确认移除相册访问锁'}</> : <><KeyRound className="w-3.5 h-3.5" />{act.busy ? '保存中...' : '保存新密码并重新上锁'}</>}

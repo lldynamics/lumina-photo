@@ -59,3 +59,20 @@ for path, marker, terms in warnings:
     if any(term not in strings[key]["en"] for term in terms):
         raise SystemExit(f"Incomplete English warning for {key!r}")
 print(f"Verified {len(warnings)} deletion warnings and Photos add permission")
+
+privacy = [
+    ("Transfer/TransferView.swift", "后台传输前会核对接收端", ("iOS", "redirects", "reverse proxy")),
+    ("Transfer/TransferView.swift", "接收端为 ", ("Automatic backup will stop", "all photos", "server")),
+    ("Storage/TrashView.swift", "作为安全留底保留在磁盘上", ("recovery", "not been freed")),
+    ("Family/FamilyProject.swift", "原作品含不可用的项目", ("rebuild", "replace the original layout")),
+    ("Organization/PhotoTriage.swift", "隐私文件夹解锁期间不保存", ("saved", "synced")),
+]
+for path, marker, terms in privacy:
+    source = (root / path).read_text()
+    match = re.search(r'Text\("([^"\n]*' + re.escape(marker) + r'[^"\n]*)"', source)
+    if not match:
+        raise SystemExit(f"Missing localized warning in {path}: {marker}")
+    key = match[1].replace(r"\(endpoint)", "%@").replace(r"\(formatByteSize(retained))", "%@")
+    if any(term not in strings.get(key, {}).get("en", "") for term in terms):
+        raise SystemExit(f"Incomplete English warning for {key!r}")
+print(f"Verified {len(privacy)} privacy, transfer and replacement warnings")

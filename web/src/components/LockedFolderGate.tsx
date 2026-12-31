@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { KeyRound, Settings, ShieldAlert, Unlock } from 'lucide-react';
 import { useAsyncAction } from '../hooks/useAsync';
+import { useFolderPrivacyWrite } from '../context/CatalogContext';
 import { api } from '../lib/api';
 import type { LibraryFolderTree } from '../lib/types';
 import { LockedVaultIllustration } from './shared/Illustrations';
@@ -17,6 +18,7 @@ export const LockedFolderGate: React.FC<{
 }> = ({ libraryId, libraryName, folderPath, lockedByPath, isAdmin, onUnlocked, onOpenManagePrivacy }) => {
   const [passcode, setPasscode] = useState('');
   const act = useAsyncAction('密码不正确');
+  const privacy = useFolderPrivacyWrite();
 
   const effectivePath = lockedByPath ?? folderPath;
   const displayLabel = effectivePath ? `${libraryName} / ${effectivePath}` : `${libraryName}（图库根目录）`;
@@ -24,11 +26,10 @@ export const LockedFolderGate: React.FC<{
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!passcode.trim()) { act.setError('请输入文件夹密码'); return; }
-    void act.run(async () => {
-      const res = await api.unlockFolder(libraryId, folderPath, passcode);
+    void act.run(() => privacy.run(() => api.unlockFolder(libraryId, folderPath, passcode), res => {
       setPasscode('');
       onUnlocked(res.libraries);
-    });
+    }));
   };
 
   return (
@@ -53,14 +54,14 @@ export const LockedFolderGate: React.FC<{
             />
           </div>
           <Notice tone="error" icon={<ShieldAlert className="w-3.5 h-3.5" />}>{act.error}</Notice>
-          <button type="submit" disabled={act.busy || !passcode.trim()} className="w-full py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-medium flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-50 transition-colors">
+          <button type="submit" disabled={act.busy || privacy.busy || !passcode.trim()} className="w-full py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-medium flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-50 transition-colors">
             <Unlock className="w-4 h-4" />{act.busy ? '正在验证...' : '解锁查看文件夹'}
           </button>
         </form>
 
         {isAdmin && onOpenManagePrivacy && (
           <div className="pt-2 border-t border-[var(--lumina-border)]">
-            <button type="button" onClick={onOpenManagePrivacy} className="inline-flex items-center gap-1 text-[11px] text-zinc-500 hover:text-amber-600 dark:hover:text-amber-400 transition-colors">
+            <button type="button" disabled={privacy.busy} onClick={onOpenManagePrivacy} className="inline-flex items-center gap-1 text-[11px] text-zinc-500 hover:text-amber-600 dark:hover:text-amber-400 transition-colors">
               <Settings className="w-3 h-3" />管理相册访问锁或重置口令
             </button>
           </div>

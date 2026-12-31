@@ -12,7 +12,7 @@ import {
   type ThemeMode, type TileCornerStyle, type UserPreferences, type VideoQualityPreference,
 } from '../lib/preferences';
 import type {
-  AiStatusResponse, AuthStatusResponse, GridDensity, Library, LibraryFolderTree, UserRole,
+  AiStatusResponse, AuthStatusResponse, FolderPrivacyRuleItem, GridDensity, Library, LibraryFolderTree, UserRole,
 } from '../lib/types';
 import { DensitySelector } from './shared/DensitySelector';
 import { INPUT_CLS, SegmentedControl } from './shared/ui';
@@ -48,10 +48,10 @@ interface SettingsModalProps {
   onDensityChange: (density: GridDensity) => void;
   onAiStatusUpdated: (st: AiStatusResponse) => void;
   onLibrariesChanged: () => void;
-  onOpenFolderPrivacy: (libraryId: number, folderPath: string) => void;
+  onOpenFolderPrivacy: (libraryId: number, folderPath: string, rule?: FolderPrivacyRuleItem) => void;
   onJumpToFolder: (libraryId: number, folderPath: string) => void;
   onOpenInbox?: () => void;
-  onFolderTreesUpdated: (libraries: LibraryFolderTree[], displayOnly?: boolean) => void;
+  onFolderTreesUpdated: (libraries: LibraryFolderTree[], displayOnly?: boolean, notice?: string) => void;
   onAuthUpdated: (st: AuthStatusResponse) => void;
   onLogout?: () => void;
   onRestored: () => void;

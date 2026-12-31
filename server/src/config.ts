@@ -1,3 +1,4 @@
+import { galleryOrigin } from './services/listenerAddress.mjs';
 import { debugFallback } from './services/logger.js';
 import { parseAllowedRoots } from './services/allowedRoots.mjs';
 import { assertPrivateWindowsDataDirectory } from './services/windowsDataDirectory.mjs';
@@ -50,6 +51,7 @@ export interface AppConfig {
   tlsCertPath: string | null;
   tlsKeyPath: string | null;
   publicOrigin: string | null;
+  trustedGalleryOrigins?: string[];
   allowInsecureLan: boolean;
   adminPasscodeEnv: string | null;
   storeAdminPasscode: boolean;
@@ -142,16 +144,9 @@ export function createConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   if (!cert && !isLoopbackAddress(host) && !allowInsecureLan) {
     throw new Error('非本机 HTTP 默认禁止：请配置 HTTPS，或明确设置 LUMINA_ALLOW_INSECURE_LAN=1');
   }
-  let publicOrigin: string | null = null;
-  if (rawOrigin) {
-    let parsed: URL;
-    try { parsed = new URL(rawOrigin); } catch { throw new Error('LUMINA_PUBLIC_ORIGIN 必须是有效的 HTTPS 地址'); }
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password ||
-        parsed.pathname !== '/' || parsed.search || parsed.hash) {
-      throw new Error('LUMINA_PUBLIC_ORIGIN 必须是仅包含主机和端口的 HTTPS 地址');
-    }
-    publicOrigin = parsed.origin;
-  }
+  const publicOrigin = rawOrigin ? galleryOrigin(rawOrigin, 'LUMINA_PUBLIC_ORIGIN') : null;
+  const aliases = overrides.trustedGalleryOrigins ?? parseOriginList(process.env.LUMINA_TRUSTED_GALLERY_ORIGINS);
+  const trustedGalleryOrigins = [...new Set(aliases.map(value => galleryOrigin(value, 'LUMINA_TRUSTED_GALLERY_ORIGINS')))];
 
   return {
     port: overrides.port ?? Number(process.env.PORT || 3840),
@@ -215,6 +210,7 @@ export function createConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     tlsCertPath: cert ? path.resolve(cert) : null,
     tlsKeyPath: key ? path.resolve(key) : null,
     publicOrigin,
+    trustedGalleryOrigins,
     allowInsecureLan,
     adminPasscodeEnv:
       overrides.adminPasscodeEnv !== undefined

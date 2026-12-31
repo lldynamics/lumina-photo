@@ -4,6 +4,7 @@ services:
   lumina-photo:
     environment:
       LUMINA_ALLOWED_ROOTS: "/photos:/ingest-inbox"
+      LUMINA_TRANSFER_INBOX_KEY: "${LUMINA_TRANSFER_INBOX_KEY:?请配置独立的收件箱共享密钥}"
     volumes:
       - type: bind
         source: "${LUMINA_TRANSFER_EXPORT_HOST_DIR:?请设置共享收件箱的宿主机绝对路径}"
@@ -13,6 +14,7 @@ services:
   lumina-transfer:
     environment:
       LUMINA_TRANSFER_EXPORT_DIR: "/ingest-inbox"
+      LUMINA_TRANSFER_INBOX_KEY: "${LUMINA_TRANSFER_INBOX_KEY:?请配置独立的收件箱共享密钥}"
     volumes:
       - type: bind
         source: "${LUMINA_TRANSFER_EXPORT_HOST_DIR:?请设置共享收件箱的宿主机绝对路径}"

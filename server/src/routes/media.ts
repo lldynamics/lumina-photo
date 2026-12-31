@@ -1,6 +1,6 @@
 import { registerMediaBatch } from './mediaBatch.js';
 export { normalizeTagPath } from './mediaEdits.js';
-import { historicalDateUpdate, manualDateBuckets } from './mediaEdits.js';
+import { editDateFormatter, historicalDateUpdate, manualDateBuckets } from './mediaEdits.js';
 import { validateHistoricalDate } from '../dateEstimate.js';
 import { createHash } from 'node:crypto';
 import { previewPlans } from '../services/previewPlans.js';
@@ -65,7 +65,7 @@ export function registerMediaRoutes(
     if (!access) return;
     const detail = getMediaDetail(db, access.id, access.allowed, getUnlockedFolderKeys(req));
     if (!detail) return reply.code(404).send({ error: '未找到该照片或视频' });
-    return detail;
+    return { ...detail, checkedPhotoEdits: true };
   });
 
   // Older catalogs have no HDR bit. Fill it for a single viewed photo, never
@@ -76,7 +76,7 @@ export function registerMediaRoutes(
     const { id, allowed, check } = access;
     const current = () => getMediaItemsByIds(db, [id], {
       allowedLibraryIds: allowed ?? undefined, unlockedFolderKeys: [...readCurrentUnlocks(req)],
-      includeUnlockedForSync: true,
+      includeUnlockedForSync: true, includeExcludedForVerify: true,
     }, false, true)[0];
     const photo = current();
     if (!photo || photo.isMissing || photo.mediaType !== 'photo') return reply.code(404).send({ error: '照片不可用' });
@@ -179,7 +179,7 @@ export function registerMediaRoutes(
       }
       const d = new Date(body.takenAt);
       if (Number.isNaN(d.getTime())) return reply.code(400).send({ error: '无效的拍摄时间格式' });
-      const b = manualDateBuckets(d);
+      const b = manualDateBuckets(d, editDateFormatter(body.timeZone));
       sets.push('taken_at = ?, taken_at_ts = ?, month_bucket = ?, day_bucket = ?, time_source = ?');
       params.push(b.takenAt, b.takenAtTs, b.monthBucket, b.dayBucket, 'manual');
     }

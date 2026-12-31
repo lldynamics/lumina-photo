@@ -16,7 +16,15 @@ enum Vault {
         return c
     }()
 
+    @MainActor private static var cacheEpoch: UUID?
+
+    @MainActor static func beginThumbnailCache() {
+        thumbCache.removeAllObjects()
+        cacheEpoch = UUID()
+    }
+
     @MainActor static func clearThumbnailCache() {
+        cacheEpoch = nil
         thumbCache.removeAllObjects()
     }
 
@@ -72,11 +80,21 @@ enum Vault {
         return key
     }
 
-    static func read(_ url: URL, key: SymmetricKey, small: Bool) async throws -> UIImage {
-        let cacheKey = url.path
-        if small, let hit = await MainActor.run(body: { thumbCache.object(forKey: cacheKey as NSString) }) {
-            return hit
+    @MainActor static func read(_ url: URL, key: SymmetricKey, small: Bool) async throws -> UIImage {
+        let ticket = cacheEpoch
+        try Task.checkCancellation()
+        if small, ticket != nil, let hit = thumbCache.object(forKey: url.path as NSString) { return hit }
+        let result = try await decode(url, key: key, small: small)
+        try Task.checkCancellation()
+        guard ticket == cacheEpoch else { throw CancellationError() }
+        if small, ticket != nil {
+            let cost = result.cgImage.map { $0.bytesPerRow * $0.height } ?? 320 * 320 * 4
+            thumbCache.setObject(result, forKey: url.path as NSString, cost: max(1, cost))
         }
+        return result
+    }
+
+    private static func decode(_ url: URL, key: SymmetricKey, small: Bool) async throws -> UIImage {
         let bytes = try VaultArchive.image(url, key: key)
         try Task.checkCancellation()
         if small, let source = CGImageSourceCreateWithData(bytes as CFData, nil) {
@@ -90,15 +108,12 @@ enum Vault {
             if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
                 let thumb = UIImage(cgImage: cg)
                 let prepared = thumb.preparingForDisplay() ?? thumb
-                let cost = max(1, cg.bytesPerRow * cg.height)
-                await MainActor.run { thumbCache.setObject(prepared, forKey: cacheKey as NSString, cost: cost) }
                 return prepared
             }
         }
         guard let image = UIImage(data: bytes) else { throw GalleryError.invalid }
         if small {
             let thumb = await image.byPreparingThumbnail(ofSize: CGSize(width: 320, height: 320)) ?? image
-            await MainActor.run { thumbCache.setObject(thumb, forKey: cacheKey as NSString, cost: 320 * 320 * 4) }
             return thumb
         }
         return image
@@ -244,32 +259,24 @@ final class VaultVideoLoader: NSObject, AVAssetResourceLoaderDelegate, Sendable 
             return true
         }
         let id = ObjectIdentifier(loadingRequest)
+        let pending = PlaybackRequest(loadingRequest, data: dataRequest, queue: queue)
         let reader = self.reader
         let task = Task.detached(priority: .userInitiated) { [weak self] in
-            // Complete registration on the serial delegate queue before retiring
-            // even a zero-length request that can finish immediately.
-            defer {
-                self?.queue.async { [weak self] in
-                    _ = self?.state.withLock { $0.jobs.removeValue(forKey: id) }
-                }
-            }
+            var failure: Error?
             do {
-                guard let self else { return }
-                try reader.stream(requestedOffset: dataRequest.requestedOffset, currentOffset: dataRequest.currentOffset,
-                                  requestedLength: dataRequest.requestedLength, toEnd: dataRequest.requestsAllDataToEndOfResource,
-                                  cancelled: { loadingRequest.isCancelled || self.state.withLock(\.stopped) },
-                                  respond: { dataRequest.respond(with: $0) })
-                guard !loadingRequest.isCancelled else { return }
-                guard !Task.isCancelled, !self.state.withLock(\.stopped) else { throw CancellationError() }
-                loadingRequest.finishLoading()
-            } catch {
-                guard !loadingRequest.isCancelled else { return }
-                if Task.isCancelled || error is CancellationError || self?.state.withLock(\.stopped) != false {
-                    loadingRequest.finishLoading(with: CocoaError(.userCancelled))
-                    return
+                try reader.stream(requestedOffset: pending.offset, currentOffset: pending.current,
+                                  requestedLength: pending.length, toEnd: pending.toEnd,
+                                  cancelled: { self?.state.withLock(\.stopped) != false },
+                                  respond: { try pending.respond($0) })
+            } catch { failure = error }
+            let error = failure
+            pending.finish(error) { [weak self] in
+                guard let self else { return false }
+                let active = self.state.withLock { state in
+                    state.jobs.removeValue(forKey: id) != nil && !state.stopped
                 }
-                loadingRequest.finishLoading(with: error)
-                self?.onFailure()
+                if active, let error, !(error is CancellationError) { self.onFailure() }
+                return active
             }
         }
         let cancelledEarly = state.withLock { st -> Bool in

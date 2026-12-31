@@ -11,11 +11,15 @@ import { initSchema } from '../src/db/schema.js';
 import { ScanManager } from '../src/media/scanner.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 
-async function fixture(t: TestContext, options: { managed?: boolean; legacy?: boolean; trustProxy?: boolean; trustedProxyIps?: string[] } = {}) {
+async function fixture(t: TestContext, options: {
+  managed?: boolean; legacy?: boolean; trustProxy?: boolean; trustedProxyIps?: string[];
+  trustedGalleryOrigins?: string[]; publicOrigin?: string; corsOrigins?: string[];
+} = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lumina-setup-'));
   const cfg = createConfig({
     dataDir, port: 0, adminPasscodeEnv: options.managed ? 'managed-test' : null,
     trustedProxyIps: options.trustedProxyIps, trustProxy: options.trustProxy ?? false, storeAdminPasscode: false,
+    trustedGalleryOrigins: options.trustedGalleryOrigins, publicOrigin: options.publicOrigin, corsOrigins: options.corsOrigins,
   });
   ensureDataDirs(cfg);
   const db = openDatabase(cfg.dbPath);
@@ -44,6 +48,25 @@ async function fixture(t: TestContext, options: { managed?: boolean; legacy?: bo
     },
   };
 }
+
+test('gallery aliases are canonical HTTPS origins declared by the host and sent only after authentication', async t => {
+  for (const invalid of ['http://local.example','https://name@local.example','https://local.example/a',
+    'https://*.example', 'https://local.example/#foo', 'https://local.example/?secret']) {
+    assert.throws(() => createConfig({trustedGalleryOrigins:[invalid]}), /LUMINA_TRUSTED_GALLERY_ORIGINS/);
+  }
+  const { app, setup } = await fixture(t, {
+    publicOrigin: 'https://PUBLIC.example:443/', trustedGalleryOrigins: ['https://public.example','https://lan.example:444'],
+    corsOrigins: ['https://other.example'],
+  });
+  const login = await setup('fixture');
+  assert.equal(login.statusCode, 200);
+  const cookie = login.cookies.map(c => c.name + '=' + c.value).join('; ');
+  const status = async (headers: Record<string,string>) => (await app.inject({url:'/api/auth/status', headers})).json();
+  assert.equal((await status({})).trustedGalleryOrigins, undefined);
+  assert.equal((await status({cookie})).trustedGalleryOrigins, undefined);
+  const proven = await status({cookie, 'x-lumina-session-proof':String(login.headers['x-lumina-session-proof'])});
+  assert.deepEqual(proven.trustedGalleryOrigins, ['https://public.example', 'https://lan.example:444']);
+});
 
 test('first setup accepts one username/password pair and persists the named administrator', async t => {
   const f = await fixture(t);

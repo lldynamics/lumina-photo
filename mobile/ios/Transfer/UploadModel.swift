@@ -91,7 +91,7 @@ final class UploadModel: ObservableObject {
     @Published var keepScreenAwake = UserDefaults.standard.object(forKey: "lumina.upload.keepScreenAwake") as? Bool ?? true {
         didSet { UserDefaults.standard.set(keepScreenAwake, forKey: "lumina.upload.keepScreenAwake") }
     }
-    @Published var useBackgroundSession = UserDefaults.standard.object(forKey: "lumina.upload.useBackgroundSession") as? Bool ?? true {
+    @Published var useBackgroundSession = UserDefaults.standard.bool(forKey: "lumina.upload.useBackgroundSession") {
         didSet { UserDefaults.standard.set(useBackgroundSession, forKey: "lumina.upload.useBackgroundSession") }
     }
     @Published var mediaKindFilter: MediaKindFilter = .all
@@ -118,7 +118,7 @@ final class UploadModel: ObservableObject {
         set { TransferAutomation.shared.rules = newValue }
     }
     var queueEndpoint = ""
-    var queueGeneration = UUID()
+    @Published var queueGeneration = UUID()
     @Published var preparingQueue = false
     var activeTask: Task<Void, Never>?
     var inspectionTask: Task<Void, Never>?
@@ -130,6 +130,7 @@ final class UploadModel: ObservableObject {
     @Published var galleryRevision = 0
 
     var workers: [String: Task<Void, Never>] = [:]
+    var activeBatchIDs = Set<String>()
     var speedSample = (time: Date(), bytes: Int64(0))
     var resultIndexes: [String: Int] = [:]
     var isOnWiFi = false

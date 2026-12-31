@@ -124,6 +124,7 @@ private struct UndoReview: View {
 
 private struct OrganizationGroups: View {
     @Environment(GalleryStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
     let kind: String
     let groups: [ReviewSet]
 
@@ -137,6 +138,8 @@ private struct OrganizationGroups: View {
                     }
             }
         }.navigationTitle(kind)
+            .onChange(of: store.status) { dismiss() }
+            .onChange(of: store.localGeneration) { dismiss() }
     }
 }
 

@@ -398,7 +398,8 @@ describe('Security, Folder Deletion Lifecycle, Privacy Oracle, People & Storage 
       url: `/api/media/${secretMediaId}`,
       headers: { cookie: `${viewerSessionCookie}; ${adminUnlockCookie}` },
     });
-    assert.equal(replayUnlockAsViewer.statusCode, 403);
+    assert.equal(replayUnlockAsViewer.statusCode, 404);
+    assert.deepEqual(replayUnlockAsViewer.json(), { error: '未找到媒体记录' });
 
     // 7. Renaming unlocked folder remaps lumina_folder_unlocks cookie so renamed folder stays unlocked!
     const renameRes = await app.inject({

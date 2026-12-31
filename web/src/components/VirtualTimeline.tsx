@@ -216,6 +216,7 @@ const Timeline: React.FC<VirtualTimelineProps> = ({
   const fallbackMeasuredHeightsRef = useRef<PageHeights>(new Map());
   const fallbackLayoutCacheRef = useRef<LayoutCache>(new WeakMap());
   const fallbackInFlightRef = useRef<Map<string, AbortController>>(new Map());
+  const fallbackPatchesRef = useRef(new WeakMap<AbortController, Map<number, Partial<MediaItem>>>());
   const staleFallbackKeysRef = useRef<Set<string>>(new Set());
   const fallbackMonthSelectionsRef = useRef(new Map<string, number[]>());
   const firstThumb = useRef<{ start: number; ready: boolean } | null>(null);
@@ -280,6 +281,14 @@ const Timeline: React.FC<VirtualTimelineProps> = ({
     if (Math.abs(scrollRef.current.scrollTop - target) >= 0.5) scrollRef.current.scrollTop = target;
     rememberScroll(scrollRef.current, nextTop);
   }, [rememberScroll]);
+
+  const revealTile = useCallback((top: number, height: number) => {
+    const start = top + headerOffset;
+    const end = start + height;
+    const current = lastScroll.current.top;
+    if (start < current) applyScrollTop(start);
+    else if (end > current + viewportHeight) applyScrollTop(Math.min(start, end - viewportHeight));
+  }, [headerOffset, viewportHeight, applyScrollTop]);
 
   const abortAllMetaFlights = useCallback(() => {
     metadata.abort();
@@ -459,6 +468,16 @@ const Timeline: React.FC<VirtualTimelineProps> = ({
 
     if (inlineMutation.type === 'patch' && inlineMutation.patch) {
       const patch = inlineMutation.patch;
+      if (metadata.supersede(inlineMutation.id) && !itemsByIdRef.current.has(inlineMutation.id)) {
+        setRetryPage(n => n + 1);
+      }
+      // Fallback reads are keyed by page, so the IDs aren't known until
+      // completion. Preserve partial edits received during that request.
+      for (const request of fallbackInFlightRef.current.values()) {
+        const patches = fallbackPatchesRef.current.get(request) ?? new Map<number, Partial<MediaItem>>();
+        patches.set(inlineMutation.id, { ...patches.get(inlineMutation.id), ...patch });
+        fallbackPatchesRef.current.set(request, patches);
+      }
       setItemsById((prev) => {
         const cur = prev.get(inlineMutation.id);
         if (!cur) return prev;
@@ -496,6 +515,7 @@ const Timeline: React.FC<VirtualTimelineProps> = ({
     }
 
     if (inlineMutation.type === 'remove') {
+      metadata.supersede(inlineMutation.id);
       const removed = itemsByIdRef.current.get(inlineMutation.id) ??
         [...fallbackPagesMapRef.current.values()].find(rows => rows.some(r => r.id === inlineMutation.id))
           ?.find(r => r.id === inlineMutation.id) ?? inlineMutation.removedItem;
@@ -748,9 +768,12 @@ const Timeline: React.FC<VirtualTimelineProps> = ({
           if (ctrl.signal.aborted || gen !== fetchGenRef.current) return;
           fallbackInFlightRef.current.delete(bKey);
           staleFallbackKeysRef.current.delete(bKey);
+          const patches = fallbackPatchesRef.current.get(ctrl);
+          const items = patches ? res.items.map(item =>
+            patches.has(item.id) ? { ...item, ...patches.get(item.id) } : item) : res.items;
           setFallbackPagesMap((prev) => {
             const next = new Map(prev);
-            next.set(bKey, res.items);
+            next.set(bKey, items);
             if (next.size > FALLBACK_MAX_CACHED_PAGES) {
               const { canvasScrollTop: curTop, viewportHeight: curVh, positions } = fallbackScrollMetaRef.current;
               const centerY = curTop + curVh / 2;
@@ -906,6 +929,13 @@ const Timeline: React.FC<VirtualTimelineProps> = ({
   }, [shareToken, onOrderedIdsChange, isFullSkeletonMode, skeleton, orderedLoadedItems,staticItems,loadSelectionOrder]);
   useEffect(() => () => onOrderedIdsChange?.([]),[onOrderedIdsChange]);
 
+  useEffect(() => {
+    if (selectedIds.size === 0) {
+      lastAnchorBucketRef.current = null;
+      selectionRequestRef.current?.abort();
+    }
+  }, [selectedIds.size]);
+
   const handleSelectTile = useCallback(
     (id: number, shiftKey: boolean) => {
       if (isFullSkeletonMode && skeleton) {
@@ -923,8 +953,11 @@ const Timeline: React.FC<VirtualTimelineProps> = ({
           aIdx !== -1 && bIdx !== -1
             ? buckets.slice(Math.min(aIdx, bIdx), Math.max(aIdx, bIdx) + 1).map((b) => b.bucket)
             : [targetBucket];
-        lastAnchorBucketRef.current = targetBucket;
-        void collectFallbackSelection(range, (ids) => onToggleSelect(id, true, ids));
+        void collectFallbackSelection(range, (ids) => {
+          if (!ids.includes(id)) return;
+          lastAnchorBucketRef.current = targetBucket;
+          onToggleSelect(id, aIdx !== -1 && bIdx !== -1, ids);
+        });
         return;
       }
       if (targetBucket) lastAnchorBucketRef.current = targetBucket;
@@ -1233,6 +1266,7 @@ const Timeline: React.FC<VirtualTimelineProps> = ({
             totalCanvasHeight={range.canvasHeight}
             canvasOffset={canvasOffset}
             compressed={range.compressed}
+            revealTile={revealTile}
             headerHeight={HEADER_HEIGHT}
             marqueeRect={marqueeRect}
             isFullSkeletonMode={isFullSkeletonMode}

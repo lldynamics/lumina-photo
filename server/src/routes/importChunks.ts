@@ -350,7 +350,7 @@ export function registerChunkedUploadRoutes(app: FastifyInstance, context: Impor
     }
   });
 
-  const chunkAdmission = new WeakMap<FastifyRequest, ChunkUploadMeta>();
+  const chunkAdmission = new WeakMap<FastifyRequest, { meta: ChunkUploadMeta; writing: boolean; release: () => void }>();
   void app.register(async (chunks) => {
     chunks.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: 12 * 1024 * 1024 }, (_req, body, done) => done(null, body));
     chunks.put<{ Params: { uploadId: string; chunkIndex: string } }>(
@@ -359,6 +359,10 @@ export function registerChunkedUploadRoutes(app: FastifyInstance, context: Impor
         config: { minRole: 'member' },
         bodyLimit: 12 * 1024 * 1024,
         onRequest: async (req, reply) => {
+          const disconnected = () => req.raw.aborted || reply.raw.destroyed || reply.raw.closed || reply.raw.writableEnded;
+          // Global hooks may already have awaited a disk check. A close event
+          // that happened then will never be delivered to a new listener.
+          if (disconnected()) return reply.hijack();
           if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/octet-stream') {
             return reply.code(415).send({ error: '分片必须使用 application/octet-stream' });
           }
@@ -370,12 +374,16 @@ export function registerChunkedUploadRoutes(app: FastifyInstance, context: Impor
             return reply.code(409).send({ error: '该上传会话正在初始化、合并或清理，请稍后重试' });
           }
           if (activeChunkRequests >= 8) return reply.code(429).send({ error: '上传请求过多，请稍后重试' });
+          // Protect the metadata read too. Deletion, reinitialization and
+          // completion must not race admission while readSession is awaiting I/O.
           activeChunkRequests++;
           writers.set(uploadId, (writers.get(uploadId) ?? 0) + 1);
           let released = false;
           const release = () => {
-            if (released) return;
+            if (released || chunkAdmission.get(req)?.writing) return;
             released = true;
+            chunkAdmission.delete(req);
+            req.raw.off('aborted', release);
             reply.raw.off('finish', release);
             reply.raw.off('close', release);
             activeChunkRequests--;
@@ -383,19 +391,32 @@ export function registerChunkedUploadRoutes(app: FastifyInstance, context: Impor
             if (remaining > 0) writers.set(uploadId, remaining);
             else writers.delete(uploadId);
           };
+          req.raw.once('aborted', release);
           reply.raw.once('finish', release);
           reply.raw.once('close', release);
-          const meta = await readSession(req, uploadId);
-          if (!importTargetStillCurrent(req, meta.libraryId, meta.targetFolderPath)) {
-            return reply.code(403).send({ error: '导入权限已变化' });
+          try {
+            const meta = await readSession(req, uploadId);
+            if (released || disconnected()) {
+              release();
+              return reply.hijack();
+            }
+            if (!importTargetStillCurrent(req, meta.libraryId, meta.targetFolderPath)) {
+              release();
+              return reply.code(403).send({ error: '导入权限已变化' });
+            }
+            chunkAdmission.set(req, { meta, writing: false, release });
+          } catch (error) {
+            release();
+            throw error;
           }
-          chunkAdmission.set(req, meta);
         },
       },
       async (req, reply) => {
         const { uploadId, chunkIndex: rawIdx } = req.params;
-        const meta = chunkAdmission.get(req)!;
         const available = await freeSpace();
+        const admission = chunkAdmission.get(req);
+        if (!admission) return reply.hijack();
+        const { meta } = admission;
         if (!importTargetStillCurrent(req, meta.libraryId, meta.targetFolderPath)) return reply.code(403).send({ error: '导入权限已变化' });
         if (pendingSessions.has(uploadId) || completing.has(uploadId) || deleting.has(uploadId)) {
           return reply.code(409).send({ error: '文件正在合并或清理' });
@@ -415,6 +436,9 @@ export function registerChunkedUploadRoutes(app: FastifyInstance, context: Impor
         if (!hasFreeSpace(available, buf.byteLength)) return reply.code(507).send({ error: '可用空间不足，请先释放磁盘空间' });
         const partPath = path.join(cfg.tmpDir, 'chunks', uploadId, `chunk_${chunkIndex}.part`);
         const tmpPath = `${partPath}.${crypto.randomUUID().slice(0, 6)}.tmp`;
+        // A disconnect cannot cancel a writeFile already submitted to the OS.
+        // Keep its writer lease until the last rename or cleanup has settled.
+        admission.writing = true;
         pending.chunkBytes += buf.byteLength;
         try {
           await fsPromises.writeFile(tmpPath, buf);
@@ -431,8 +455,13 @@ export function registerChunkedUploadRoutes(app: FastifyInstance, context: Impor
             }
           }
         } finally {
-          pending.chunkBytes -= buf.byteLength;
-          await fsPromises.rm(tmpPath, { force: true });
+          try {
+            await fsPromises.rm(tmpPath, { force: true });
+          } finally {
+            pending.chunkBytes -= buf.byteLength;
+            admission.writing = false;
+            admission.release();
+          }
         }
         return { ok: true, chunkIndex, receivedBytes: buf.byteLength };
       },

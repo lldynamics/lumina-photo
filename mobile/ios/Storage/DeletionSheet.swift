@@ -1,13 +1,14 @@
 import SwiftUI
 
 extension View {
-    func removalSheet(_ plan: Binding<RemovalPlan?>, onChange: @escaping () -> Void) -> some View {
-        modifier(RemovalPresenter(plan: plan, onChange: onChange))
+    func removalSheet(_ plan: Binding<RemovalPlan?>, onRemoved: ((Set<String>) -> Void)? = nil, onChange: @escaping () -> Void) -> some View {
+        modifier(RemovalPresenter(plan: plan, onRemoved: onRemoved, onChange: onChange))
     }
 }
 
 private struct RemovalPresenter: ViewModifier {
     @Binding var plan: RemovalPlan?
+    let onRemoved: ((Set<String>) -> Void)?
     let onChange: () -> Void
     @State private var changed = false
 
@@ -15,7 +16,10 @@ private struct RemovalPresenter: ViewModifier {
         content.sheet(item: $plan, onDismiss: {
             if changed { changed = false; onChange() }
         }) { value in
-            DeletionSheet(plan: value) { changed = true }
+            DeletionSheet(plan: value) { removed in
+                changed = true
+                onRemoved?(removed)
+            }
         }
     }
 }
@@ -25,7 +29,7 @@ private struct DeletionSheet: View {
     @EnvironmentObject private var work: UploadModel
     @Environment(\.dismiss) private var dismiss
     let plan: RemovalPlan
-    let onChange: () -> Void
+    let onChange: (Set<String>) -> Void
     @State private var prepared: RemovalPlan?
     @State private var preparing: RemovalScope?
     @State private var preparationError: String?
@@ -212,7 +216,7 @@ private struct DeletionSheet: View {
         running = choice
         Task {
             let report = await store.removePhotos(selection, scope: choice, work: work)
-            if report.needsRefresh { onChange() }
+            if report.needsRefresh { onChange(report.removedDevice) }
             result = report
             running = nil
         }

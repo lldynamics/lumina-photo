@@ -1,3 +1,4 @@
+import { useSessionProofVersion } from '../hooks/useSessionProofVersion';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft, Check, Eye, EyeOff, Merge, Pencil, Play, RefreshCw, ScanFace, SlidersHorizontal, User, Users,
@@ -46,6 +47,7 @@ export const PeopleView: React.FC<{
   onOpenLightbox, onBucketsLoaded, onContextMenuTile, onTotalCountChange,
   onOpenAiModal, onNotify, onRefreshAiStatus, readOnly = false, isAdmin = true,
 }) => {
+  useSessionProofVersion();
   const [people, setPeople] = useState<PersonSummary[]>([]);
   const { toolDialog, setToolDialog } = useOverlay();
   const { triggerReload } = useCatalog();

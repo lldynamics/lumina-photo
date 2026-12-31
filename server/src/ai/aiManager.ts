@@ -6,6 +6,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { isWithinQuietHours, msUntilQuietHoursStart, type AppConfig } from '../config.js';
 import { diskSpace, DISK_MESSAGE, isDiskFull } from '../services/diskSpace.js';
 import { toNumber, withTransaction } from '../db/connection.js';
+import { catalogRevision } from '../db/catalogRevisions.js';
 import {
   buildAllowedLibraryCondition,
   buildScopedMediaFilter,
@@ -40,6 +41,7 @@ import type {
 import { DEFAULT_CLIP_MODEL_ID, Siglip2Engine, type SemanticEmbeddingEngine } from './clipEngine.js';
 import {
   clusterFacesAsync,
+  FaceInputsChanged,
   createFaceCentroidCache,
   HumanWasmFaceEngine,
   serializeFaceEmbedding,
@@ -69,6 +71,8 @@ export interface AiManagerOverrides {
 
 interface InternalTaskState {
   running: boolean;
+  automatic: boolean;
+  controller?: AbortController;
   stopRequested: boolean;
   currentFile: string | null;
   currentFileLibraryId: number | null;
@@ -117,6 +121,7 @@ function mediaRevisionMatches(row: Record<string, unknown>, expected: MediaRevis
 
 const newTaskState = (): InternalTaskState => ({
   running: false,
+  automatic: false,
   stopRequested: false,
   currentFile: null,
   currentFileLibraryId: null,
@@ -153,7 +158,7 @@ export class AiManager {
     face: new Map<number, { revision: string; attempts: number }>(),
     clip: new Map<number, { revision: string; attempts: number }>(),
   };
-  private resumeAfterMaintenance: Set<AiTaskKey> | null = null;
+  private resumeAfterMaintenance: Map<AiTaskKey, boolean> | null = null;
   private autoIndexDeferred = false;
   private clusterQueue: Promise<void> = Promise.resolve();
   private executionChain: Promise<void> = Promise.resolve();
@@ -179,6 +184,7 @@ export class AiManager {
   private hiddenIndexedCache: { rev: string; ids: Set<number> } | null = null;
   private statusCountsCache: {
     rev: string;
+    privacy: string;
     fetchedAt: number;
     byScope: Map<
       string,
@@ -236,7 +242,7 @@ export class AiManager {
     st.downloadMessage = null;
   }
 
-  private touchModelActivity(): void {
+  private touchClipActivity(): void {
     if (this.idleDisposeTimer) {
       clearTimeout(this.idleDisposeTimer);
       this.idleDisposeTimer = null;
@@ -247,15 +253,13 @@ export class AiManager {
       if (this.stoppedAll) return;
       if (
         this.tasks.clip.running ||
-        this.tasks.face.running ||
-        this.tasks.ocr.running ||
         this.clipDownloadState.downloading ||
         this.activeQueries > 0
       ) {
-        this.touchModelActivity();
+        this.touchClipActivity();
         return;
       }
-      void Promise.allSettled([this.clipEngine.dispose(), this.faceEngine.dispose(), this.ocrEngine.dispose()]);
+      void this.clipEngine.dispose().catch(() => debugFallback('aiManager.disposeClip'));
     }, AiManager.IDLE_MODEL_TTL_MS);
     this.idleDisposeTimer.unref();
   }
@@ -421,12 +425,14 @@ export class AiManager {
   getStatus(allowedLibraryIds?: number[] | null, opts?: { allowStaleMs?: number }): AiStatusResponse {
     // Always verify folder privacy policy availability first (fail-closed 503 if unreadable)
     const privacyRules = listFolderPrivacyRules(this.db);
+    const privacy = catalogRevision(this.db, ['privacy']);
     const rev = this.getDbRevision();
     const nowTs = Date.now();
     const allowStaleMs = opts?.allowStaleMs ?? 0;
     const scopeKey = `${this.ocrScope}:${Array.isArray(allowedLibraryIds) ? [...allowedLibraryIds].sort((a, b) => a - b).join(',') : 'all'}`;
     const cacheValid =
       this.statusCountsCache !== null &&
+      this.statusCountsCache.privacy === privacy &&
       (this.statusCountsCache.rev === rev || (allowStaleMs > 0 && nowTs - this.statusCountsCache.fetchedAt < allowStaleMs));
     let counts = cacheValid ? this.statusCountsCache!.byScope.get(scopeKey) : undefined;
 
@@ -470,8 +476,8 @@ export class AiManager {
         faces: toNumber(faces.faces),
         people: toNumber(faces.people),
       };
-      if (!this.statusCountsCache || this.statusCountsCache.rev !== rev) {
-        this.statusCountsCache = { rev, fetchedAt: nowTs, byScope: new Map() };
+      if (!this.statusCountsCache || this.statusCountsCache.rev !== rev || this.statusCountsCache.privacy !== privacy) {
+        this.statusCountsCache = { rev, privacy, fetchedAt: nowTs, byScope: new Map() };
       } else {
         this.statusCountsCache.fetchedAt = nowTs;
       }
@@ -607,7 +613,7 @@ export class AiManager {
       downloadMessage: null,
       promise: null,
     });
-    this.touchModelActivity();
+    this.touchClipActivity();
     this.emitStatus(true);
   }
 
@@ -666,7 +672,10 @@ export class AiManager {
       return { filePath: absPath, cleanup: noop };
     };
 
-    if (preferThumb) {
+    if ((allowSmFallbackWhenOffline || row.ext.toLowerCase() === 'bmp') && fs.existsSync(lgThumb)) {
+      return { filePath: lgThumb, cleanup: noop };
+    }
+    if (preferThumb || row.ext.toLowerCase() === 'bmp') {
       if (fs.existsSync(smThumb)) return { filePath: smThumb, cleanup: noop };
       if (fs.existsSync(lgThumb)) return { filePath: lgThumb, cleanup: noop };
       return rootOnline ? decodeOriginal() : { offline: true };
@@ -759,6 +768,8 @@ export class AiManager {
         this.db.prepare(`UPDATE media_ai_state SET ${TASK_FLAG_BY_KEY[k]} = 0, updated_at = ?`).run(new Date().toISOString());
       }
       state.stopRequested = false;
+      state.automatic = Boolean(opts.automatic);
+      const controller = state.controller = new AbortController();
       state.lastError = null;
       this.resetTaskProgress(state);
       if (k === 'clip') this.searchProgressOwner = null;
@@ -774,6 +785,7 @@ export class AiManager {
         if (!startedExecuting) {
           cancelled = true;
           state.running = false;
+          delete state.controller;
           state.promise = null;
           delete state.cancelIfQueued;
           cancelQueued();
@@ -784,9 +796,10 @@ export class AiManager {
         .then(async () => {
           if (cancelled || this.stoppedAll) return;
           startedExecuting = true;
-          await this.runLoop(k, Boolean(opts.automatic));
+          await this.runLoop(k, state.automatic, controller.signal);
         })
         .catch((err) => {
+          if (controller.signal.aborted) return;
           state.lastError = (err as Error).message || String(err);
           console.warn(`[ai:${k}] task failed:`, state.lastError);
         })
@@ -795,6 +808,7 @@ export class AiManager {
           state.running = false;
           this.resetTaskProgress(state);
           state.promise = null;
+          delete state.controller;
           delete state.cancelIfQueued;
           this.emitStatus();
         });
@@ -813,6 +827,7 @@ export class AiManager {
       const state = this.tasks[k];
       this.resumeAfterMaintenance?.delete(k);
       state.stopRequested = true;
+      state.controller?.abort();
       state.cancelIfQueued?.();
       if (state.promise) waits.push(state.promise);
     }
@@ -1027,7 +1042,7 @@ export class AiManager {
     });
   }
 
-  private async runLoop(key: AiTaskKey, automatic: boolean): Promise<void> {
+  private async runLoop(key: AiTaskKey, automatic: boolean, signal: AbortSignal): Promise<void> {
     const failed = this.failuresByTask[key];
     const outsideWindow = () => {
       if (!automatic || !this.cfg.aiQuietHours || isWithinQuietHours(this.cfg.aiQuietHours, new Date())) return false;
@@ -1038,6 +1053,19 @@ export class AiManager {
     const st = this.tasks[key];
     const space = diskSpace(this.cfg);
     let unprocessedFacesSinceCluster = 0;
+    let clusterDeferred = false;
+    const clusterPending = async () => {
+      try {
+        await this.enqueueClustering(false);
+        clusterDeferred = false;
+      } catch (error) {
+        if (!(error instanceof FaceInputsChanged)) throw error;
+        // Contention is not a failed detection. The committed faces remain
+        // pending for the next batch, final flush or a later automatic run.
+        clusterDeferred = true;
+        await this.sleepInterruptible(200, () => signal.aborted);
+      }
+    };
     const deferredIds = new Set<number>();
     const offlineLibraryIds = new Set<number>();
     let after: Pick<PendingAiMedia, 'id' | 'takenAtTs'> | null = null;
@@ -1046,7 +1074,7 @@ export class AiManager {
       // A previous process may have committed detections and stopped before
       // clustering. Catch up from SQLite even if no photo needs detection.
       if (key === 'face' && !st.stopRequested && !this.stoppedAll && !space.blocked) {
-        await this.enqueueClustering(false);
+        await clusterPending();
       }
       while (!st.stopRequested && !this.stoppedAll && !outsideWindow()) {
       if (deferredIds.size >= 4096) { st.lastError = '暂不可处理的照片过多，请检查原片后再试'; break; }
@@ -1093,24 +1121,25 @@ export class AiManager {
         }
 
         try {
+          signal.throwIfAborted();
           if (key === 'clip') {
             const vec = await this.clipEngine.embedImage(source.filePath, (pct, msg) => {
               st.downloadProgress = pct;
               st.downloadMessage = msg;
               this.emitStatus(false);
-            });
+            }, signal);
             st.downloadProgress = null;
             st.downloadMessage = null;
             this.markClipDone(item.id, vec, item);
           } else if (key === 'face') {
-            const faces = await this.faceEngine.detectFaces(source.filePath);
+            const faces = await this.faceEngine.detectFaces(source.filePath, signal);
             // A sampled hash cannot validate a later timestamp-only change. Bind
             // detections to the original bytes while the indexed revision is known.
             let primaryHash: string | undefined;
             if (faces.length && item.fileSize > COMPLETE_QUICK_HASH_MAX_BYTES && item.indexedRevision &&
                 rootAvailable(item.rootPath, item.rootIdentity) &&
                 this.db.prepare('SELECT 1 FROM media WHERE id=? AND full_hash IS NULL').get(item.id)) {
-              const original = await fileIdentity(resolveSafeMediaPath(item.rootPath, item.relPath));
+              const original = await fileIdentity(resolveSafeMediaPath(item.rootPath, item.relPath), false, signal);
               if (fileRevision(original.stat) !== item.indexedRevision) {
                 deferredIds.add(item.id);
                 continue;
@@ -1122,7 +1151,7 @@ export class AiManager {
             if (faces.length > 0) {
               unprocessedFacesSinceCluster += faces.length;
               if (unprocessedFacesSinceCluster >= 40 && !st.stopRequested && !this.stoppedAll) {
-                await this.enqueueClustering(false);
+                await clusterPending();
                 unprocessedFacesSinceCluster = 0;
               }
             }
@@ -1131,6 +1160,7 @@ export class AiManager {
           }
           failed.delete(item.id);
         } catch (err) {
+          if (signal.aborted) break;
           if (isDiskFull(err)) {
             space.reportFull();
             continue;
@@ -1168,11 +1198,16 @@ export class AiManager {
       }
     }
 
-      if (key === 'face' && unprocessedFacesSinceCluster > 0 && !space.blocked && !this.stoppedAll && !st.stopRequested) {
-        await this.enqueueClustering(false);
+      if (key === 'face' && (unprocessedFacesSinceCluster > 0 || clusterDeferred) && !space.blocked && !this.stoppedAll && !st.stopRequested) {
+        await clusterPending();
+        if (clusterDeferred) st.lastError = '人物或图库正在变化，待分组的人脸将在下次运行时重试。';
       }
     } finally {
-      this.touchModelActivity();
+      // Only CLIP is shared with interactive searches. Retire each batch
+      // worker before loading the next engine on the execution chain.
+      if (key === 'clip') this.touchClipActivity();
+      else await (key === 'face' ? this.faceEngine : this.ocrEngine).dispose()
+        .catch(() => debugFallback('aiManager.disposeBatchEngine'));
     }
   }
 
@@ -1271,7 +1306,7 @@ export class AiManager {
       });
     } finally {
       this.activeQueries--;
-      this.touchModelActivity();
+      this.touchClipActivity();
       if (this.searchProgressOwner === owner) {
         this.searchProgressOwner = null;
         if (!this.tasks.clip.running) {
@@ -1313,13 +1348,14 @@ export class AiManager {
       await this.ensureVectorIndex();
       let vec = this.vectorIndex.getVector(mediaId);
       if (!vec) {
-        const row = this.db.prepare('SELECT model, dim, vector FROM media_embeddings WHERE media_id = ?').get(mediaId) as
-          | { model: string; dim: number; vector: Uint8Array }
-          | undefined;
+        const row = this.db.prepare(`SELECT e.model, e.dim, e.vector, m.library_id, m.mtime_ms, m.file_size, m.indexed_file_revision
+          FROM media_embeddings e JOIN media m ON m.id=e.media_id
+          WHERE e.media_id=? AND m.deleted_at IS NULL ${libCond.clause ? 'AND ' + libCond.clause : ''}`).get(mediaId, ...libCond.params);
+        if (row && (!mediaRevisionMatches(row, expected) || isMediaIdLockedForRequest(this.db, mediaId, unlockedKeys))) return null;
         if (row && row.model === this.clipEngine.modelId && row.vector instanceof Uint8Array &&
             toNumber(row.dim) > 0 && row.vector.byteLength === toNumber(row.dim) * 4) {
           vec = bufferToFloat32(row.vector);
-          this.vectorIndex.upsert(mediaId, vec, toNumber(sourceCheck.library_id));
+          this.vectorIndex.upsert(mediaId, vec, toNumber(row.library_id));
         }
       }
       if (!vec && allowEmbedding) {
@@ -1368,7 +1404,7 @@ export class AiManager {
       });
     } finally {
       this.activeQueries--;
-      this.touchModelActivity();
+      this.touchClipActivity();
     }
   }
 
@@ -1487,12 +1523,12 @@ export class AiManager {
     );
   }
 
-  /** Drain catalog writers without disposing models, forgetting user pauses,
+  /** Drain catalog writers without permanently stopping engines, forgetting user pauses,
    * or terminating subscriptions. Always recover, including on cancellation. */
   async withTasksPaused<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted();
     if (this.stoppedAll || this.resumeAfterMaintenance) throw new AiPermissionError('AI 服务正在维护', 409);
-    const resume = new Set<AiTaskKey>();
+    const resume = new Map<AiTaskKey, boolean>();
     this.resumeAfterMaintenance = resume;
     const waitAbortable = (promise: Promise<unknown>): Promise<void> => {
       if (!signal) return promise.then(() => undefined, () => undefined);
@@ -1511,8 +1547,9 @@ export class AiManager {
       for (const key of ['clip', 'face', 'ocr'] as const) {
         const state = this.tasks[key];
         if (!state.running || state.stopRequested) continue;
-        resume.add(key);
+        resume.set(key, state.automatic);
         state.stopRequested = true;
+        state.controller?.abort();
         state.cancelIfQueued?.();
       }
       this.wakeThrottles();
@@ -1523,14 +1560,11 @@ export class AiManager {
       if (this.stoppedAll) throw new Error('服务正在关闭');
       return await work();
     } finally {
-      this.resumeAfterMaintenance = null;
       const resumePaused = async () => {
+        this.resumeAfterMaintenance = null;
         if (this.stoppedAll) return;
         try {
-          for (const key of resume) {
-            if (this.stoppedAll || this.resumeAfterMaintenance) break;
-            await this.startTask(key, { automatic: true });
-          }
+          await Promise.all([...resume].map(([key, automatic]) => this.startTask(key, { automatic })));
           if (this.autoIndexDeferred && !this.stoppedAll && !this.resumeAfterMaintenance) {
             this.autoIndexDeferred = false;
             await this.queueAutoIndexForNewMedia();
@@ -1543,7 +1577,9 @@ export class AiManager {
       if (drained) {
         this.reloadVectorsFromDb();
         await resumePaused();
-      } else if (!this.stoppedAll && (resume.size > 0 || this.autoIndexDeferred)) {
+      } else {
+        // Keep the map reachable by stopTask until the cancelled job drains.
+        // A pause requested in this interval must also cancel its restart.
         void this.executionChain.then(resumePaused, resumePaused);
       }
     }

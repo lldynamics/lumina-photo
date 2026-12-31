@@ -5,7 +5,7 @@ import type { AppConfig } from '../config.js';
 import { getMediaFilePaths, getOnlineMediaFilePaths } from '../db/queries.js';
 import { getAllowedLibraryIds } from './auth.js';
 import { requirePositiveId } from './routeUtils.js';
-import { getUnlockedFolderKeys, isMediaIdLockedForRequest } from '../media/folderPrivacy.js';
+import { getUnlockedFolderKeys, getMediaPrivacyForRequest } from '../media/folderPrivacy.js';
 import { UnsafePathError } from '../media/osTrash.js';
 import type { ScanManager } from '../media/scanner.js';
 
@@ -30,15 +30,14 @@ export function createMediaContext(
     if (!id) return null;
     const allowed = getAllowedLibraryIds(req);
     const check = getMediaFilePaths(db, id, allowed);
-    if (!check) {
+    const unlocked = getUnlockedFolderKeys(req);
+    const privacy = check && getMediaPrivacyForRequest(db, id, unlocked);
+    if (!check || privacy?.blockingLock) {
       reply.code(404).send({ error: '未找到媒体记录' });
       return null;
     }
-    if (isMediaIdLockedForRequest(db, id, getUnlockedFolderKeys(req))) {
-      reply.code(403).send({ error: '该文件位于已上锁的文件夹中，请先解锁', folderLocked: true });
-      return null;
-    }
-    return { id, allowed, check };
+    const canPersist = !privacy?.effectiveExcluded && !unlocked.size && !readCurrentUnlocks(req).size;
+    return { id, allowed, check, canPersist };
   };
 
   const resolveOnlineInfo = (req: FastifyRequest, reply: FastifyReply, liveMissingMsg?: string) => {

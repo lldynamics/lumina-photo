@@ -93,12 +93,14 @@ final class PhotoSearch {
                 guard let api = store.api, !store.offline else { throw TransferError.unavailable }
                 let query = draft, hits = localHits
                 let all = try await api.complete(page, progress: progress)
-                guard owner == store.visibleScope, query == draft, !loading else { throw GalleryError.invalid }
-                return try await Task.detached { [local = store.local, index = store.insights.records] in
+                guard owner == store.visibleScope, api.matchesAccess(store.api), query == draft, !loading else { throw GalleryError.invalid }
+                let items = try await Task.detached { [local = store.local, index = store.insights.records] in
                     let full = SearchBatch.combine(local: local, localHits: hits, remote: all, mode: query.mode,
                                                    index: index, keywords: PhotoQuery(query.text).keywords)
                     return try span.filter(full.results)
                 }.value
+                guard owner == store.visibleScope, api.matchesAccess(store.api), query == draft, !loading else { throw GalleryError.invalid }
+                return items
             }
             return try await Task.detached { [items = grid.items] in try span.filter(items) }.value
         }
@@ -127,6 +129,10 @@ final class PhotoSearch {
             do {
                 if typing { try await Task.sleep(for: .milliseconds(280)) }
                 let parsed = PhotoQuery(value.text)
+                if parsed.conditions.backup != nil && (parsed.nasOnly || !value.facets.isEmpty) {
+                    self.error = String(localized: "独立备份按本机上传回执判断，不能与 NAS 专属条件合并。请移除其中一类条件。")
+                    return
+                }
                 if parsed.nasOnly && value.mode == 0 {
                     self.error = "星级、RAW 和待整理需要在 NAS 中搜索。请切换到 NAS 或全部来源。"
                     return
@@ -142,6 +148,7 @@ final class PhotoSearch {
                         return (ids, missing)
                     }.value
                     try Task.checkCancellation()
+                    guard owner == store.visibleScope, api?.matchesAccess(store.api) != false, value == draft else { return }
                     missingFaceCounts = incomplete
                     localHits = ids
                     remote = value.mode == 0 ? store.remote : []
@@ -162,7 +169,7 @@ final class PhotoSearch {
                 // A draft started offline must never become a network request on reconnect.
                 if typing && !store.offline { reset(); return }
                 if store.offline {
-                    try await showOffline(store, value: value, parsed: parsed, session: api.session)
+                    try await showOffline(store, value: value, parsed: parsed, api: api)
                     return
                 }
                 let refined: Set<Int>?
@@ -172,6 +179,7 @@ final class PhotoSearch {
                     refined = Set(response.ids)
                 } else { refined = nil }
                 try Task.checkCancellation()
+                guard owner == store.visibleScope, api.matchesAccess(store.api), value == draft else { return }
                 if value.mode == 2 {
                     var filters = parsed.filter
                     let subject = filters.removeValue(forKey: "search") ?? value.text
@@ -180,8 +188,10 @@ final class PhotoSearch {
                         if let v = filters[key] ?? value.filter[key] { aiParams[key] = v }
                     }
                     let response: Discovery.Results = try await api.get("ai/search", aiParams)
+                    guard api.matchesAccess(store.api), !Task.isCancelled else { return }
                     let eligible = filters.isEmpty ? nil : Set(try await api.selection(filters).ids)
                     try Task.checkCancellation()
+                    guard owner == store.visibleScope, api.matchesAccess(store.api), value == draft else { return }
                     remote = response.items.map(\.media).filter {
                         eligible?.contains($0.id) != false && refined?.contains($0.id) != false
                     }
@@ -197,16 +207,16 @@ final class PhotoSearch {
                     try Task.checkCancellation()
                     let batch = try await api.items(newer ? next.newer : next)
                     try Task.checkCancellation()
-                    guard owner == store.visibleScope, api.session == store.api?.session, value == draft else { return }
+                    guard owner == store.visibleScope, api.matchesAccess(store.api), value == draft else { return }
                     remote = try next.merge(batch, with: append ? remote : [], newer: newer)
                     page = next
                 }
                 checkedNAS = true
                 await display(store, value: value, parsed: parsed)
             } catch {
-                if Task.isCancelled { return }
+                guard !Task.isCancelled, owner == store.visibleScope, api?.matchesAccess(store.api) != false, value == draft else { return }
                 if let api, await store.offlineAfterSearchFailure(error, session: api.session) {
-                    do { try await showOffline(store, value: value, parsed: PhotoQuery(value.text), session: api.session) }
+                    do { try await showOffline(store, value: value, parsed: PhotoQuery(value.text), api: api) }
                     catch { if !Task.isCancelled { self.error = error.localizedDescription } }
                     return
                 }
@@ -218,9 +228,9 @@ final class PhotoSearch {
         }
     }
 
-    private func showOffline(_ store: GalleryStore, value: SearchPreset, parsed: PhotoQuery, session: GallerySession) async throws {
-        guard store.offline, session.scope == owner, store.api?.session == session,
-              session.expires > Date(), let cache = store.cache else { throw GalleryError.expired }
+    private func showOffline(_ store: GalleryStore, value: SearchPreset, parsed: PhotoQuery, api: GalleryAPI) async throws {
+        guard store.offline, api.session.scope == owner, api.matchesAccess(store.api),
+              !api.session.isLocked, let cache = store.cache else { throw GalleryError.expired }
         guard value.mode != 2, !parsed.requiresNAS, value.filter["personId"] == nil else {
             error = "人物、相册归属和 AI 搜索需要连接 NAS。离线时可搜索日期、地点、文件名、标签和收藏。"
             return
@@ -231,7 +241,7 @@ final class PhotoSearch {
         }) else { throw CancellationError() }
         let labels = try await cache.availability(matches, saved: saved)
         try Task.checkCancellation()
-        guard session.expires > Date(), store.api?.session == session, value == draft, store.offline else { return }
+        guard !api.session.isLocked, api.matchesAccess(store.api), value == draft, store.offline else { return }
         remote = matches
         availability = labels
         page = nil
@@ -240,13 +250,14 @@ final class PhotoSearch {
     }
 
     private func display(_ store: GalleryStore, value: SearchPreset, parsed: PhotoQuery) async {
+        let access = store.api
         let (result, hits) = await Task.detached(priority: .userInitiated) {
             [local = store.local, localHits, remote, index = store.insights.records] in
             let batch = SearchBatch.combine(local: local, localHits: localHits, remote: remote, mode: value.mode,
                                             index: index, keywords: parsed.keywords)
             return (GridSnapshot(batch.results, tail: Set(remote.suffix(36).map(\.id))), batch.excerpts)
         }.value
-        guard !Task.isCancelled, store.visibleScope == owner, value == draft else { return }
+        guard !Task.isCancelled, store.visibleScope == owner, access?.matchesAccess(store.api) != false, value == draft else { return }
         grid = result
         highlight = hits
         started = true

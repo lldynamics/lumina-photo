@@ -18,7 +18,7 @@ export class LivePhotoPairing {
   private standaloneMovie?: ReturnType<DatabaseSync['prepare']>;
 
   // The inbox and the scanner must both keep an independently curated movie.
-  canAbsorbMovie(id: number): boolean {
+  canAbsorbMovie(id: number, owner?: number): boolean {
     this.standaloneMovie ??= this.db
       .prepare(`SELECT 1 FROM media m WHERE m.id=? AND m.media_type='video'
       AND m.deleted_at IS NULL AND m.notes IS NULL AND NOT m.is_favorite AND NOT m.rating AND NOT m.is_organized
@@ -33,8 +33,9 @@ export class LivePhotoPairing {
       AND NOT EXISTS (SELECT 1 FROM share_media WHERE media_id=m.id)
       AND NOT EXISTS (SELECT 1 FROM media_faces WHERE media_id=m.id)
       AND NOT EXISTS (SELECT 1 FROM media_ai_state WHERE media_id=m.id AND ocr_text IS NOT NULL)
-      AND NOT EXISTS (SELECT 1 FROM media p WHERE p.library_id=m.library_id AND p.live_photo_rel_path=m.rel_path)`);
-    return Boolean(this.standaloneMovie.get(id));
+      AND NOT EXISTS (SELECT 1 FROM media p WHERE p.library_id=m.library_id
+        AND p.live_photo_rel_path=m.rel_path AND p.id IS NOT ?)`);
+    return Boolean(this.standaloneMovie.get(id, owner ?? null));
   }
 
   async pairLivePhotos(
@@ -67,9 +68,8 @@ export class LivePhotoPairing {
       const { photo, mov } = pair;
       const prev = existingMap.get(photo.relPath);
       if (prev?.liveSplit) continue;
-      const independentMovie =
-        prev?.livePhotoRelPath !== mov.relPath ? existingMap.get(mov.relPath) : undefined;
-      if (independentMovie && !this.canAbsorbMovie(independentMovie.id)) continue;
+      const independentMovie = existingMap.get(mov.relPath);
+      if (independentMovie && !this.canAbsorbMovie(independentMovie.id, prev?.id)) continue;
       const photoKeyMatches =
         prev?.fileKey === `${photo.stat.dev}:${photo.stat.ino}` ||
         (fileKeyIno(prev?.fileKey) === String(photo.stat.ino) &&
@@ -130,9 +130,14 @@ export class LivePhotoPairing {
           movieId: matched.independentMovie.id,
           motionHash: matched.motionHash,
         });
-        continue;
+        // A returning still can still own this track. Keep its fingerprint
+        // until finalization and recheck the independent movie in the same
+        // transaction as the merge, including edits made during this scan.
+        if (existingMap.get(matched.photo.relPath)?.livePhotoRelPath !== matched.mov.relPath)
+          continue;
+      } else {
+        consumedVideos.add(matched.mov.relPath);
       }
-      consumedVideos.add(matched.mov.relPath);
       result.push({
         ...matched.photo,
         livePhotoRelPath: matched.mov.relPath,

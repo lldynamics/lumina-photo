@@ -13,6 +13,7 @@ import Security
 final class QRScannerController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onFound: ((String) -> Void)?
     private let session = AVCaptureSession()
+    private let captureQueue = DispatchQueue(label: "Lumina.qr.capture", qos: .userInitiated)
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var hasDelivered = false
 
@@ -36,7 +37,7 @@ final class QRScannerController: UIViewController, AVCaptureMetadataOutputObject
         previewLayer = preview
 
         let captureSession = session
-        DispatchQueue.global(qos: .userInitiated).async {
+        captureQueue.async {
             captureSession.startRunning()
         }
     }
@@ -48,7 +49,7 @@ final class QRScannerController: UIViewController, AVCaptureMetadataOutputObject
 
     func stopScanning() {
         let captureSession = session
-        DispatchQueue.global(qos: .userInitiated).async {
+        captureQueue.async {
             if captureSession.isRunning { captureSession.stopRunning() }
         }
     }

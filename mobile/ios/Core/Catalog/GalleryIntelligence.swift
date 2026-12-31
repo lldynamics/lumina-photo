@@ -125,7 +125,8 @@ struct SmartStory: Identifiable, Sendable {
         var events = [Date: [GalleryItem]](), seasonal = [Int: [GalleryItem]]()
         var places = [String: [GalleryItem]]()
         for item in rows where !item.video && item.local?.screenshot != true && (item.local != nil || item.remote?.isMissing != true) {
-            guard item.date != .distantPast, item.date <= today else { continue }
+            guard item.date != .distantPast, item.date <= today, item.remote?.isScreenshot != true,
+                  item.remote?.deletedAt == nil, item.remote?.estimatedDate == nil else { continue }
             let day = calendar.startOfDay(for: item.date)
             let parts = calendar.dateComponents([.year,.month,.day], from: day)
             if let year = parts.year, year < (now.year ?? 0), parts.month == now.month {

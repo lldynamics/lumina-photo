@@ -60,7 +60,8 @@ function readInitialNavFromHistory(authScope: string): NavDestination {
       activePersonId?: number | null;
       activeTagPath?: string | null;
     } | null;
-    if (!st?.luminaNav || st.authScope !== authScope || !st.section || !RESTORABLE_SECTIONS.has(st.section)) {
+    if (st?.luminaNav && st.authScope !== authScope) return INITIAL_NAV;
+    if (!st?.luminaNav || !st.section || !RESTORABLE_SECTIONS.has(st.section)) {
       return decodeNavFromSearch(window.location.search) ?? INITIAL_NAV;
     }
     return {
@@ -88,7 +89,8 @@ function remapCurrentFolder(cur: NavDestination, fromId: number, from: string, t
 
 function useNavigationController() {
   const catalog = useCatalog();
-  const ask = useConfirm(catalog.authScope);
+  const { isCurrent } = catalog;
+  const ask = useConfirm(isCurrent);
   const [sidebarCompact, setSidebarCompact] = useState(() => {
     try { return localStorage.getItem('lumina.sidebar.compact') === '1'; } catch { return false; }
   });
@@ -262,11 +264,13 @@ function useNavigationController() {
         const { catalog: cat } = latestRef.current;
         try {
           const res = await api.moveFolderAlbum(srcLibraryId, srcFolderPath, targetLibraryId, targetParentPath);
+          if (!cat.isCurrent()) return;
           cat.setFolderTrees(res.libraries);
           setNav(cur => remapCurrentFolder(cur, srcLibraryId, srcFolderPath, res.libraryId, res.folderPath));
           cat.refreshCatalog('timeline', { updated: ['folders'] });
           cat.showToast(`已将文件夹移动到「${res.folderPath}」`);
         } catch (err) {
+          if (!cat.isCurrent()) return;
           cat.showToast((err as Error).message);
           if (rethrowOnError) throw err;
         }
@@ -275,6 +279,7 @@ function useNavigationController() {
         const { catalog: cat } = latestRef.current;
         try {
           const res = await api.renameFolderAlbum(libraryId, folderPath, newName);
+          if (!cat.isCurrent()) return;
           cat.setFolderTrees(res.libraries);
           setNav(cur => remapCurrentFolder(cur, libraryId, folderPath, libraryId, res.folderPath));
           cat.refreshCatalog('timeline', { updated: ['folders'] });
@@ -284,7 +289,9 @@ function useNavigationController() {
       deleteSmartAlbum: async (id: number) => {
         const { catalog: cat } = latestRef.current;
         try {
-          cat.setSmartAlbums((await api.deleteSmartAlbum(id)).smartAlbums);
+          const { smartAlbums } = await api.deleteSmartAlbum(id);
+          if (!cat.isCurrent()) return;
+          cat.setSmartAlbums(smartAlbums);
           setNav(cur => cur.section === 'smartAlbum' && cur.activeSmartAlbumId === id ? INITIAL_NAV : cur);
           cat.showToast('已删除智能相册');
         } catch (err) { cat.showToast((err as Error).message); }
@@ -294,11 +301,11 @@ function useNavigationController() {
         try {
           const album = findAlbumById(cat.albums, albumId);
           const preview = await api.previewCollectionDeletion('albums', albumId);
-          if (cat.authScope !== latestRef.current.catalog.authScope) return;
+          if (!cat.isCurrent()) return;
           const version = await confirmCollectionDeletion('albums', albumId, album?.name, preview, ask);
-          if (!version || cat.authScope !== latestRef.current.catalog.authScope) return;
+          if (!version || !cat.isCurrent()) return;
           const { albums } = await api.deleteAlbum(albumId, version);
-          if (cat.authScope !== latestRef.current.catalog.authScope) return;
+          if (!cat.isCurrent()) return;
           cat.setAlbums(albums);
           setNav(cur => cur.section === 'album' && cur.activeAlbumId !== null &&
             !findAlbumById(albums, cur.activeAlbumId) ? INITIAL_NAV : cur);
@@ -311,7 +318,9 @@ function useNavigationController() {
         try {
           const prevTag = cat.tags.find((t) => t.id === id);
           const cleanNew = newPath.trim().replace(/^\/+|\/+$/g, '').replace(/\/+/g, '/');
-          cat.setTags((await api.updateTag(id, { path: cleanNew })).tags);
+          const { tags } = await api.updateTag(id, { path: cleanNew });
+          if (!cat.isCurrent()) return;
+          cat.setTags(tags);
           if (prevTag) setNav(cur => {
             const path = cur.activeTagPath;
             if (cur.section !== 'tag' || !path || (path !== prevTag.path && !path.startsWith(`${prevTag.path}/`))) return cur;
@@ -326,11 +335,11 @@ function useNavigationController() {
         try {
           const prevTag = cat.tags.find((t) => t.id === id);
           const preview = await api.previewCollectionDeletion('tags', id);
-          if (cat.authScope !== latestRef.current.catalog.authScope) return;
+          if (!cat.isCurrent()) return;
           const version = await confirmCollectionDeletion('tags', id, prevTag?.path, preview, ask);
-          if (!version || cat.authScope !== latestRef.current.catalog.authScope) return;
+          if (!version || !cat.isCurrent()) return;
           const { tags } = await api.deleteTag(id, version);
-          if (cat.authScope !== latestRef.current.catalog.authScope) return;
+          if (!cat.isCurrent()) return;
           cat.setTags(tags);
           if (prevTag) setNav(cur => cur.section === 'tag' && cur.activeTagPath &&
             (cur.activeTagPath === prevTag.path || cur.activeTagPath.startsWith(`${prevTag.path}/`)) ? INITIAL_NAV : cur);
@@ -339,6 +348,7 @@ function useNavigationController() {
         } catch (err) { cat.showToast((err as Error).message); }
       },
       saveSmartAlbumResult: (list: SmartAlbum[], createdId?: number) => {
+        if (!isCurrent()) return;
         const { catalog: cat } = latestRef.current;
         cat.setSmartAlbums(list);
         if (createdId) {
@@ -350,7 +360,7 @@ function useNavigationController() {
         cat.showToast('已保存智能相册规则');
       },
     };
-  }, [ask, searchDraft, setSearchInput]);
+  }, [ask, searchDraft, setSearchInput, isCurrent]);
 
   const activeSmartAlbum = useMemo(
     () => catalog.smartAlbums.find((s) => s.id === nav.activeSmartAlbumId) ?? null,

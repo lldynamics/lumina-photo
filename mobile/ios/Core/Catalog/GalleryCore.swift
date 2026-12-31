@@ -8,6 +8,41 @@ struct LocalFingerprint: Codable, Sendable {
     var primaryBytes: Int64?
     // Backup receipts have their own durable store. Never recreate a cleared analysis index from them.
     var fromReceipt: Bool?
+
+    // A refresh can run between hashing and publishing. Only fill missing
+    // identities on unchanged, still-visible assets. Never replace a receipt.
+    @discardableResult
+    static func merge(_ entries: [String: LocalFingerprint], into photos: inout [LocalPhoto],
+                      offsets: [String: Int], keys: inout [String: LocalFingerprint]) -> Int {
+        var count = 0
+        for (id, entry) in entries {
+            guard entry.fromReceipt != true, let i = offsets[id], photos.indices.contains(i),
+                  photos[i].id == id, photos[i].modified == entry.modified, photos[i].identity == nil,
+                  keys[id]?.fromReceipt != true else { continue }
+            photos[i].identity = entry.key
+            if !photos[i].live { photos[i].originalBytes = entry.primaryBytes }
+            keys[id] = entry
+            count += 1
+        }
+        return count
+    }
+}
+
+// A checkpoint replaces the complete protected index. Grow the interval with
+// the index so fast scans do not rewrite it once per 64 matching photos.
+struct FingerprintCheckpoints {
+    private(set) var pending = 0
+    private var threshold = 64
+    private var deadline = ContinuousClock.now.advanced(by: .seconds(120))
+
+    mutating func record(_ added: Int, total: Int, now: ContinuousClock.Instant = .now) -> Bool {
+        pending += added
+        guard pending > 0 && (pending >= threshold || now >= deadline) else { return false }
+        threshold = max(64, total / 4)
+        deadline = now.advanced(by: .seconds(120))
+        pending = 0
+        return true
+    }
 }
 
 actor FingerprintCache {
@@ -122,6 +157,14 @@ struct RemotePhoto: Codable, Identifiable, Sendable {
         if !result.contains(unverifiedRevision) { result.append(unverifiedRevision) }
         return result
     }
+
+    func fillingDigest(from verified: RemotePhoto) -> RemotePhoto? {
+        guard contentKey == nil, isMissing != true,
+              case .available(var merged) = OriginalCheck.resolve(self, found: verified) else { return nil }
+        merged.isFavorite = isFavorite
+        merged.searchTags = searchTags
+        return merged
+    }
 }
 
 // Rechecking a missing item is deliberately separate from acceptsVerification.
@@ -232,6 +275,7 @@ struct LocalPhoto: Identifiable, Sendable {
     var added: Date?
     var pixels = 0
     var checkedAt: Date?
+    var releaseProofAt: Date?
     var originalBytes: Int64?
     var originalName: String?
     var isHDR = false
@@ -271,6 +315,7 @@ enum GalleryReceipts {
         item.ingestFailed = receipt.ingestStatus == "failed"
         item.uploaded = receipt.ingestStatus != "failed"
         item.backed = LibrarySignal.receipt(receipt) == .verified
+        item.releaseProofAt = receipt.verifiedBackup ? receipt.releaseProofAt : nil
         item.originalBytes = Int64(receipt.totalBytes)
         item.originalName = receipt.parts.first?.filename
         if !receipt.syntheticOnly && (!receipt.fromLocalCache || receipt.remoteChecked == true) {

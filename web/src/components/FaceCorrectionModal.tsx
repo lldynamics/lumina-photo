@@ -1,3 +1,4 @@
+import { useSessionProofVersion } from '../hooks/useSessionProofVersion';
 import { useState } from 'react';
 import { ArrowLeft, Check, Image, ScanFace, User, UserPlus, Users } from 'lucide-react';
 import { useAsyncAction } from '../hooks/useAsync';
@@ -76,6 +77,7 @@ function Destination({ source, selected, busy, move }: {
 export function FaceCorrectionModal({ person, onSaved }: {
   person: PersonSummary; onSaved: (message: string, emptied: boolean) => void;
 }) {
+  useSessionProofVersion();
   const [cursors, setCursors] = useState([0]);
   const after = cursors.at(-1)!;
   const { data, error, reload } = useResource(person.id + '/' + after, signal => api.personFaces(person.id, after, signal));

@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 // Kept by TransferView so navigating away during a check never loses the
 // selected subset, a pending confirmation or the running upload's progress.
 struct ShareInboxReview {
+    var feedback: String?
     var shareUpload: ShareUpload?
     var shareDiscard: ShareCopy?
     var shareBatchDiscard: [ShareCopy]?
@@ -82,7 +83,7 @@ struct ShareInboxSection: View {
                     Spacer(minLength: 4)
                     Button(role: .destructive) {
                         do { review.shareDiscard = try ShareCopy(file) }
-                        catch { manager.refreshShares(); work.message = error.localizedDescription }
+                        catch { manager.refreshShares(); review.feedback = error.localizedDescription }
                     } label: {
                         Image(systemName: "trash").frame(width: 44, height: 44).contentShape(Rectangle())
                     }
@@ -97,16 +98,20 @@ struct ShareInboxSection: View {
                 if !selected.isEmpty {
                     Button("丢弃已选", role: .destructive) {
                         let copies = selected.compactMap { try? ShareCopy($0) }
-                        if copies.isEmpty { manager.refreshShares() }
+                        if copies.count != selected.count {
+                            manager.refreshShares()
+                            review.feedback = String(localized: "暂存副本已变化，请重新选择。")
+                        }
                         else { review.shareBatchDiscard = copies }
                     }.disabled(busy)
                 }
             }.buttonStyle(.borderless)
             Button {
+                review.feedback = nil
                 useClient { client in
                     Task {
                         do { review.shareUpload = try await manager.prepareShares(selected, client: client) }
-                        catch { manager.refreshShares(); work.message = TransferRules.connectionError(error) }
+                        catch { manager.refreshShares(); review.feedback = TransferRules.connectionError(error) }
                     }
                 }
             } label: {
@@ -126,13 +131,17 @@ struct ShareInboxSection: View {
         .onChange(of: files) { _, current in review.excludedShares.formIntersection(current) }
         .confirmationDialog("丢弃暂存副本？", isPresented: Binding(get: { review.shareDiscard != nil },
             set: { if !$0 { review.shareDiscard = nil } }), titleVisibility: .visible, presenting: review.shareDiscard) { copy in
-            Button("丢弃副本", role: .destructive) { manager.discardShare(copy) }
+            Button("丢弃副本", role: .destructive) {
+                manager.discardShares([copy])
+                review.feedback = work.message
+            }
         } message: { copy in Text("仅移除「\(copy.id.lastPathComponent)」的暂存副本，保留系统原件。") }
         .confirmationDialog("丢弃已选的 \(review.shareBatchDiscard?.count ?? 0) 项暂存副本？",
             isPresented: Binding(get: { review.shareBatchDiscard != nil }, set: { if !$0 { review.shareBatchDiscard = nil } }),
             titleVisibility: .visible, presenting: review.shareBatchDiscard) { copies in
             Button("丢弃 \(copies.count) 项副本", role: .destructive) {
                 _ = manager.discardShares(copies)
+                review.feedback = work.message
                 review.shareBatchDiscard = nil
             }
         } message: { _ in Text("仅移除共享收件箱中的暂存副本，系统照片原件保持不变。") }
@@ -171,6 +180,7 @@ struct ShareInboxSection: View {
                                     review.shareProgress = (done, total, name)
                                 }
                                 review.shareProgress = nil
+                                review.feedback = work.message
                             }
                         }.disabled(busy)
                     }

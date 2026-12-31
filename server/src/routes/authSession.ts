@@ -1,4 +1,3 @@
-import { debugFallback } from '../services/logger.js';
 import crypto from 'node:crypto';
 import { BlockList, isIP } from 'node:net';
 import type { FastifyReply, FastifyRequest } from 'fastify';
@@ -164,20 +163,17 @@ export function recordActiveSession(
   user: SessionUser,
   expiresAtMs = Date.now() + SESSION_TTL_MS,
 ): void {
-  try {
-    const now = Date.now();
-    const ua = String(req.headers['user-agent'] ?? '').slice(0, 240);
-    const ip = String(extractClientIp(req, cfg) ?? '').slice(0, 64);
-    db.prepare(
-      `INSERT INTO user_sessions (token_hash, user_id, username, display_name, role, user_agent, ip, created_at, last_seen_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(token_hash) DO UPDATE SET last_seen_at = excluded.last_seen_at, expires_at = excluded.expires_at`,
-    ).run(sha256Hex(token), user.id, user.username, user.displayName, user.role, ua, ip, now, now, expiresAtMs);
-    db.prepare('DELETE FROM user_sessions WHERE expires_at <= ?').run(now);
-  } catch {
-    // Never fail login if user_sessions table is absent in legacy test fixtures.
-    debugFallback('auth.recordSession');
-  }
+  // Session storage is part of credential rotation. A failed write must
+  // abort the transaction before a replacement cookie reaches the client.
+  const now = Date.now();
+  const ua = String(req.headers['user-agent'] ?? '').slice(0, 240);
+  const ip = String(extractClientIp(req, cfg) ?? '').slice(0, 64);
+  db.prepare(
+    `INSERT INTO user_sessions (token_hash, user_id, username, display_name, role, user_agent, ip, created_at, last_seen_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(token_hash) DO UPDATE SET last_seen_at = excluded.last_seen_at, expires_at = excluded.expires_at`,
+  ).run(sha256Hex(token), user.id, user.username, user.displayName, user.role, ua, ip, now, now, expiresAtMs);
+  db.prepare('DELETE FROM user_sessions WHERE expires_at <= ?').run(now);
 }
 
 export function currentSessionToken(req: FastifyRequest): string | null {
@@ -324,7 +320,10 @@ export async function configureAdminCredential(cfg: AppConfig, db: DatabaseSync)
       setSetting(db, 'admin_require_on_loopback', '1');
       setSetting(db, mode, null);
     });
-    return { ...cfg, adminPasscodeEnv: null, storeAdminPasscode: false };
+    // The tray, scanner, disk guards and app use this same object as a WeakMap key.
+    cfg.adminPasscodeEnv = null;
+    cfg.storeAdminPasscode = false;
+    return cfg;
   }
   if (cfg.adminPasscodeEnv) {
     setSetting(db, SETUP_PENDING, null);

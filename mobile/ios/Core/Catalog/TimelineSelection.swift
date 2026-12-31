@@ -130,6 +130,7 @@ struct SelectionSpan: Equatable, Sendable {
     func filter(_ items: [GalleryItem], order: WallOrder = .capture, phone: Bool = false,
                 wall: Bool = false) throws -> [GalleryItem] {
         if unit == .all { return items }
+        let calendar = WallDate.bucketCalendar(for: wall ? order : .capture)
         return try items.filter { item in
             try Task.checkCancellation()
             if wall && !phone, let remote = item.remote {
@@ -137,7 +138,7 @@ struct SelectionSpan: Equatable, Sendable {
                 if order == .capture && remote.estimatedDate != nil { return false }
             }
             let date = wall ? WallFeed.time(item, order: order, phone: phone) : item.date
-            return includes(WallDate.key(date))
+            return includes(WallDate.key(date, calendar))
         }
     }
 
@@ -173,13 +174,14 @@ struct WallSelectionPages {
     init(_ catalog: WallCatalog, span: SelectionSpan, matching local: [LocalPhoto], source: PhotoSource = .all) throws {
         self.span = span
         if span.unit != .all {
+            let calendar = WallDate.bucketCalendar(for: catalog.order)
             for (index, photo) in local.enumerated() {
                 if index.isMultiple(of: 256) { try Task.checkCancellation() }
                 guard let key = photo.identity else { continue }
                 remaining[key, default: 0] += 1
                 guard source == .all, !catalog.favorites || photo.favorite else { continue }
                 let date = WallFeed.time(GalleryItem(local: photo), order: catalog.order, phone: true)
-                if span.includes(WallDate.key(date)) {
+                if span.includes(WallDate.key(date, calendar)) {
                     // The Nth local copy consumes the Nth NAS copy, including
                     // earlier copies that have a different local date.
                     pendingLocal[key] = remaining[key]

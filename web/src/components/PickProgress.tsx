@@ -1,10 +1,11 @@
+import { useSessionProofVersion } from '../hooks/useSessionProofVersion';
 import { debugFallback } from '../lib/debug';
 import React, { useEffect, useState } from 'react';
 import { BookmarkCheck, CheckCircle2, Cloud, Loader2, Play, Star } from 'lucide-react';
 import type { PickSession } from '../hooks/usePickDraft';
 import { api } from '../lib/api';
 import { mediaThumbSmUrl } from '../lib/format';
-import { pickCounts } from '../lib/triageDraft';
+import { pickCounts, requireRemotePickVersions } from '../lib/triageDraft';
 import { REVIEW_LIMIT } from '../lib/trashReview';
 import type { TriageExchange } from '../lib/types';
 
@@ -23,6 +24,7 @@ interface Props {
 }
 
 export const PickProgress: React.FC<Props> = ({ session, busy, setBusy, onExit, onContinue, onReview, onChanged }) => {
+  useSessionProofVersion();
   const {draft, saved, preferred, pending, favorites} = session;
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [message, setMessage] = useState('');
@@ -86,6 +88,7 @@ export const PickProgress: React.FC<Props> = ({ session, busy, setBusy, onExit, 
         }
         await session.resume(latest.draft, latest.removed);
       } else if (remote && (action === 'push' || action === 'remove')) {
+        if (action === 'push') requireRemotePickVersions(draft);
         const result = await api.saveTriageProgress(action === 'push' ? draft : null,remote.revision);
         setRemote(result);
         setMessage(action === 'push' ? '已保存到 NAS。' : '已清除 NAS 进度。');
@@ -98,8 +101,10 @@ export const PickProgress: React.FC<Props> = ({ session, busy, setBusy, onExit, 
     const items = favorites.slice(0,REVIEW_LIMIT);
     if (busy || !items.length) return;
     setBusy(true);
+    setMessage('');
     try {
       const mediaIds = items.map(item=>item.id);
+      requireRemotePickVersions(draft, mediaIds);
       await api.batchMedia({action:'favorite',mediaIds,requireAll:true,
         expectedSourceVersions:Object.fromEntries(mediaIds.map(id=>[id,draft.versions[id]]))});
       session.revise(new Set(mediaIds),'k');

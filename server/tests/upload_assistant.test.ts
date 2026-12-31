@@ -9,6 +9,8 @@ import { parseEnv } from 'node:util';
 import { after, test } from 'node:test';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
+import { signTransfer } from '../../mobile/nas/transferSigning.mjs';
+import { receiverTarget } from '../src/media/receiverSetup.js';
 import { AiManager } from '../src/ai/aiManager.js';
 import { buildApp as buildRawApp } from '../src/app.js';
 import { createConfig, ensureDataDirs } from '../src/config.js';
@@ -444,10 +446,17 @@ test('auto-ingest imports settled photos immediately while deferring only newly-
   await fsPromises.mkdir(queue);
   const receiptId = crypto.createHash('sha256').update(buf1).digest('hex');
   const requestId = crypto.randomUUID();
-  await fsPromises.writeFile(path.join(queue,receiptId + '-' + requestId + '.json'),JSON.stringify({
+  const previousKey = process.env.LUMINA_TRANSFER_INBOX_KEY;
+  process.env.LUMINA_TRANSFER_INBOX_KEY = crypto.randomUUID();
+  t.after(() => {
+    if (previousKey === undefined) delete process.env.LUMINA_TRANSFER_INBOX_KEY;
+    else process.env.LUMINA_TRANSFER_INBOX_KEY = previousKey;
+  });
+  await fsPromises.writeFile(path.join(queue,receiptId + '-' + requestId + '.json'),JSON.stringify(signTransfer('delivery',{
+    targetLabel:receiverTarget(createRes.json().watcher),metadataOnly:false,
     receiptId,requestId,deviceId:'fixture',deviceName:'Test',albumPaths:[],
     resources:[{role:'photo',sha256:receiptId,bytes:buf1.length}],exportedPaths:[path.basename(settledPath)],
-  }));
+  })));
   // A pre-existing retained source may still have a writer. An unrelated
   // phone receipt cannot authorize its removal, even for identical bytes.
   const previous = path.join(inboxDir,'.lumina-retained-original-previous');
@@ -721,13 +730,14 @@ test('transfer pairing endpoint generates admin-only QR/URI with watcher exportD
     const paired = await ownerApp.inject(register);
     assert.equal(paired.headers['cache-control'], 'private, no-store');
     const credential = paired.json().token;
-    assert.match(credential, /^lb1\.[a-f0-9]{32}\.iPhone\.[a-f0-9]{64}$/);
+    assert.match(credential, /^lb2\.[a-f0-9]{32}\.iPhone\.\d{13}\.[a-f0-9]{64}$/);
+    assert.ok(Math.abs(Date.now() - Number(credential.split('.')[3])) < 60_000);
     assert.notEqual(credential, (await ownerApp.inject(register)).json().token);
-    assert.equal(credential.split('.')[3], crypto.createHmac('sha256', key).update(credential.slice(0, -65)).digest('hex'));
+    assert.equal(credential.split('.')[4], crypto.createHmac('sha256', key).update(credential.slice(0, -65)).digest('hex'));
     assert.ok(!paired.body.includes(key));
     const tablet = await ownerApp.inject({ ...register, payload: { endpoint, model: 'iPad' } });
     assert.equal(tablet.statusCode, 200);
-    assert.match(tablet.json().token, /^lb1\.[a-f0-9]{32}\.iPad\.[a-f0-9]{64}$/);
+    assert.match(tablet.json().token, /^lb2\.[a-f0-9]{32}\.iPad\.\d{13}\.[a-f0-9]{64}$/);
     if (process.platform !== 'win32') {
       const file = path.join(dataDir, '.phone-pairing.json');
       process.env.LUMINA_DATA_DIR = dataDir;
@@ -736,6 +746,11 @@ test('transfer pairing endpoint generates admin-only QR/URI with watcher exportD
       await fsPromises.writeFile(file, JSON.stringify({ endpoint, key }), { mode: 0o600 });
       assert.deepEqual((await ownerApp.inject(discover)).json(), { endpoint });
       assert.equal((await ownerApp.inject(register)).statusCode, 200);
+      process.env.LUMINA_TRANSFER_ENDPOINT = endpoint + '/';
+      assert.deepEqual((await ownerApp.inject(discover)).json(), { endpoint });
+      process.env.LUMINA_TRANSFER_ENDPOINT = 'https://other.example.test';
+      assert.equal((await ownerApp.inject(discover)).json().endpoint, null);
+      delete process.env.LUMINA_TRANSFER_ENDPOINT;
       await fsPromises.chmod(file, 0o644);
       assert.equal((await ownerApp.inject(register)).statusCode, 409);
       await fsPromises.chmod(file, 0o600);

@@ -96,7 +96,7 @@ export function registerImportRoutes(
       const { libraryId, folderPath } = resolveAndAuthorizeTarget(
         req, req.body?.libraryId, req.body?.targetFolderPath ?? '', { missingLibMsg: '请选择目标图库' },
       );
-      const { libRow } = resolveImportTargetLibrary(db, libraryId, folderPath, getUnlockedFolderKeys(req));
+      const { libRow, assertWritable } = resolveImportTargetLibrary(db, cfg, libraryId, folderPath, getUnlockedFolderKeys(req));
       const files = req.body.files ?? [];
       if (!Array.isArray(files) || files.length > 100) return reply.code(400).send({ error: '每次最多核对 100 个文件名' });
       const base = resolveSafeFolderDir(libRow.root_path, folderPath);
@@ -109,6 +109,7 @@ export function registerImportRoutes(
         let dest = directories.get(sub);
         if (!dest) {
           const { folderPath: folder } = resolveAndAuthorizeTarget(req, libraryId, path.posix.join(folderPath, sub));
+          assertWritable(folder);
           dest = { folder, dir: resolveSafeFolderDir(libRow.root_path, folder) };
           directories.set(sub, dest);
         }

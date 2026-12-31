@@ -24,17 +24,32 @@ const MAX_EDIT_INPUT_BYTES = 128 * 1024 * 1024;
 const MAX_EDIT_PIXELS = 80_000_000;
 const MAX_THUMB_PIXELS = 268_435_456;
 let activeFullResolutionJobs = 0;
+let activeShareJobs = 0;
+let galleryRetryUntil = 0;
 
 // libvips' operation cache can retain memory-mapped originals after thumbnailing, keeping idle removable volumes busy.
 sharp.cache(false);
 
-export function reserveFullResolutionJob() {
+export function reserveFullResolutionJob(publicShare = false) {
   const budget = Math.min(os.totalmem(), process.constrainedMemory?.() || Infinity);
-  if (activeFullResolutionJobs >= (budget < 4 * 1024 ** 3 ? 1 : 2)) {
+  const capacity = budget < 4 * 1024 ** 3 ? 1 : 2;
+  // A single-slot host cannot reserve a permanent second slot. Give a
+  // waiting gallery request priority on retry without overcommitting RAM.
+  if (activeFullResolutionJobs >= capacity ||
+      (publicShare && (activeShareJobs > 0 || (capacity === 1 && performance.now() < galleryRetryUntil)))) {
+    if (!publicShare && capacity === 1 && activeShareJobs) galleryRetryUntil = performance.now() + 30_000;
     throw Object.assign(new Error('高分辨率照片正在处理，请稍后重试'), { statusCode: 429 });
   }
+  if (publicShare) activeShareJobs++;
+  else galleryRetryUntil = 0;
   activeFullResolutionJobs++;
-  return () => { activeFullResolutionJobs--; };
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeFullResolutionJobs--;
+    if (publicShare) activeShareJobs--;
+  };
 }
 
 export function checkEditInputSize(size: number) {
@@ -80,7 +95,33 @@ export interface SmallThumbResult {
 const smallInFlight = new Map<number, Promise<SmallThumbResult>>();
 const largeInFlight = new Map<number, Promise<string>>();
 const mediaCacheGen = new Map<number, number>();
+const cacheMutations = new Map<string, Promise<void>>();
 let lastEvictAt = 0;
+
+// Serialize only publication and invalidation of the same path. A stale job
+// must never remove a newer generation's thumbnail when its rename completes.
+async function mutateCacheFile(file: string, update: () => Promise<void>) {
+  const previous = cacheMutations.get(file) ?? Promise.resolve();
+  const pending = previous.then(update, update);
+  cacheMutations.set(file, pending);
+  try { await pending; }
+  finally { if (cacheMutations.get(file) === pending) cacheMutations.delete(file); }
+}
+
+function stalePreview(): Error {
+  return Object.assign(new Error('缩略图缓存已失效，请重新获取'), { code: 'ESTALE' });
+}
+
+function publishPreview(tmp: string, dest: string, isStale: () => boolean) {
+  return mutateCacheFile(dest, async () => {
+    if (isStale()) throw stalePreview();
+    await fs.rename(tmp, dest);
+    if (isStale()) {
+      await fs.rm(dest, { force: true });
+      throw stalePreview();
+    }
+  });
+}
 
 function bumpMediaCacheGen(mediaId: number): number {
   const next = (mediaCacheGen.get(mediaId) ?? 0) + 1;
@@ -126,10 +167,39 @@ async function verifyDecodedPreview(file: string) {
     .resize(1, 1).raw().toBuffer();
 }
 
-async function convertWithSips(inputPath: string, output: string, maxDim: number) {
+async function checkDecoderBudget(dir: string, pixels: number, fullResolution: boolean, images = 1) {
+  if (!Number.isSafeInteger(pixels) || pixels <= 0 || pixels > (fullResolution ? MAX_EDIT_PIXELS : MAX_THUMB_PIXELS)) {
+    throw Object.assign(new Error('HEIF/RAW 图片尺寸无效或超出解码上限'), { statusCode: 413 });
+  }
+  if (!Number.isSafeInteger(images) || images <= 0 || !Number.isSafeInteger(pixels * images)) {
+    throw Object.assign(new Error('HEIF/RAW 图片数量无效'), { statusCode: 413 });
+  }
+  // Include space for an uncompressed 16-bit TIFF plus the disk reserve.
+  const space = await fs.statfs(dir, { bigint: true });
+  if (space.bavail * space.bsize < BigInt(pixels * images) * 8n + BigInt(DISK_RESERVE)) {
+    throw Object.assign(new Error('可用空间不足，无法解码 HEIF/RAW 图片'), { statusCode: 507 });
+  }
+}
+
+async function preflightExternalDecoder(cfg: AppConfig, input: string, fullResolution: boolean) {
+  const tags = await exiftool.read(safeExifToolPath(input)) as unknown as Record<string, unknown>;
+  const pixels = Math.max(...['', 'Exif', 'Raw'].map(prefix => {
+    const w = Number(tags[prefix + 'ImageWidth']);
+    const h = Number(tags[prefix + 'ImageHeight']);
+    return w > 0 && h > 0 ? w * h : 0;
+  }));
+  // heif-convert can emit several numbered images for a single input.
+  const count = Math.max(1, Number(tags.NumberOfImages ?? 1));
+  await checkDecoderBudget(cfg.tmpDir, pixels, fullResolution, count);
+  return tags;
+}
+
+async function convertWithSips(inputPath: string, output: string, maxDim: number, fullResolution: boolean) {
   const { stdout } = await execFileAsync('/usr/bin/sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', inputPath], { timeout: 10000 });
   const width = Number(/^\s*pixelWidth:\s*(\d+)\s*$/m.exec(stdout)?.[1]);
   const height = Number(/^\s*pixelHeight:\s*(\d+)\s*$/m.exec(stdout)?.[1]);
+  if (!(width > 0 && height > 0)) throw new Error('sips 无法确定图片尺寸');
+  await checkDecoderBudget(path.dirname(output), width * height, fullResolution);
   // sips -Z also enlarges small originals.
   const resize = width > maxDim || height > maxDim ? ['-Z', String(maxDim)] : [];
   await execFileAsync('/usr/bin/sips', ['-s', 'format', 'jpeg', ...resize, inputPath, '--out', output], { timeout: 30000 });
@@ -152,7 +222,9 @@ async function convertHeicFallback(
   cfg: AppConfig,
   inputPath: string,
   maxDim: number,
+  fullResolution: boolean,
 ): Promise<{ filePath: string; cleanup: () => Promise<void> }> {
+  await preflightExternalDecoder(cfg, inputPath, fullResolution);
   // HEIF collections can make heif-convert write several numbered files (preview-1.jpg, ...).
   const dir = await fs.mkdtemp(path.join(cfg.tmpDir, 'heic-'));
   const tmpJpg = path.join(dir, 'preview.jpg');
@@ -160,11 +232,12 @@ async function convertHeicFallback(
   try {
     if (process.platform === 'darwin') {
       try {
-        await convertWithSips(inputPath, tmpJpg, maxDim);
+        await convertWithSips(inputPath, tmpJpg, maxDim, fullResolution);
         // sips can exit successfully after writing just a JPEG header.
         await verifyDecodedPreview(tmpJpg);
         return { filePath: tmpJpg, cleanup };
-      } catch {
+      } catch (error) {
+        if ((error as { statusCode?: number }).statusCode) throw error;
         await fs.rm(tmpJpg, { force: true });
       }
     }
@@ -185,7 +258,7 @@ async function convertHeicFallback(
   }
 }
 
-export type PreviewAccess = { libraryRoot: string; checkAccess: () => void; fullResolution?: boolean; expectedHash?: string };
+export type PreviewAccess = { libraryRoot: string; checkAccess: () => void; fullResolution?: boolean; expectedHash?: string; publicShare?: boolean };
 
 async function stageCheckedPhoto(cfg: AppConfig, file: string, ext: string, access: PreviewAccess) {
   access.checkAccess();
@@ -263,7 +336,7 @@ export async function decodeToSharpSource(
   if (HEIC_EXTS.has(ext)) {
     return !forceHeicFallback
       ? { filePath: inputPath, cleanup: async () => {} }
-      : convertHeicFallback(cfg, inputPath, maxDim);
+      : convertHeicFallback(cfg, inputPath, maxDim, fullResolution);
   }
 
   if (RAW_EXTS.has(ext)) {
@@ -284,14 +357,14 @@ export async function decodeToSharpSource(
         await fs.unlink(tmpJpg).catch(() => debugFallback('imagePipeline.removeJPEG'));
       }
     }
+    const tags = await preflightExternalDecoder(cfg, inputPath, fullResolution);
     let nativeError: unknown;
     if (process.platform === 'darwin') {
       try {
-        await convertWithSips(inputPath, tmpJpg, fullResolution ? Infinity : maxDim);
+        await convertWithSips(inputPath, tmpJpg, fullResolution ? Infinity : maxDim, fullResolution);
         if (!(await fileExistsNonEmpty(tmpJpg))) throw new Error('sips 未生成 RAW 图像');
         if (fullResolution) {
           const metadata = await sharp(tmpJpg, { limitInputPixels: MAX_EDIT_PIXELS }).metadata();
-          const tags = await exiftool.read(safeExifToolPath(inputPath));
           const width = Number(tags.ExifImageWidth ?? tags.ImageWidth);
           const height = Number(tags.ExifImageHeight ?? tags.ImageHeight);
           if (width > 0 && height > 0 && metadata.width * metadata.height < width * height) {
@@ -300,6 +373,7 @@ export async function decodeToSharpSource(
         } else await verifyDecodedPreview(tmpJpg);
         return tempFileResult(tmpJpg);
       } catch (err) {
+        if ((err as { statusCode?: number }).statusCode) throw err;
         // Some Bayer DNGs are unsupported by the macOS system decoder.
         nativeError = err;
       }
@@ -392,11 +466,12 @@ async function runDedupedPreviewJob<T>(
   const existing = inFlight.get(mediaId);
   if (existing) {
     const res = await existing;
+    if ((mediaCacheGen.get(mediaId) ?? 0) !== startGen) throw stalePreview();
     access?.checkAccess();
     return res;
   }
-  const isStale = () => (mediaCacheGen.get(mediaId) ?? 0) !== startGen;
   let task!: Promise<T>;
+  const isStale = () => inFlight.get(mediaId) !== task;
   task = (async () => {
     const releaseSlot = await acquirePreviewSlot();
     let staged: { saved: string; cleanup: () => Promise<void> } | null = null;
@@ -411,7 +486,9 @@ async function runDedupedPreviewJob<T>(
         effectiveInput = staged.saved;
         attemptAccess = undefined;
       }
-      return await runWithHeicFallback(ext, (force) => runAttempt(effectiveInput, attemptAccess, force, isStale));
+      const result = await runWithHeicFallback(ext, (force) => runAttempt(effectiveInput, attemptAccess, force, isStale));
+      if (isStale()) throw stalePreview();
+      return result;
     } finally {
       if (staged) await staged.cleanup().catch(() => debugFallback('imagePipeline.cleanUpStage'));
       releaseSlot();
@@ -422,6 +499,7 @@ async function runDedupedPreviewJob<T>(
 
   inFlight.set(mediaId, task);
   const result = await task;
+  if ((mediaCacheGen.get(mediaId) ?? 0) !== startGen) throw stalePreview();
   access?.checkAccess();
   return result;
 }
@@ -452,12 +530,7 @@ export async function generateSmallThumbAndHash(
         .webp({ quality: 78 })
         .toBuffer({ resolveWithObject: true });
 
-      if (isStale()) throw new Error('缩略图缓存已失效，请重新获取');
-      tmpOut = `${outPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
-      await fs.writeFile(tmpOut, webpBuf);
-      if (isStale()) throw new Error('缩略图缓存已失效，请重新获取');
-      await fs.rename(tmpOut, outPath);
-      tmpOut = null;
+      if (isStale()) throw stalePreview();
 
       const { data: rgbaBuf, info: rgbaInfo } = await sharp(webpBuf)
         .resize({ width: 100, height: 100, fit: 'inside', withoutEnlargement: true })
@@ -476,6 +549,11 @@ export async function generateSmallThumbAndHash(
               .catch(() => null)
           : null;
       const thumbhash = Buffer.from(rgbaToThumbHash(rgbaInfo.width, rgbaInfo.height, rgbaBuf)).toString('base64');
+      if (isStale()) throw stalePreview();
+      tmpOut = `${outPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+      await fs.writeFile(tmpOut, webpBuf);
+      await publishPreview(tmpOut, outPath, isStale);
+      tmpOut = null;
 
       let width = srcMeta?.width ?? outInfo.width;
       let height = srcMeta?.height ?? outInfo.height;
@@ -527,8 +605,7 @@ export async function ensureLargePreview(
         .webp({ quality: 84 })
         .toFile(tmpOut);
 
-      if (isStale()) throw new Error('预览缓存已失效，请重新获取');
-      await fs.rename(tmpOut, outPath);
+      await publishPreview(tmpOut, outPath, isStale);
       tmpOut = null;
 
       if (Date.now() - lastEvictAt > 60_000) {
@@ -565,8 +642,8 @@ export async function deleteCachedThumbs(cfg: AppConfig, mediaId: number, faceId
   smallInFlight.delete(mediaId);
   largeInFlight.delete(mediaId);
   await Promise.all([
-    fs.unlink(getSmallThumbPath(cfg, mediaId)).catch(() => debugFallback('imagePipeline.removeSmallThumbnail')),
-    fs.unlink(getLargeThumbPath(cfg, mediaId)).catch(() => debugFallback('imagePipeline.removeLargeThumbnail')),
+    ...[getSmallThumbPath(cfg, mediaId), getLargeThumbPath(cfg, mediaId)].map(file =>
+      mutateCacheFile(file, () => fs.rm(file, { force: true })).catch(() => debugFallback('imagePipeline.removeThumbnail'))),
     fs.unlink(path.join(cfg.videoPreviewsDir, `${mediaId}.mp4`)).catch(() => debugFallback('imagePipeline.removeVideoPreview')),
     ...faceIds.map((fid) => fs.unlink(path.join(cfg.facesCacheDir, `${fid}.webp`)).catch(() => debugFallback('imagePipeline.removeFaceThumbnail'))),
   ]);
@@ -580,7 +657,7 @@ export async function withFullResolutionPhoto<T>(
   access: PreviewAccess | undefined,
   fn: (pipeline: Sharp, file: string, orientation?: number, usedHeicFallback?: boolean) => Promise<T>,
 ): Promise<T> {
-  const release = reserveFullResolutionJob();
+  const release = reserveFullResolutionJob(access?.publicShare);
   let staged: { saved: string; cleanup: () => Promise<void> } | null = null;
   try {
     let effectiveInput = inputPath;
@@ -637,7 +714,7 @@ export async function renderPrivacyStrippedPhotoBuffer(
   libraryRoot: string,
   checkAccess: () => void,
 ): Promise<{ buffer: Buffer; mimeType: string; downloadExt: string }> {
-  return withFullResolutionPhoto(cfg, inputPath, ext, 4096, { libraryRoot, checkAccess, fullResolution: true }, async (pipeline) => {
+  return withFullResolutionPhoto(cfg, inputPath, ext, 4096, { libraryRoot, checkAccess, fullResolution: true, publicShare: true }, async (pipeline) => {
     const colorSafe = pipeline.keepIccProfile();
     if (ext === 'png') return { buffer: await colorSafe.png().toBuffer(), mimeType: 'image/png', downloadExt: '.png' };
     if (ext === 'webp') return { buffer: await colorSafe.webp({ quality: 92 }).toBuffer(), mimeType: 'image/webp', downloadExt: '.webp' };

@@ -34,24 +34,13 @@ const toolButton = 'shrink-0 min-h-11 lg:min-h-9 min-w-10 inline-flex items-cent
 const menuButton = 'w-full flex items-center gap-2.5 rounded-xl min-h-11 text-left px-3 hover:bg-[var(--lumina-surface-muted)] disabled:opacity-50 [&_svg]:size-4 transition-colors';
 const supportsWall = (section: string) => ['all', 'inbox', 'favorites', 'folderAlbum', 'album', 'smartAlbum', 'tag'].includes(section);
 
-const suggestionCache = new Map<string, {
+interface Suggestions {
+  key: string;
   ts: number;
   people?: PersonSummary[];
   places?: LocationsSummaryResponse['cities'];
-}>();
+}
 const SUGGESTION_CACHE_TTL_MS = 60_000;
-
-function readCachedSuggestions(key: string) {
-  const hit = suggestionCache.get(key);
-  if (!hit || Date.now() - hit.ts > SUGGESTION_CACHE_TTL_MS) return null;
-  return hit;
-}
-
-function writeCachedSuggestions(key: string, patch: { people?: PersonSummary[]; places?: LocationsSummaryResponse['cities'] }) {
-  if (suggestionCache.size > 6) suggestionCache.clear();
-  const prev = suggestionCache.get(key);
-  suggestionCache.set(key, { ...prev, ...patch, ts: Date.now() });
-}
 
 function AdvancedControls() {
   const { advanced: f, setAdvanced } = useNavigation();
@@ -76,22 +65,23 @@ function AdvancedControls() {
   </>;
 }
 
-function SearchSuggestions({ history, clear, close, remember }: {
+function SearchSuggestions({ history, clear, close, remember, cache }: {
+  cache: Suggestions | null;
   history: string[]; clear: () => void; close: () => void; remember: () => void;
 }) {
   const nav = useNavigation();
   const searchInput = useSearchInput();
   const catalog = useCatalog();
-  const key = JSON.stringify([catalog.authScope, catalog.privacyRefreshNonce]);
-  const cached = readCachedSuggestions(key);
+  const key = cache?.key ?? JSON.stringify([catalog.authScope, catalog.privacyRefreshNonce, 'private']);
+  const cached = cache && Date.now() - cache.ts < SUGGESTION_CACHE_TTL_MS ? cache : null;
   const people = useResource(cached?.people ? null : key, async (signal) => {
     const res = await api.getPeople(false, signal);
-    writeCachedSuggestions(key, { people: res.people });
+    if (cache && !signal.aborted && catalog.isCurrent()) Object.assign(cache, { people: res.people, ts: Date.now() });
     return res;
   });
   const places = useResource(cached?.places ? null : key, async (signal) => {
     const res = await api.getLocations(signal);
-    writeCachedSuggestions(key, { places: res.cities });
+    if (cache && !signal.aborted && catalog.isCurrent()) Object.assign(cache, { places: res.cities, ts: Date.now() });
     return res;
   });
   const peopleList = cached?.people ?? people.data?.people ?? [];
@@ -304,16 +294,22 @@ export const TopBar: React.FC = () => {
   const [tool, setTool] = useState<Tool | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const input = useRef<HTMLInputElement>(null);
-  const [suggest, setSuggest] = useState(false);
+  const scope = JSON.stringify([catalog.authScope, catalog.privacyRefreshNonce, catalog.privateSession]);
+  const [suggestScope, setSuggestScope] = useState<string | null>(null);
+  const suggest = suggestScope === scope;
   const [history, setHistory] = useState<string[]>([]);
+  // Keep suggestions local to this mounted account and privacy generation.
+  const suggestions = useMemo<Suggestions | null>(() => catalog.privateSession ? null : {
+    key: scope, ts: 0,
+  }, [scope, catalog.privateSession]);
   const remember = () => {
     const q = searchInput.trim();
-    if (q) setHistory(prev => [q, ...prev.filter(t => t !== q)].slice(0, 5));
+    if (q && suggestions && catalog.isCurrent()) setHistory(prev => [q, ...prev.filter(t => t !== q)].slice(0, 5));
   };
-  useEffect(() => { setHistory([]); setSuggest(false); }, [catalog.authScope, catalog.privacyRefreshNonce]);
+  React.useLayoutEffect(() => { setHistory([]); setSuggestScope(null); }, [scope]);
   useEffect(() => {
     setTool(null);
-    setSuggest(false);
+    setSuggestScope(null);
     setSearchOpen(false);
   }, [nav.section, mobileSelectMode, selectedCount, anyOverlayOpen]);
   useEffect(() => {
@@ -436,10 +432,10 @@ export const TopBar: React.FC = () => {
         {searchable && <>
           <button type="button" onClick={() => { setSearchOpen(!searchOpen); if (!searchOpen) requestAnimationFrame(() => input.current?.focus()); }}
             aria-expanded={searchOpen || semantic} aria-label="搜索照片" className={`${toolButton} @min-[39rem]:hidden`}><Search /></button>
-          <form role="search" onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setSuggest(false); }}
+          <form role="search" onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setSuggestScope(null); }}
             onKeyDown={e => {
               if (!suggest || e.nativeEvent.isComposing) return;
-              if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); input.current?.focus(); setSuggest(false); }
+              if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); input.current?.focus(); setSuggestScope(null); }
               if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                 const options = [input.current, ...Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="group"] button'))];
                 const index = options.indexOf(e.target as HTMLInputElement);
@@ -447,7 +443,7 @@ export const TopBar: React.FC = () => {
                 options[(index + (e.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length]?.focus();
               }
             }}
-            onSubmit={e => { e.preventDefault(); remember(); setSuggest(false); if (semantic) void nav.runSemanticSearch({ query: searchInput }); }}
+            onSubmit={e => { e.preventDefault(); remember(); setSuggestScope(null); if (semantic) void nav.runSemanticSearch({ query: searchInput }); }}
             className={`relative ${searchOpen || semantic ? 'flex' : 'hidden'} @min-[39rem]:flex order-last @min-[39rem]:order-none items-center gap-1.5 w-full @min-[39rem]:w-[clamp(15rem,32cqw,26rem)] min-h-10 rounded-xl px-2.5 bg-[var(--lumina-surface-muted)] border border-transparent focus-within:border-[var(--lumina-accent)] transition-colors`}>
             <Search className="size-4 shrink-0 text-zinc-500" />
             {semantic && nav.activeFolder &&
@@ -456,14 +452,14 @@ export const TopBar: React.FC = () => {
                 {nav.includeSubfolders ? '及子目录' : '内'}
               </span>}
             <input ref={input} type="search" aria-keyshortcuts="/" aria-label="搜索照片或文字" value={searchInput} autoComplete="off"
-              onFocus={() => setSuggest(!semantic)} onClick={() => setSuggest(!semantic)}
-              onChange={e => { nav.setSearchInput(e.target.value); setSuggest(!semantic); }}
+              onFocus={() => setSuggestScope(semantic ? null : scope)} onClick={() => setSuggestScope(semantic ? null : scope)}
+              onChange={e => { nav.setSearchInput(e.target.value); setSuggestScope(semantic ? null : scope); }}
               placeholder={semantic ? '描述画面，如海边日落' : '搜索照片、地点、文字'} className="flex-1 min-w-0 text-base lg:text-sm bg-transparent outline-none [&::-webkit-search-cancel-button]:hidden" />
             {!searchInput && !searchOpen && !semantic && (
               <kbd aria-hidden="true" className="hidden lg:inline-flex items-center justify-center px-1.5 py-0.5 text-[10px] font-mono text-zinc-400 border border-[var(--lumina-border)] rounded-md bg-[var(--lumina-surface)]/80 shrink-0">/</kbd>
             )}
             {(searchInput || searchOpen) && <button type="button" onClick={() => {
-              nav.setSearchInput(''); setSearchOpen(false); setSuggest(false);
+              nav.setSearchInput(''); setSearchOpen(false); setSuggestScope(null);
               if (semantic) nav.resetSemanticSearch();
             }} aria-label="清空搜索" className="size-10 sm:size-8 grid place-items-center rounded-lg hover:bg-[var(--lumina-hover)]"><X className="size-4" /></button>}
             <button type="button" onClick={() => nav.changeSearchMode(semantic ? 'keyword' : 'semantic')} aria-pressed={semantic}
@@ -471,8 +467,8 @@ export const TopBar: React.FC = () => {
               className="flex items-center justify-center gap-1 text-xs rounded-lg min-h-9 sm:min-h-8 px-2 text-zinc-600 dark:text-zinc-300 aria-pressed:bg-violet-600 aria-pressed:text-white hover:bg-[var(--lumina-hover)] transition-colors">
               <Sparkles className="size-3.5" />AI
             </button>
-            {!semantic && suggest && <SearchSuggestions history={history} clear={() => setHistory([])}
-              close={() => setSuggest(false)} remember={remember} />}
+            {!semantic && suggest && <SearchSuggestions cache={suggestions} history={history} clear={() => setHistory([])}
+              close={() => setSuggestScope(null)} remember={remember} />}
             {semantic && <button type="submit" className="min-h-8 px-2 rounded-lg text-sm font-medium">搜图</button>}
           </form>
         </>}

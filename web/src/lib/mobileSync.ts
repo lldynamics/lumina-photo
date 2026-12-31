@@ -1,18 +1,13 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
+import { initialAdjustments } from '../../../shared/photoAdjustments';
 import type { MediaItem } from './types';
 
 export const sections = ['最近项目', '置顶相册', '我的相册', '人物、宠物与地点', 'NAS 与家庭共享', '实用工具', '媒体类型与系统相册'];
 export const ratios = ['原比例', '自由', '方形', '横幅', '竖幅'];
 export const filters = ['原色', '黑白', '鲜明', '怀旧', '冷调'];
-export const initialAdjustments = {
-  turn: 0, exposure: 0, crop: 1, x: 0.5, y: 0.5, ratio: '原比例', filter: '原色',
-  brightness: 0, contrast: 1, saturation: 1, warmth: 0, vertical: 0, horizontal: 0,
-};
-export type Adjustments = typeof initialAdjustments & {
-  angle?: number; flipH?: boolean; flipV?: boolean; cropHeight?: number;
-  shadows?: number; highlights?: number; sharpness?: number; vignette?: number;
-};
+export { initialAdjustments };
+export type Adjustments = typeof initialAdjustments & { cropHeight?: number };
 export interface Layout { order: string; hidden: string; pins: string[] }
 export interface Settings {
   layout: Layout;
@@ -70,8 +65,7 @@ export function encodeEntry<K extends SyncKind>(kind: K, data: Settings[K], item
       (kind === 'layout' && item)) throw new Error('同步类型与文件不符');
   if (item && !item.sourceVersion) throw new Error('缺少原件版本，请刷新后再试');
   if ('pending' in data && reviewConflict(data)) throw new Error('手机会优先保留此项，请先取消保留或取消待复核');
-  // iPhone compares the encoded string, including key order. All payloads are
-  // flat records with scalars and arrays of strings.
+  // Keep stable key order for older clients that compare encoded strings.
   const payload = JSON.stringify(data, Object.keys(data).sort());
   if (payload.length > 16384) throw new Error('记录超过同步容量，请减少置顶项目');
   return {

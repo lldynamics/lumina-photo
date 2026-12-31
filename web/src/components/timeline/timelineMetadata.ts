@@ -11,7 +11,7 @@ import type { MediaFilterParams, MediaItem } from '../../lib/types';
 
 interface ActiveMetaFlight {
   controller: AbortController;
-  ids: number[];
+  ids: Set<number>;
   minIndex: number;
   maxIndex: number;
 }
@@ -49,6 +49,16 @@ export function createTimelineMetadataLoader() {
     if (flights.delete(flight)) {
       for (const id of flight.ids) pending.delete(id);
     }
+  }
+
+  // Detach only this ID from older batches. Their completion must not
+  // overwrite an edit, schedule a stale thumbnail or release a newer read.
+  function supersede(id: number) {
+    stale.delete(id);
+    missing.delete(id);
+    if (!pending.delete(id)) return false;
+    for (const flight of flights) flight.ids.delete(id);
+    return true;
   }
 
   function abort(keepRange?: [number, number]) {
@@ -123,7 +133,7 @@ export function createTimelineMetadataLoader() {
       const controller = new AbortController();
       const flight: ActiveMetaFlight = {
         controller,
-        ids: uniqueChunk,
+        ids: new Set(uniqueChunk),
         minIndex: minIdx,
         maxIndex: maxIdx,
       };
@@ -132,11 +142,13 @@ export function createTimelineMetadataLoader() {
       api
         .getTimelineItemsByIds(uniqueChunk, activeFilter, controller.signal)
         .then((res) => {
-          if (controller.signal.aborted || !isCurrent()) return;
-          for (const id of uniqueChunk) stale.delete(id);
-          const returnedById = new Map<number, MediaItem>(res.items.map((it) => [it.id, it]));
+          if (controller.signal.aborted || !isCurrent() || !flight.ids.size) return;
+          const accepted = Array.from(flight.ids);
+          const returned = res.items.filter(it => flight.ids.has(it.id));
+          const returnedById = new Map<number, MediaItem>(returned.map((it) => [it.id, it]));
 
-          for (const id of uniqueChunk) {
+          for (const id of accepted) {
+            stale.delete(id);
             const fresh = returnedById.get(id);
             if (fresh) {
               missing.delete(id);
@@ -147,7 +159,7 @@ export function createTimelineMetadataLoader() {
 
           setItemsById((prev) => {
             const next = new Map(prev);
-            for (const id of uniqueChunk) {
+            for (const id of accepted) {
               const fresh = returnedById.get(id);
               if (fresh) next.set(id, fresh);
               else next.delete(id);
@@ -162,9 +174,9 @@ export function createTimelineMetadataLoader() {
             return next;
           });
 
-          if (useBatchThumbCache && res.items.length > 0) {
+          if (useBatchThumbCache && returned.length > 0) {
             sharedSmallThumbCache.requestBatch(
-              res.items.map((it) => ({
+              returned.map((it) => ({
                 id: it.id,
                 mtimeMs: it.mtimeMs,
                 timelineIndex: idToIndex.get(it.id) ?? centerIndex,
@@ -213,6 +225,7 @@ export function createTimelineMetadataLoader() {
   return {
     load,
     abort,
+    supersede,
     reset() {
       stale.clear();
       missing.clear();

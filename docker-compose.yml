@@ -28,6 +28,7 @@ services:
       # LUMINA_TRASH_RETENTION_DAYS: "90"
       # 先按 docs/nas.md 准备三个变量和两个 PEM 文件。
       LUMINA_PUBLIC_ORIGIN: "${LUMINA_PUBLIC_ORIGIN:?请设置证书覆盖的 HTTPS 访问地址，含端口}"
+      LUMINA_TRUSTED_GALLERY_ORIGINS: "${LUMINA_TRUSTED_GALLERY_ORIGINS:-}"
       LUMINA_TLS_CERT: "/app/certs/fullchain.pem"
       LUMINA_TLS_KEY: "/app/certs/private-key.pem"
       # 低功耗 NAS 可适当限制并发扫描数，并按需开启定时增量补扫（适合 SMB/NFS 挂载或海量目录）
@@ -116,6 +117,9 @@ services:
       LUMINA_TRANSFER_EXPORT_EXPECTED: "${LUMINA_TRANSFER_EXPORT_HOST_DIR:+1}"
       LUMINA_TRANSFER_TARGET_ID: "${LUMINA_TRANSFER_TARGET_ID:-}"
       LUMINA_TRANSFER_PAIRING_KEY: "${LUMINA_TRANSFER_PAIRING_KEY:-}"
+      LUMINA_TRANSFER_PAIRING_TTL_DAYS:
+      LUMINA_TRANSFER_TRUSTED_PROXIES:
+      LUMINA_TRANSFER_TRUST_PROXY:
     volumes:
       - type: bind
         source: "${LUMINA_TRANSFER_PRIMARY_DIR:-./transfer-primary}"

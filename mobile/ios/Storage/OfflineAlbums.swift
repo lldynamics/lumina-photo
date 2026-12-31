@@ -308,6 +308,7 @@ private struct SavedAlbumPager: View {
                         SavedPageSlide(
                             folder: album.directory.appending(path: String(entry.id)),
                             entry: entry,
+                            expires: expires,
                             active: i == index,
                             playingMotion: i == index && playingMotion,
                             tapped: { withAnimation(.easeInOut(duration: 0.2)) { chrome.toggle() } },
@@ -350,6 +351,7 @@ private struct SavedAlbumPager: View {
 private struct SavedPageSlide: View {
     let folder: URL
     let entry: SavedAlbum.Entry
+    let expires: Date
     let active: Bool
     let playingMotion: Bool
     let tapped: () -> Void
@@ -365,7 +367,7 @@ private struct SavedPageSlide: View {
                 if playingMotion {
                     VideoPlayer(player: player)
                 } else {
-                    SystemMovie(player: player)
+                    SystemMovie(player: player, expires: expires)
                 }
             } else if let image {
                 ZoomImage(image: image, tapped: tapped, zoomChanged: { _ in },
@@ -402,14 +404,15 @@ private struct SavedPageSlide: View {
             }
             if entry.video {
                 let audioOwner = await MovieAudioSession.shared.acquire()
-                guard !Task.isCancelled else {
+                guard !Task.isCancelled, Date() < expires else {
                     MovieAudioSession.shared.release(audioOwner)
                     return
                 }
+                PiPRegistry.shared.stopAll()
                 let p = AVPlayer(url: folder.appending(path: entry.original))
                 player = p
                 defer {
-                    if PiPRegistry.shared.isActive(for: p) {
+                    if Date() < expires && PiPRegistry.shared.isActive(for: p) {
                         PiPRegistry.shared.registerCleanup(for: p) {
                             p.pause()
                             MovieAudioSession.shared.release(audioOwner)

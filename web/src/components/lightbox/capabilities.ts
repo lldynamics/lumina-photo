@@ -8,12 +8,14 @@ import type {
   LibraryFolderTree,
   LibraryStats,
   MediaDetail,
+  MediaFilterParams,
   MediaItem,
   TagItem,
 } from '../../lib/types';
 
 export interface LightboxProps {
   items: MediaItem[];
+  trashFilter?: MediaFilterParams;
   currentId: number;
   onClose: () => void;
   onChangeId: (id: number) => void;

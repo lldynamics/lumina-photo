@@ -17,6 +17,7 @@ const darwinWorker = String.raw`
 ObjC.import('Foundation');
 ObjC.import('stdlib');
 ObjC.bindFunction('renamex_np', ['int', ['char *', 'char *', 'unsigned int']]);
+ObjC.bindFunction('statfs64', ['int', ['char *', 'void *']]);
 ObjC.bindFunction('__error', ['int *', []]);
 const stdin = $.NSFileHandle.fileHandleWithStandardInput;
 const stdout = $.NSFileHandle.fileHandleWithStandardOutput;
@@ -31,9 +32,12 @@ while (true) {
     buf = buf.slice(nl + 1);
     if (!line) continue;
     const req = JSON.parse(line);
-    const rc = $.renamex_np(req.src, req.dst, Number(req.flags));
+    const volume = req.op === 'volume' ? $.NSMutableData.dataWithLength(4096) : null;
+    const rc = volume ? $.statfs64(req.src, volume.mutableBytes) : $.renamex_np(req.src, req.dst, Number(req.flags));
     const err = rc === 0 ? 0 : Math.min(125, $.__error()[0]);
-    const out = JSON.stringify({ id: req.id, errno: err }) + '\n';
+    // Darwin's fixed statfs64 ABI (sys/mount.h): f_flags, f_fssubtype, f_fstypename[16].
+    const fields = volume && !err ? ObjC.unwrap(volume.subdataWithRange($.NSMakeRange(64, 24)).base64EncodedStringWithOptions(0)) : undefined;
+    const out = JSON.stringify({ id: req.id, errno: err, fields }) + '\n';
     stdout.writeData($(out).dataUsingEncoding($.NSUTF8StringEncoding));
   }
 }
@@ -184,7 +188,7 @@ function toAsciiJsonLine(payload: Record<string, unknown>): string {
 }
 
 interface AtomicWorkerRequest {
-  op: 'rename' | 'replace';
+  op: 'rename' | 'replace' | 'volume';
   src: string;
   dst: string;
   flags?: number;
@@ -199,7 +203,7 @@ class PersistentAtomicWorker {
   private exitHookRegistered = false;
   private pending = new Map<
     number,
-    { resolve: () => void; reject: (err: Error) => void }
+    { resolve: (fields?: string) => void; reject: (err: Error) => void }
   >();
 
   private setChildRefs(active: boolean): void {
@@ -287,7 +291,7 @@ class PersistentAtomicWorker {
         const line = stdoutBuf.slice(0, nl).trim();
         stdoutBuf = stdoutBuf.slice(nl + 1);
         if (!line) continue;
-        let msg: { id?: number; errno?: number } | null = null;
+        let msg: { id?: number; errno?: number; fields?: string } | null = null;
         try {
           msg = JSON.parse(line) as { id?: number; errno?: number };
         } catch {
@@ -299,7 +303,7 @@ class PersistentAtomicWorker {
         pending.delete(msg.id);
         this.everSucceeded = true;
         const errNo = Number(msg.errno ?? 0);
-        if (errNo === 0) entry.resolve();
+        if (errNo === 0) entry.resolve(msg.fields);
         else entry.reject(mapErrnoError(errNo, stderrBuf));
         if (this.child === child && pending.size === 0) this.scheduleIdleShutdown();
       }
@@ -333,7 +337,7 @@ class PersistentAtomicWorker {
     return child;
   }
 
-  async exec(req: AtomicWorkerRequest): Promise<boolean> {
+  async exec(req: AtomicWorkerRequest): Promise<string | undefined> {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
@@ -348,7 +352,7 @@ class PersistentAtomicWorker {
     this.setChildRefs(true);
     let writeAccepted = false;
     try {
-      await new Promise<void>((resolve, reject) => {
+      return await new Promise<string | undefined>((resolve, reject) => {
         const timer = setTimeout(() => {
           if (pending.delete(id)) {
             const timeoutErr = Object.assign(new Error('原子文件操作超时'), { code: 'ETIMEDOUT' });
@@ -359,7 +363,7 @@ class PersistentAtomicWorker {
         }, 30_000);
         timer.unref?.();
         const done = {
-          resolve: () => { clearTimeout(timer); resolve(); },
+          resolve: (fields?: string) => { clearTimeout(timer); resolve(fields); },
           reject: (err: Error) => { clearTimeout(timer); reject(err); },
         };
         pending.set(id, done);
@@ -381,7 +385,6 @@ class PersistentAtomicWorker {
           }
         });
       });
-      return true;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       const isSelfInverting = req.op === 'rename' && req.flags === 2;
@@ -435,11 +438,21 @@ export async function renameNoReplace(source: string, destination: string): Prom
   }
 }
 
+export async function darwinVolume(file: string): Promise<{type: string; local: boolean}> {
+  if (process.platform !== 'darwin' || file.includes('\0')) throw new Error('无法识别挂载点');
+  const encoded = await atomicWorker.exec({ op: 'volume', src: file, dst: '' });
+  const fields = Buffer.from(encoded ?? '', 'base64');
+  const end = fields.indexOf(0, 8);
+  if (fields.length !== 24 || end <= 8) throw new Error('无法识别挂载点');
+  return { type: fields.toString('utf8', 8, end), local: Boolean(fields.readUInt32LE(0) & 0x1000) };
+}
+
 export async function assertAtomicExchangeSupported(filePath: string): Promise<void> {
   if (process.platform === 'darwin') {
     // FSKit/network filesystems need not implement swap correctly. Restrict the
     // destructive pathname exchange to the local APFS implementation.
-    if ((await fs.statfs(filePath)).type !== 26) {
+    const volume = await darwinVolume(filePath);
+    if (volume.type !== 'apfs' || !volume.local) {
       throw new Error('该文件系统不支持已验证的安全旋转，原片已保留');
     }
   } else if (process.platform === 'linux') {

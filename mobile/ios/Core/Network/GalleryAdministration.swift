@@ -45,11 +45,7 @@ extension GalleryAPI {
     }
 
     func fetchDiagnostics(refresh: Bool = false) async throws -> NASSystemDiagnostics {
-        var req = try authorizedRequest("system/diagnostics", query: refresh ? ["refresh": "1"] : [:])
-        req.httpMethod = "GET"
-        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
-        try checkMutation(response, data: data)
-        return try JSONDecoder().decode(NASSystemDiagnostics.self, from: data)
+        try await get("system/diagnostics", refresh ? ["refresh": "1"] : [:])
     }
 
     func clearServerCache(targets: [NASClearCacheTarget]) async throws -> NASClearCacheResult {
@@ -64,10 +60,7 @@ extension GalleryAPI {
         struct Preview: Decodable { let planId: String; let count: Int; let bytes: Int64 }
         let data: Data
         do { data = try await mutate("media/purge/preview", Body(mediaIds: target)) }
-        catch GalleryError.unavailable(404) { throw RemovalFailure.incompatible }
-        catch let error as NSError where error.domain == "LuminaAPI" && error.code == 404 {
-            throw RemovalFailure.incompatible
-        }
+        catch let error where error.luminaStatusCode == 404 { throw RemovalFailure.incompatible }
         let plan = try JSONDecoder().decode(Preview.self, from: data)
         guard !plan.planId.isEmpty, plan.count > 0, plan.bytes >= 0 else { throw RemovalFailure.changed }
         if case .selected(let ids) = target, ids.count != plan.count { throw RemovalFailure.changed }
@@ -122,10 +115,7 @@ extension GalleryAPI {
     private func folderDeletionRequest<Body: Encodable & Sendable>(_ action: String, _ body: Body) async throws -> Data {
         guard !session.isReadOnly else { throw RemovalFailure.readOnly }
         do { return try await mutate("folder-albums/delete/" + action, body) }
-        catch GalleryError.unavailable(404) { throw RemovalFailure.incompatible }
-        catch let error as NSError where error.domain == "LuminaAPI" && error.code == 404 {
-            throw RemovalFailure.incompatible
-        }
+        catch let error where error.luminaStatusCode == 404 { throw RemovalFailure.incompatible }
     }
 
     func previewFolderDeletion(libraryId: Int, folderPath: String) async throws -> NASFolderDeletionPlan {
@@ -153,11 +143,8 @@ extension GalleryAPI {
 
     func fetchFolderPrivacyRules() async throws -> [NASFolderPrivacyRule] {
         struct Response: Decodable { let rules: [NASFolderPrivacyRule] }
-        var req = try authorizedRequest("folder-privacy/rules")
-        req.httpMethod = "GET"
-        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
-        try checkMutation(response, data: data)
-        return try JSONDecoder().decode(Response.self, from: data).rules
+        let response: Response = try await get("folder-privacy/rules")
+        return response.rules
     }
 
     func updateFolderPrivacyRule(_ patch: NASFolderPrivacyPatch) async throws -> NASFolderPrivacyUpdateResult {

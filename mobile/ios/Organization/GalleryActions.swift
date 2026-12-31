@@ -2,10 +2,16 @@ import SwiftUI
 import Photos
 
 final class ShareBatch: Identifiable {
-    let directory: URL
+    final class Directory: Sendable {
+        let url: URL
+        init() throws { url = try mediaDirectory() }
+        func remove() { try? FileManager.default.removeItem(at: url) }
+        deinit { remove() }
+    }
+    let lease: Directory
+    var directory: URL { lease.url }
     var files = [URL]()
-    init() throws { directory = try mediaDirectory() }
-    deinit { try? FileManager.default.removeItem(at: directory) }
+    init() throws { lease = try Directory() }
 }
 
 struct SharePanel: UIViewControllerRepresentable {
@@ -94,7 +100,7 @@ final class FavoriteOutbox {
     // request is in flight must remain queued and supersede the old operation.
     func flush(_ store: GalleryStore) async {
         guard let api = store.api, let owner = scope, owner == api.session.scope, !sending,
-              !store.offline, !changes.pending.isEmpty, api.session.expires > Date() else { return }
+              !store.offline, !changes.pending.isEmpty, !api.session.isReadOnly, !api.session.isLocked else { return }
         let token = UUID()
         flight = token
         sending = true
@@ -143,9 +149,11 @@ final class FavoriteOutbox {
             for start in stride(from: 0, to: batch.count, by: 128) {
                 guard active(), !Task.isCancelled else { break }
                 let chunk = batch[start..<min(start + 128, batch.count)]
+                let folderVersion = store.foldersLoaded ? store.version : nil
                 let fresh = try await api.items(GalleryPage(ids: chunk.map(\.id), filter: [:]))
                 let refs = Dictionary(fresh.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                let hasLockedFolders = store.catalog == nil || store.folders.contains(where: \.locked)
+                let hasLockedFolders = store.catalog == nil || !store.foldersLoaded || folderVersion != store.version ||
+                    store.folders.contains(where: { $0.locked || $0.unlocked })
                 var updates = [(FavoriteChange, RemotePhoto)]()
                 for edit in chunk {
                     guard active(), !Task.isCancelled else { break }
@@ -234,7 +242,8 @@ final class GalleryActions {
                 let result = try ShareBatch()
                 for (offset, item) in items.enumerated() {
                     try Task.checkCancellation()
-                    guard store.visibleScope == api?.session.scope, api?.matchesAccess(store.api) != false else { throw GalleryError.expired }
+                    guard store.visibleScope == api?.session.scope, api?.matchesAccess(store.api) != false,
+                          !needsNAS || api?.session.isLocked == false else { throw GalleryError.expired }
                     guard !needsNAS || store.offline == offline else { throw GalleryError.mismatch }
                     let directory = result.directory.appending(path: "\(offset + 1)")
                     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -243,7 +252,7 @@ final class GalleryActions {
                         let url = directory.appending(path:"Lumina-\(offset + 1)." + (item.video ? "mp4" : "jpg"))
                         if item.video { try await PictureSource.movie(item,store:store,compact:compact,url:url) }
                         else {
-                            let image = try await PictureSource.read(item,store:store,original:false)
+                            let image = try await PictureSource.read(item,store:store,original:false,preferHDR:false)
                             let edit = Adjustments.read(Adjustments.key(item,store.visibleScope))
                             try await PictureRenderer.shared.jpeg(image,edit:edit,compact:compact,url:url)
                         }
@@ -281,7 +290,8 @@ final class GalleryActions {
                     } else { throw TransferError.unavailable }
                 }
                 try Task.checkCancellation()
-                guard store.visibleScope == api?.session.scope, api?.matchesAccess(store.api) != false else { return }
+                guard store.visibleScope == api?.session.scope, api?.matchesAccess(store.api) != false,
+                      !needsNAS || api?.session.isLocked == false else { return }
                 guard !needsNAS || store.offline == offline else { throw GalleryError.mismatch }
                 if drag { dragging = result } else { batch = result }
             } catch {
@@ -313,9 +323,10 @@ final class GalleryActions {
             do {
                 let targets = items.compactMap { row -> RemotePhoto? in
                     guard both || nas || row.local == nil, row.remote?.isMissing != true else { return nil }
+                    if both && api?.session.isReadOnly == true && row.local != nil { return nil }
                     return row.remote
                 }
-                if !targets.isEmpty && (api == nil || api?.session.role == "viewer") { throw GalleryError.access }
+                if !targets.isEmpty && api?.session.isReadOnly != false { throw GalleryError.access }
                 let localIDs = nas && !both ? [] : items.compactMap { $0.local?.id }
                 if !localIDs.isEmpty {
                     let assets = PHAsset.fetchAssets(withLocalIdentifiers: localIDs, options: nil)
@@ -352,6 +363,17 @@ private struct GalleryPresentation: ViewModifier {
     @Bindable var actions: GalleryActions
     @State private var confirming = false
 
+    private func revokePresentation() {
+        actions.job?.cancel()
+        confirming = false
+        actions.pending = []
+        actions.offlineInfo = nil
+        actions.batch?.lease.remove()
+        actions.dragging?.lease.remove()
+        actions.batch = nil
+        actions.dragging = nil
+    }
+
     func body(content: Content) -> some View {
         content
             .galleryToast($actions.toast)
@@ -373,13 +395,15 @@ private struct GalleryPresentation: ViewModifier {
                 Text("副本以 JPEG 或 MP4 分享，实况只保留静态画面。原件可能含位置与编辑前的内容，实况会分为图片和视频。\(source)")
             }
             .onChange(of: store.offline) { _, _ in confirming = false; actions.pending = [] }
-            .onChange(of: store.visibleScope) { _, _ in confirming = false; actions.pending = [] }
+            .onChange(of: store.visibleScope) { revokePresentation() }
+            .onChange(of: store.relockID) { revokePresentation() }
+            .onChange(of: store.api?.session.isLocked) { _, locked in if locked == true { revokePresentation() } }
             .onChange(of: confirming) { _, shown in if !shown { actions.pending = [] } }
             .alert("相册", isPresented: Binding(get: { actions.message != nil }, set: { if !$0 { actions.message = nil } })) {
                 Button("好") { actions.message = nil }
             } message: { Text(actions.message ?? "") }
             .onDisappear { if actions.batch == nil { actions.job?.cancel() } }
-            .onChange(of: store.status) { _, _ in actions.job?.cancel(); actions.batch = nil; actions.dragging = nil; actions.pending = [] }
+            .onChange(of: store.status) { revokePresentation() }
     }
 }
 

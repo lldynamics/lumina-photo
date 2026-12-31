@@ -260,11 +260,17 @@ struct NASSelection: View {
     do {
       var next: GalleryPage
       if let page { next = page } else { next = try await api.selection() }
+      guard api.matchesAccess(store.api), !Task.isCancelled else { return }
       let rows = try await api.items(next)
+      guard api.matchesAccess(store.api), !Task.isCancelled else { return }
       photos += rows.filter { !exclude.contains($0.id) }
       next.cursor += next.next.count
       page = next
-    } catch { issue = error.localizedDescription }
+    } catch {
+      guard api.matchesAccess(store.api), !Task.isCancelled else { return }
+      issue = error.localizedDescription
+      await store.handle(error, scope: api.session.scope)
+    }
   }
 }
 
@@ -395,10 +401,15 @@ struct PeoplePage: View {
     defer { busy = false }
     do {
       _ = try await api.mutate("people/recluster", [String: String]())
-      let list: Discovery.People = try await api.get("people")
+      guard api.matchesAccess(store.api) else { return }
+      let list: Discovery.People = try await api.get("people", ["includeHidden": "1"])
+      guard api.matchesAccess(store.api) else { return }
       people = list.people
+      pair = []
       toast = "已完成人脸重新聚类"
+      await store.refreshRemote()
     } catch {
+      guard api.matchesAccess(store.api) else { return }
       issue = error.localizedDescription
       await store.handle(error, scope: api.session.scope)
     }

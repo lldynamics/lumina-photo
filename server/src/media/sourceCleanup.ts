@@ -19,6 +19,7 @@ import { computeQuickHash, fileIdentity } from './hash.js';
 import { captureImportEntry, ImportSource, sameImportObject } from './importSource.js';
 import {
   assertNotOverlappingRegisteredLibraries,
+  assertOutsideAppStorage,
   bindUnit,
   discoverUnitsInDirectory,
   validateLocalImportSource,
@@ -52,6 +53,7 @@ export async function inspectTransferActivity(
   source: ImportSource,
   minFileAgeMs: number,
   ignoreStaleTemp = false,
+  observedMedia?: Set<string>,
 ): Promise<TransferActivityInspection> {
   const now = Date.now();
   const youngRelPaths = new Set<string>();
@@ -81,7 +83,9 @@ export async function inspectTransferActivity(
         source.rememberDirectory(child, await fsPromises.lstat(full, { bigint: true }));
         const hit = await source.withDirectory(child, pinned => walk(pinned, child));
         if (hit) return hit;
-      } else if (entry.isFile() && minFileAgeMs > 0 && classifyFile(entry.name)) {
+      } else if (entry.isFile() && (observedMedia || minFileAgeMs > 0) && classifyFile(entry.name)) {
+        observedMedia?.add(child);
+        if (minFileAgeMs <= 0) continue;
         const st = await fsPromises.lstat(full);
         const young = now - st.mtimeMs < minFileAgeMs;
         if (young && st.mtimeMs >= newestYoungMtime) {
@@ -97,7 +101,23 @@ export async function inspectTransferActivity(
     }
     return null;
   };
-  const tempDeferredReason = await source.withDirectory('', pinned => walk(pinned, ''));
+  const tempDeferredReason = await source.withDirectory('', async pinned => {
+    const deferred = await walk(pinned, '');
+    if (deferred || !observedMedia) return deferred;
+    // Publishing may have started after listing this root but before walking
+    // a child. Finish the snapshot only after its publication marker is gone.
+    for (const name of await fsPromises.readdir(pinned)) {
+      if (!name.startsWith('.lumina-export-')) continue;
+      const stat = await fsPromises.lstat(path.join(pinned,name)).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+      });
+      if (stat && !(ignoreStaleTemp && now - stat.mtimeMs >= STALE_TEMP_FILE_MS)) {
+        return `检测到传输中的临时文件 (${name})，已延后操作`;
+      }
+    }
+    return null;
+  });
   if (tempDeferredReason) {
     return { tempDeferredReason, youngRelPaths, readyMediaCount: 0, newestYoungName: null };
   }
@@ -490,6 +510,7 @@ async function openValidatedSource(
     if (!isPathWithinAllowedRoots(source.root, cfg.allowedRoots)) {
       throw new FolderOperationError('来源目录已变化', 403);
     }
+    assertOutsideAppStorage(source.root, cfg);
     assertNotOverlappingRegisteredLibraries(db, source.root, '待清理来源目录');
     if (opts.expectedSourceIdentity !== undefined) {
       const identity = await source.withDirectory('', pinned => Promise.resolve(rootIdentity(pinned)));
@@ -565,7 +586,7 @@ export async function inspectSafeSourceCleanup(
         const unitBytes = unit.stat.size + (unit.liveSize ?? 0);
         const dedup = await findDuplicateInLibrary(
           db, unit.absPath, unit.stat.size, undefined, unit.liveAbsPath,
-          undefined, opts.unlockedFolderKeys, { skipFullHashIfNoCandidates: true },
+          undefined, opts.unlockedFolderKeys, { skipFullHashIfNoCandidates: true, previewOnly: true },
         );
         if (dedup.match && dedup.match.id > 0 && hasOnlineIndexedRow.get(dedup.match.id)) {
           plan.files.add(fileKey(unit.relPath, dedup.contentKey, unit.bound.stats));

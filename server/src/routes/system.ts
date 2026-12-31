@@ -10,7 +10,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { runtimeDir, type AppConfig } from '../config.js';
 import { getLibraryStats } from '../db/queries.js';
-import { computeDirectorySize } from '../media/folderAlbums.js';
+import { cachedDirectorySize, invalidateDirectorySize } from '../services/directoryUsage.js';
 import { getUnlockedFolderKeys, listFolderPrivacyRules } from '../media/folderPrivacy.js';
 import { isPathWithinAllowedRoots } from '../media/osTrash.js';
 import { LEGACY_MOVE_RECOVERY_MESSAGE, type ScanManager } from '../media/scanner.js';
@@ -97,13 +97,15 @@ function sanitizeScanState(
   const hideCounts = (value: ScanProgressEvent): ScanProgressEvent => ({
     ...value,
     ...(!canInspectRecoveryPaths && value.message?.startsWith(LEGACY_MOVE_RECOVERY_MESSAGE) ? { message: LEGACY_MOVE_RECOVERY_MESSAGE } : {}),
-    ...(hasLockedFolders ? { scannedFiles: 0, newFiles: 0, updatedFiles: 0, removedFiles: 0, relocatedFiles: 0 } : {}),
+    ...(hasLockedFolders ? { currentFile: null, message: undefined, scannedFiles: 0, newFiles: 0, updatedFiles: 0, removedFiles: 0, relocatedFiles: 0 } : {}),
     ...(allowed !== null || hasLockedFolders ? { thumbnailsDone: 0, thumbnailsTotal: 0 } : {}),
   });
   if (allowed === null) return hideCounts(state);
   const watchWarnings = state.watchWarnings?.filter((w) => allowed.includes(w.libraryId));
   const safeCurrentFile = state.currentFile && currentFileLibId !== null && allowed.includes(currentFileLibId) ? state.currentFile : null;
-  if (state.libraryId !== null && !allowed.includes(state.libraryId)) {
+  // Idle and cross-library progress has no attributable library. Its last
+  // message and counters may describe a different user's scan.
+  if (state.libraryId === null || !allowed.includes(state.libraryId)) {
     return hideCounts({
       status: 'idle', libraryId: null, libraryName: null,
       scannedFiles: 0, newFiles: 0, updatedFiles: 0, removedFiles: 0, relocatedFiles: 0,
@@ -226,7 +228,7 @@ export function registerSystemRoutes(
       hostname: globalAdmin ? os.hostname() : '',
       dataDir: globalAdmin ? cfg.dataDir : '',
       stats: getLibraryStats(db, allowed, getUnlockedFolderKeys(req)),
-      scan: sanitizeScanState(scanner.getState(), allowed, scanner.getCurrentFileLibraryId(), privacy.some((r) => r.isLocked), globalAdmin && privacy.length === 0),
+      scan: sanitizeScanState(scanner.getState(), allowed, scanner.getCurrentFileLibraryId(), privacy.some((r) => r.isLocked || (!globalAdmin && r.isExcluded)), globalAdmin && privacy.length === 0),
     };
   });
 
@@ -264,9 +266,9 @@ export function registerSystemRoutes(
     const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const [mediaTools, thumbsSm, thumbsLg, videoPreviews] = await Promise.all([
       probeMediaTools(refresh),
-      computeDirectorySize(cfg.thumbsSmDir),
-      computeDirectorySize(cfg.thumbsLgDir),
-      computeDirectorySize(cfg.videoPreviewsDir),
+      cachedDirectorySize(db, cfg.thumbsSmDir, refresh),
+      cachedDirectorySize(db, cfg.thumbsLgDir, refresh),
+      cachedDirectorySize(db, cfg.videoPreviewsDir, refresh),
     ]);
     const customTrash = process.env.LUMINA_TRASH_DIR?.trim() || null;
     return {
@@ -304,7 +306,7 @@ export function registerSystemRoutes(
     let removedFiles = 0;
     for (const target of targets) {
       const dir = target === 'thumbsLg' ? cfg.thumbsLgDir : cfg.videoPreviewsDir;
-      const res = await purgeCacheDirectoryFiles(dir);
+      const res = await purgeCacheDirectoryFiles(dir).finally(() => invalidateDirectorySize(db, dir));
       freedBytes += res.freedBytes;
       removedFiles += res.removedFiles;
     }
@@ -364,7 +366,7 @@ export function registerSystemRoutes(
       if (reply.raw.destroyed || reply.raw.writableEnded) return;
       try {
         const privacy = listFolderPrivacyRules(db);
-        sendEvent('progress', sanitizeScanState(ev, allowed, scanner.getCurrentFileLibraryId(), privacy.some((r) => r.isLocked), globalAdmin && privacy.length === 0));
+        sendEvent('progress', sanitizeScanState(ev, allowed, scanner.getCurrentFileLibraryId(), privacy.some((r) => r.isLocked || (!globalAdmin && r.isExcluded)), globalAdmin && privacy.length === 0));
       } catch {
         reply.raw.destroy();
       }

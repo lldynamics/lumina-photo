@@ -20,9 +20,11 @@ export interface DetectedFace {
 
 export interface FaceDetectionEngine {
   isLoaded(): boolean;
-  detectFaces(imagePath: string): Promise<DetectedFace[]>;
+  detectFaces(imagePath: string, signal?: AbortSignal): Promise<DetectedFace[]>;
   dispose(): Promise<void>;
 }
+
+class FaceImageError extends Error {}
 
 // Human retains module-level tensors across instances. Retire the entire
 // runtime with its WASM heap, without resetting other TFJS clients.
@@ -38,28 +40,46 @@ export class HumanWasmFaceEngine implements FaceDetectionEngine {
     return task;
   }
 
-  async detectFaces(imagePath: string): Promise<DetectedFace[]> {
+  private startWorker(): Worker {
+    const worker = new Worker(new URL(
+      import.meta.url.endsWith('.ts') ? './faceDevWorker.mjs' : './faceInference.js', import.meta.url,
+    ), { execArgv: [] });
+    // Keep an error listener even between requests. A retired worker's exit
+    // must never invalidate the replacement.
+    const retire = () => {
+      if (this.worker !== worker) return;
+      this.worker = null;
+      debugFallback('faceEngine.workerExited');
+    };
+    worker.on('error', retire);
+    worker.once('exit', retire);
+    return worker;
+  }
+
+  async detectFaces(imagePath: string, signal?: AbortSignal): Promise<DetectedFace[]> {
     return this.enqueue(async () => {
-      const worker = this.worker ??= new Worker(new URL(
-        import.meta.url.endsWith('.ts') ? './faceDevWorker.mjs' : './faceInference.js', import.meta.url,
-      ), { execArgv: [] });
+      signal?.throwIfAborted();
+      const worker = this.worker ??= this.startWorker();
       worker.ref();
       try {
         return await new Promise<DetectedFace[]>((resolve, reject) => {
           const timer = setTimeout(() => fail(new Error('人脸识别超时')), 60_000);
           const finish = () => {
             clearTimeout(timer);
+            signal?.removeEventListener('abort', cancel);
             worker.off('error', fail);
             worker.off('exit', exited);
             worker.off('message', result);
           };
           const fail = (error: Error) => { finish(); reject(error); };
+          const cancel = () => { finish(); reject(signal?.reason); };
           const exited = () => fail(new Error('人脸识别进程提前结束'));
-          const result = (msg: {faces: DetectedFace[]; error?: string}) => {
+          const result = (msg: {faces: DetectedFace[]; error?: string; loaded?: boolean}) => {
             finish();
-            if (msg.error !== undefined) reject(new Error(msg.error));
+            if (msg.error !== undefined) reject(msg.loaded ? new FaceImageError(msg.error) : new Error(msg.error));
             else resolve(msg.faces);
           };
+          signal?.addEventListener('abort', cancel, { once: true });
           worker.once('exit', exited);
           worker.once('error', fail);
           worker.once('message', result);
@@ -67,7 +87,8 @@ export class HumanWasmFaceEngine implements FaceDetectionEngine {
           catch (error) { finish(); reject(error); }
         });
       } catch (error) {
-        this.worker = null;
+        if (error instanceof FaceImageError) throw error;
+        if (this.worker === worker) this.worker = null;
         await worker.terminate();
         throw error;
       } finally { worker.unref(); }
@@ -89,6 +110,7 @@ export async function generateFaceThumb(
   imagePath: string,
   box: { boxX: number; boxY: number; boxW: number; boxH: number },
   outPath: string,
+  current: () => boolean = () => true,
 ): Promise<void> {
   const existing = faceThumbInFlight.get(outPath);
   if (existing) return existing;
@@ -115,7 +137,9 @@ export async function generateFaceThumb(
         .resize(160, 160, { fit: 'cover' })
         .webp({ quality: 82 })
         .toFile(tmpOut);
-      await fs.promises.rename(tmpOut, outPath);
+      // Do not yield between checking the current face and publishing it.
+      if (current()) fs.renameSync(tmpOut, outPath);
+      else await fs.promises.rm(tmpOut, { force: true });
     } catch (err) {
       await fs.promises.rm(tmpOut, { force: true }).catch(() => debugFallback('faceEngine.removeTemporaryThumbnail'));
       throw err;
@@ -146,8 +170,8 @@ export function createFaceCentroidCache(): FaceCentroidCache {
   return { loaded: false, centroids: new Map() };
 }
 
-const faceRevision = (db: DatabaseSync) => catalogRevision(db, ['privacy', 'people', 'media']);
-class FaceInputsChanged extends Error {
+const faceRevision = (db: DatabaseSync) => catalogRevision(db, ['privacy', 'people', 'faceSources']);
+export class FaceInputsChanged extends Error {
   readonly statusCode = 409;
   constructor() { super('人物或图库已变化，请稍后重试'); }
 }
@@ -178,18 +202,16 @@ function loadWorkingCentroids(
     return workingCentroids;
   }
 
-  const peopleWhere = opts.reclusterUnnamed
-    ? "AND (p.is_hidden = 1 OR COALESCE(TRIM(p.name), '') != '')"
-    : '';
+  const peopleWhere = opts.reclusterUnnamed ? `AND NOT (${replaceablePerson})` : '';
   const scope = buildScopedMediaFilter(db, 'm');
   const existingRows = db
     .prepare(
-      `SELECT p.id AS person_id, p.name AS person_name, mf.embedding
-       FROM people p
-       JOIN media_faces mf ON mf.person_id = p.id
+      `SELECT people.id AS person_id, people.name AS person_name, mf.embedding
+       FROM people
+       JOIN media_faces mf ON mf.person_id = people.id
        JOIN media m ON m.id = mf.media_id
        WHERE m.deleted_at IS NULL ${scope.andSql} ${peopleWhere}
-       ORDER BY p.id ASC`,
+       ORDER BY people.id ASC`,
     )
     .iterate(...scope.params) as Iterable<{ person_id: number | bigint; person_name: string | null; embedding: Uint8Array | null }>;
 
@@ -395,15 +417,13 @@ async function clusterFacesPass(
   const threshold = Math.max(0.3, Math.min(0.95, opts.threshold ?? 0.62));
   const unassignedWhere = unassignedFaces(opts.reclusterUnnamed);
 
-  const countRow = db
-    .prepare(
-      `SELECT COUNT(*) AS cnt FROM media_faces mf
-       JOIN media m ON m.id = mf.media_id
-       WHERE m.deleted_at IS NULL ${scope.andSql} ${unassignedWhere}`,
-    )
-    .get(...scope.params) as { cnt: number | bigint };
-  const totalUnassigned = toNumber(countRow.cnt);
-  if (totalUnassigned === 0 && !opts.reclusterUnnamed) return { assignedFaces: 0, newPeople: 0 };
+  // Sort only compact identities once. Paging the OR predicate directly
+  // would repeatedly collect and sort all remaining embeddings in SQLite.
+  const candidates = db.prepare(`SELECT mf.id FROM media_faces mf
+    JOIN media m ON m.id=mf.media_id
+    WHERE m.deleted_at IS NULL ${scope.andSql} ${unassignedWhere}
+    ORDER BY mf.confidence DESC, mf.id ASC`).all(...scope.params).map(row => toNumber(row.id));
+  if (!candidates.length && !opts.reclusterUnnamed) return { assignedFaces: 0, newPeople: 0 };
 
   const workingCentroids = loadWorkingCentroids(db, opts);
   const store = new PackedCentroidStore(workingCentroids);
@@ -412,40 +432,20 @@ async function clusterFacesPass(
   const faceAssignments: Array<{ faceId: number; mediaId: number; targetId: number; named: boolean }> = [];
 
   const PAGE_SIZE = 1000;
-  const pageStmt = db.prepare(
-    `SELECT mf.id, mf.media_id, mf.confidence, mf.embedding FROM media_faces mf
-     JOIN media m ON m.id = mf.media_id
-     WHERE m.deleted_at IS NULL ${scope.andSql} ${unassignedWhere}
-       AND (mf.confidence < ? OR (mf.confidence = ? AND mf.id > ?))
-     ORDER BY mf.confidence DESC, mf.id ASC
-     LIMIT ?`,
-  );
-  const firstPageStmt = db.prepare(
-    `SELECT mf.id, mf.media_id, mf.confidence, mf.embedding FROM media_faces mf
-     JOIN media m ON m.id = mf.media_id
-     WHERE m.deleted_at IS NULL ${scope.andSql} ${unassignedWhere}
-     ORDER BY mf.confidence DESC, mf.id ASC
-     LIMIT ?`,
-  );
-
-  let cursorConfidence: number | null = null;
-  let cursorId = 0;
+  const pageStmt = db.prepare(`SELECT mf.id, mf.media_id, mf.embedding FROM media_faces mf
+    WHERE mf.id IN (SELECT value FROM json_each(?))`);
   let sliceStart = performance.now();
 
-  for (;;) {
-    const rows = (
-      cursorConfidence === null
-        ? firstPageStmt.all(...scope.params, PAGE_SIZE)
-        : pageStmt.all(...scope.params, cursorConfidence, cursorConfidence, cursorId, PAGE_SIZE)
-    ) as Array<{ id: number | bigint; media_id: number | bigint; confidence: number; embedding: Uint8Array }>;
+  for (let offset = 0; offset < candidates.length; offset += PAGE_SIZE) {
+    if (offset && faceRevision(db) !== revision) throw new FaceInputsChanged();
+    const page = candidates.slice(offset, offset + PAGE_SIZE);
+    const rows = pageStmt.all(JSON.stringify(page)) as Array<{ id: number; media_id: number; embedding: Uint8Array }>;
+    const byId = new Map(rows.map(row => [row.id, row]));
 
-    if (rows.length === 0) break;
-
-    for (const row of rows) {
-      const faceId = toNumber(row.id);
-      const mediaId = toNumber(row.media_id);
-      cursorConfidence = Number(row.confidence ?? 0);
-      cursorId = faceId;
+    for (const faceId of page) {
+      const row = byId.get(faceId);
+      if (!row) throw new FaceInputsChanged();
+      const mediaId = row.media_id;
 
       const vec = l2Normalize(bufferToFloat32(row.embedding));
       if (vec.length === 0) continue;
@@ -475,7 +475,7 @@ async function clusterFacesPass(
       }
     }
 
-    if (rows.length < PAGE_SIZE) break;
+    if (offset + PAGE_SIZE >= candidates.length) break;
     await new Promise<void>((resolve) => setImmediate(resolve));
     sliceStart = performance.now();
   }

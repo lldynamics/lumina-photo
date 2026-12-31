@@ -651,6 +651,10 @@ test('NAS scheduled auto-backup prunes only old auto-backups while preserving ma
   assert.equal(clearBody.removedFiles, 2);
   assert.equal(clearBody.freedBytes, 1024 + 2048);
 
+  const diagAfter = (await ownerApp.inject({ method: 'GET', url: '/api/system/diagnostics' })).json();
+  assert.equal(diagAfter.cacheBytes.thumbsLg, diagBefore.cacheBytes.thumbsLg - 1024);
+  assert.equal(diagAfter.cacheBytes.videoPreviews, diagBefore.cacheBytes.videoPreviews - 2048);
+
   // Small thumbnail and active .tmp file must still exist
   assert.ok(await fs.stat(smFile));
   assert.ok(await fs.stat(lgActiveTmp));

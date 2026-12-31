@@ -9,7 +9,7 @@ import sharp from 'sharp';
 import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
-import { verifyDuplicateGroupsInLibrary } from '../src/media/dedup.js';
+import { findDuplicateInLibrary, verifyDuplicateGroupsInLibrary, verifyMediaIdentity } from '../src/media/dedup.js';
 import { isCaseInsensitiveDirectory } from '../src/media/folderPrivacy.js';
 import { computeQuickHash, fileIdentity, fileMtimeMs, fileRevision } from '../src/media/hash.js';
 import { rootIdentity } from '../src/media/libraryRoots.js';
@@ -17,6 +17,7 @@ import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
 import { AutoIngestManager } from '../src/media/autoIngest.js';
 import { ImportSource } from '../src/media/importSource.js';
+import { discoverUnitsInDirectory } from '../src/media/importer.js';
 import { FFMPEG_BIN } from '../src/media/videoPipeline.js';
 
 after(() => exiftool.end());
@@ -264,6 +265,112 @@ async function inboxFixture(t: TestContext, watch = false) {
   return {...base,inbox,ingest,id};
 }
 
+test('a duplicate Live Photo fills missing scan hashes only on the indexed revision', async t => {
+  const {db,lib,photo,record} = await fixture(t);
+  const still = path.join(lib,'pair.jpg');
+  const movie = path.join(lib,'pair.mov');
+  await photo('pair.jpg','orange');
+  await record(1,'pair.jpg');
+  await writeFile(movie,'test');
+  const {stat: current,hash} = await fileIdentity(still);
+  const motion = await fileIdentity(movie);
+  db.exec("UPDATE media SET full_hash=NULL, live_photo_rel_path='pair.mov',live_photo_size=4");
+  assert.equal(await verifyMediaIdentity(db,1,undefined,undefined,hash+':'+hash),null);
+  assert.equal(db.prepare('SELECT full_hash FROM media').get()?.full_hash,null);
+  assert.equal(db.prepare('SELECT * FROM live_fingerprints').get(),undefined);
+  const match = await findDuplicateInLibrary(db,still,Number(current.size),undefined,movie);
+  assert.equal(match.match?.id,1);
+  assert.equal(db.prepare('SELECT full_hash FROM media').get()?.full_hash,hash);
+  const fp = db.prepare('SELECT * FROM live_fingerprints').get();
+  assert.equal(fp?.motion_hash,motion.hash);
+  assert.equal(fp?.file_revision,fileRevision(motion.stat));
+  db.exec("UPDATE media SET full_hash=NULL,indexed_file_revision='stale'");
+  assert.equal(await verifyMediaIdentity(db,1),null);
+  assert.equal((await findDuplicateInLibrary(db,still,Number(current.size),undefined,movie)).match,null);
+  assert.equal(db.prepare('SELECT full_hash FROM media').get()?.full_hash,null);
+});
+
+test('concurrent duplicate checks accept the same Live Photo backfill but reject conflicting digests and revisions', async t => {
+  const {db,lib,photo,record} = await fixture(t);
+  const still = path.join(lib,'pair.jpg');
+  const movie = path.join(lib,'pair.mov');
+  await photo('pair.jpg','orange');
+  await record(1,'pair.jpg');
+  await writeFile(movie,'test');
+  const {stat: current,hash} = await fileIdentity(still);
+  const motion = await fileIdentity(movie);
+  const quick = await computeQuickHash(still,Number(current.size));
+  db.exec("UPDATE media SET live_photo_rel_path='pair.mov',live_photo_size=4");
+  for (const change of ['same','digest','motion','revision','motion revision']) {
+    db.exec('DELETE FROM live_fingerprints');
+    db.prepare('UPDATE media SET full_hash=NULL,indexed_file_revision=?').run(fileRevision(current));
+    // Both readers have selected the unhashed row before the first file read finishes.
+    const duplicate = findDuplicateInLibrary(db,still,Number(current.size),quick,movie);
+    const verified = verifyMediaIdentity(db,1);
+    db.prepare('UPDATE media SET full_hash=?,indexed_file_revision=?')
+      .run(change === 'digest' ? motion.hash : hash,change === 'revision' ? 'changed' : fileRevision(current));
+    db.prepare('INSERT INTO live_fingerprints(media_id,motion_hash,mtime_ms,file_revision) VALUES(1,?,?,?)')
+      .run(change === 'motion' ? hash : motion.hash,fileMtimeMs(motion.stat),change === 'motion revision' ? 'changed' : fileRevision(motion.stat));
+    const [result,key] = await Promise.all([duplicate,verified]);
+    assert.equal(result.match?.id,change === 'same' ? 1 : undefined,change);
+    assert.equal(key,change === 'same' ? hash+':'+motion.hash : null,change);
+  }
+});
+
+test('a failed Live Photo pin never falls back to two independent copy imports', async t => {
+  const {inbox} = await inboxFixture(t);
+  await writeFile(path.join(inbox,'pair.jpg'),'still');
+  await writeFile(path.join(inbox,'pair.mov'),'motion');
+  await using source = new ImportSource(inbox);
+  const pin = source.pin.bind(source);
+  t.mock.method(source,'pin',async (...args: Parameters<typeof pin>) => {
+    if (args[0].endsWith('pair.mov')) throw new Error('motion unavailable');
+    return pin(...args);
+  });
+  const discovered = await discoverUnitsInDirectory(inbox,source);
+  assert.match(discovered.errors.join(' '),/motion unavailable/);
+  assert.deepEqual(discovered.units,[]);
+});
+
+test('explicit MP4 motion stays paired after rescan without swallowing ordinary MP4 clips', async t => {
+  const {lib,manager,db,photo,record} = await fixture(t);
+  await photo('pair.jpg','blue');
+  const file = path.join(lib,'pair.mp4');
+  execFileSync(FFMPEG_BIN,['-loglevel','error','-f','lavfi','-i','color=teal:s=60x40:d=1','-c:v','libx264',file]);
+  await using source = new ImportSource(lib);
+  assert.equal((await discoverUnitsInDirectory(lib,source)).units.length,2);
+  const declared = await discoverUnitsInDirectory(lib,source,undefined,() => 'explicit');
+  assert.equal(declared.units.length,1);
+  assert.equal(declared.units[0].liveRelPath,'pair.mp4');
+  await record(1,'pair.jpg');
+  db.prepare("UPDATE media SET live_photo_rel_path='pair.mp4',live_photo_size=?").run((await stat(file)).size);
+  await manager.queueLibraryScan(1);
+  assert.deepEqual(db.prepare('SELECT live_photo_rel_path FROM media').all().map(r => r.live_photo_rel_path),['pair.mp4']);
+});
+
+test('an ingest cannot switch targets mid-run or restart while any library watcher drains', async t => {
+  const {ingest,id,lib} = await inboxFixture(t);
+  const folder = path.join(lib,'other');
+  await mkdir(folder);
+  const run = ingest.runWatcherNow(id);
+  try {
+    assert.throws(() => ingest.updateWatcher(id,{targetFolderPath:'other'}),{statusCode:409});
+  } finally { await run; }
+  const second = path.join(path.dirname(lib),'second');
+  await mkdir(second);
+  const later = ingest.createWatcher({sourcePath:second,targetLibraryId:1,enabled:false});
+  const gate = Promise.withResolvers<void>();
+  const internal = ingest as unknown as { watchers: Map<number,{close():Promise<void>}> };
+  internal.watchers.set(later.id,{close:() => gate.promise});
+  const shutdown = ingest.stopWatchersForLibrary(1);
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    await assert.rejects(ingest.runWatcherNow(id),{statusCode:409});
+    assert.throws(() => ingest.updateWatcher(id,{enabled:true}),{statusCode:409});
+  } finally { gate.resolve(); (await shutdown)(); }
+  assert.equal((await ingest.runWatcherNow(id)).errorCount,0);
+});
+
 test('a long pause and a restart cannot consume an incomplete JPEG, even with automatic duplicate trash', async t => {
   const {lib,inbox,ingest,db,cfg,manager,id} = await inboxFixture(t);
   db.prepare("UPDATE ingest_watchers SET duplicate_action='trash' WHERE id=?").run(id);
@@ -363,6 +470,30 @@ async function livePhotoBytes(lib: string) {
   execFileSync(FFMPEG_BIN,['-loglevel','error','-f','lavfi','-i','color=teal:s=80x60:d=1','-c:v','libx264',file]);
   return {photo,movie:await readFile(file)};
 }
+
+for (const curated of [false,true]) test('returning Live Photo reconciles an independently scanned movie, curated=' + curated, async t => {
+  const {lib,db,manager} = await fixture(t);
+  const {photo,movie} = await livePhotoBytes(lib);
+  const still = path.join(lib,'pair.jpg'), parked = path.join(path.dirname(lib),'parked.jpg');
+  await writeFile(still,photo);
+  await writeFile(path.join(lib,'pair.mov'),movie);
+  await manager.queueLibraryScan(1);
+  const primary = db.prepare("SELECT id FROM media WHERE live_photo_rel_path='pair.mov'").get();
+  assert.ok(primary);
+  await rename(still,parked);
+  await manager.queueLibraryScan(1);
+  const track = db.prepare("SELECT id FROM media WHERE rel_path='pair.mov'").get();
+  assert.ok(track);
+  if (curated) db.prepare("UPDATE media SET notes='keep' WHERE id=?").run(track.id);
+  await rename(parked,still);
+  await manager.queueLibraryScan(1);
+  const owners = db.prepare("SELECT id,notes FROM media WHERE live_photo_rel_path='pair.mov' OR rel_path='pair.mov'").all();
+  assert.equal(owners.length,1);
+  assert.equal(owners[0].id,curated ? track.id : primary.id);
+  if (curated) assert.equal(owners[0].notes,'keep');
+  assert.ok(db.prepare("SELECT id FROM media WHERE id=? AND missing_since IS NULL").get(primary.id));
+  assert.deepEqual(await readFile(path.join(lib,'pair.mov')),movie);
+});
 
 test('ordinary Live Photo with a partially written motion track waits for a complete pair', async t => {
   const {lib,inbox,ingest,db,id} = await inboxFixture(t);

@@ -1,8 +1,9 @@
 // Match the service worker's handoff budget. Older workers can leave larger cached files.
 export const SHARE_FILE_LIMIT = 64 * 1024 ** 2;
 
-export async function boundedShareBlob(response: Response, limit = SHARE_FILE_LIMIT): Promise<Blob> {
-  const message = '系统分享最多支持 64 MiB，请改用下载或直接选择文件';
+export async function boundedShareBlob(
+  response: Response, limit = SHARE_FILE_LIMIT, message = '系统分享最多支持 64 MiB，请改用下载或直接选择文件',
+): Promise<Blob> {
   if (Number(response.headers.get('content-length')) > limit) {
     await response.body?.cancel().catch(() => undefined);
     throw new Error(message);

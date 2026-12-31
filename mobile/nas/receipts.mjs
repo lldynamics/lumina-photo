@@ -2,7 +2,9 @@ import { debuglog } from 'node:util';
 import {createHash, randomUUID} from 'node:crypto';
 import {constants} from 'node:fs';
 import {mkdir, lstat, realpath, link, unlink, rename, open, writeFile, copyFile, utimes} from 'node:fs/promises';
-import {basename, extname, join} from 'node:path';
+import {basename, dirname, extname, join, relative} from 'node:path';
+import {setTimeout as sleep} from 'node:timers/promises';
+import {MAX_PROOF_MS, signTransfer, validTransfer} from './transferSigning.mjs';
 
 const debugFallback = debuglog('lumina');
 
@@ -57,6 +59,14 @@ function defaultExtForRole(role) {
 }
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+// Keep in sync with PhotoReleasePlan.receiptID. Only a collision between
+// different owners needs the authenticated pairing ID as a fourth field.
+export function receiptIdentity(targetId, deviceId, resources, pairing) {
+  const fields = [targetId, deviceId, resources.map(r => r.role + ':' + r.sha256).sort()];
+  if (pairing) fields.push(pairing);
+  return digest(fields);
+}
 const failed = (status, message) => Object.assign(new Error(message), {status});
 const uuid = /^[a-f0-9-]{36}$/;
 
@@ -73,25 +83,60 @@ async function directory(parent, name, expectedDev) {
   return dir;
 }
 
-async function atomicJSON(dir, name, value) {
+const sameLocation = (a, b) => a.dev === b.dev && a.ino === b.ino;
+
+async function atomicJSON(dir, name, value, beforePublish, onRename) {
   const temp = join(dir, '.' + randomUUID() + '.tmp');
+  let own;
   try {
-    await writeFile(temp, JSON.stringify(value), {flag:'wx', mode:0o600, flush:true});
+    const handle = await open(temp, 'wx', 0o600);
+    try {
+      own = await handle.stat();
+      await handle.writeFile(JSON.stringify(value));
+      await handle.sync();
+    } finally { await handle.close(); }
+    await beforePublish?.();
+    if (!sameLocation(await lstat(temp),own)) throw failed(503,'Draft changed');
     await rename(temp, join(dir, name));
+    onRename?.(own);
     await syncPath(dir, true);
+    return own;
   } finally {
-    await unlink(temp).catch(() => debugFallback('receipts.discardDraft'));
+    if (own) await removeOwn(temp, own);
   }
 }
 
-async function loadJSON(file) {
+async function removeOwn(file, own, required = false) {
+  try {
+    const current = await lstat(file);
+    if (current.isFile() && sameLocation(current,own)) await unlink(file);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    if (required) throw error;
+    debugFallback('receipts.discardDraft');
+  }
+}
+
+async function loadJSON(file, expected) {
   let handle;
   try {
     if (await realpath(file) !== file) throw failed(503, 'Unexpected receipt path');
+    const before = expected ?? await lstat(file);
     handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const info = await handle.stat();
-    if (!info.isFile() || info.size > 256 * 1024) throw failed(503, 'Unexpected receipt');
-    return JSON.parse(await handle.readFile('utf8'));
+    if (!info.isFile() || info.nlink !== 1 || !sameLocation(before,info) || info.size > 256 * 1024) {
+      throw failed(503, 'Unexpected receipt');
+    }
+    const content = Buffer.alloc(info.size);
+    for (let offset = 0; offset < content.length;) {
+      const {bytesRead} = await handle.read(content,offset,content.length - offset,offset);
+      if (!bytesRead) throw failed(503, 'Receipt changed');
+      offset += bytesRead;
+    }
+    const after = await lstat(file);
+    if (!sameLocation(info,after) || after.nlink !== 1 || info.ctimeMs !== after.ctimeMs ||
+        info.size !== after.size) throw failed(503, 'Receipt changed');
+    return JSON.parse(content.toString('utf8'));
   } catch (err) {
     if (err.code === 'ENOENT') return null;
     throw err;
@@ -137,7 +182,7 @@ function fileName(r, primary, base, stem, index, all) {
 
 // Publish each original from a temporary name without overwriting unrelated files.
 // The queue request is visible only after the complete set (including motion) is ready.
-async function publish(resources, manifest, root, digestFile, reserveSpace) {
+async function publish(resources, manifest, root, digestFile, reserveSpace, serverId, created, assertMounted, journal) {
   const primary = resources.find(r => ['photo', 'video', 'live-photo'].includes(r.role));
   const base = splitNameAndExt(manifest.filename || primary.filename, defaultExtForRole(primary.role));
   const when = manifest.createdAt && new Date(manifest.createdAt);
@@ -149,6 +194,9 @@ async function publish(resources, manifest, root, digestFile, reserveSpace) {
   for (let n = 1; n <= 999; n++) {
     const stem = n === 1 ? base.stem : base.stem + '_' + n;
     const names = resources.map((r, i) => fileName(r, primary, base, stem, i, resources));
+    if (new Set(names.map(name => name.normalize('NFC').toLowerCase())).size !== names.length) {
+      throw failed(400, 'Conflicting resource names');
+    }
     const missing = [];
     let collision = false;
     for (const [i, name] of names.entries()) {
@@ -169,28 +217,42 @@ async function publish(resources, manifest, root, digestFile, reserveSpace) {
     if (!release) throw failed(507, 'Insufficient export storage');
     try {
       for (const i of missing) {
-        const tmp = join(dir, '.lumina-export-' + randomUUID());
+        const tmp = join(dir, '.lumina-export-' + serverId + '-' + randomUUID());
         const r = resources[i];
+        let own;
         try {
+          await assertMounted();
           await copyFile(r.sourcePath, tmp, constants.COPYFILE_EXCL);
+          own = await lstat(tmp);
           if (when) await utimes(tmp, when, when);
           await syncPath(tmp);
           if (await digestFile(tmp, r.bytes, root.dev) !== r.sha256) throw failed(409, 'Source changed');
           const dest = join(dir, names[i]);
+          await journal(dest, own);
           try {
             await link(tmp, dest);
+            created.set(dest, own);
           } catch (err) {
             if (err.code === 'EEXIST') {
               if (await digestFile(dest, r.bytes, root.dev) !== r.sha256) throw failed(409, 'Export filename taken');
             } else if (['EPERM','ENOTSUP','EOPNOTSUPP','ENOSYS'].includes(err.code)) {
               // SMB shares may disallow hard links. The top-level export marker blocks scans.
-              await copyFile(tmp, dest, constants.COPYFILE_EXCL);
-              if (when) await utimes(dest, when, when);
-              await syncPath(dest);
+              const output = await open(dest,'wx',0o600);
+              try {
+                created.set(dest, await output.stat());
+                await journal(dest, created.get(dest));
+                const input = await open(tmp,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+                try {
+                  if (!sameLocation(await input.stat(),own)) throw failed(409,'Export changed');
+                  await output.writeFile(input.createReadStream({autoClose:false}));
+                } finally { await input.close(); }
+                if (when) await output.utimes(when, when);
+                await output.sync();
+              } finally { await output.close(); }
               if (await digestFile(dest, r.bytes, root.dev) !== r.sha256) throw failed(409, 'Export changed');
             } else throw err;
           }
-        } finally { await unlink(tmp).catch(() => debugFallback('receipts.discardPublishDraft')); }
+        } finally { if (own) await removeOwn(tmp, own); }
       }
       await syncPath(dir, true);
       return names.map(name => [...folder, name].join('/'));
@@ -199,65 +261,84 @@ async function publish(resources, manifest, root, digestFile, reserveSpace) {
   throw failed(409, 'No free export name');
 }
 
-export async function createReceiptStore({primary, manifestsRoot, exportRoot, digestFile, reserveSpace, syntheticOnly, targetLabel}) {
+export async function createReceiptStore({primary, primaryIdentity, manifestsRoot, exportRoot, digestFile, reserveSpace, syntheticOnly, targetLabel, isAuthorized, shutdown}) {
   const serverId = await stableId(primary);
   const targetId = digest([serverId, targetLabel ?? '', exportRoot?.dir, exportRoot?.ino]);
   const queue = exportRoot && await directory(exportRoot.dir, '.lumina-transfer', exportRoot.dev);
   const replies = queue && await directory(queue, 'acks', exportRoot.dev);
+  const storage = new Map();
+  for (const dir of [primary,manifestsRoot,queue,replies].filter(Boolean)) storage.set(dir,await lstat(dir));
+  if (primaryIdentity) storage.set(primary,primaryIdentity);
+  if (exportRoot) storage.set(exportRoot.dir,exportRoot);
+  async function assertMounted() {
+    await Promise.all([...storage].map(async ([dir, expected]) => {
+      const info = await lstat(dir).catch(() => null);
+      if (!info?.isDirectory() || !sameLocation(info,expected) || await realpath(dir) !== dir) {
+        throw failed(503, 'Storage changed');
+      }
+    }));
+  }
   let lastSetup = 0;
   async function publishSetup(setup) {
     // Diagnostic only. No credentials, paths or device IDs. Never read by proof/cleanup code.
     if (!queue || Date.now() - lastSetup < 5000) return;
-    const info = await lstat(queue);
-    if (!info.isDirectory() || info.dev !== exportRoot.dev || await realpath(queue) !== queue) return;
+    await assertMounted();
     const at = Date.now();
-    await atomicJSON(queue, 'receiver-status.json', {at, targetLabel:setup.targetBound ? targetLabel : null, ...setup});
+    const status = signTransfer('setup',{at, targetLabel:setup.targetBound ? targetLabel : null, ...setup});
+    await atomicJSON(queue, 'receiver-status.json', status, assertMounted);
     lastSetup = at;
   }
   const read = receiptId => loadJSON(join(manifestsRoot, receiptId + '.json'));
 
   async function status(manifest) {
     if (!queue) return 'disabled';
-    const reply = await loadJSON(join(replies, manifest.requestFile));
-    if (reply?.requestId === manifest.requestId && reply.receiptId === manifest.receiptId &&
-      ['imported','duplicate','failed'].includes(reply.ingestStatus)) return reply.ingestStatus;
+    try {
+      await assertMounted();
+      const reply = await loadJSON(join(replies, manifest.requestFile));
+      if (validTransfer('ack',reply) && reply.requestId === manifest.requestId && reply.receiptId === manifest.receiptId &&
+          reply.targetLabel === manifest.targetLabel && ['imported','duplicate','failed'].includes(reply.ingestStatus)) {
+        await assertMounted();
+        return reply.ingestStatus;
+      }
+    } catch { debugFallback('receipts.invalidAck'); }
     return 'pending';
   }
-  // Historical ACKs confirm handoff, not current catalog membership. Ask the
-  // main service for a fresh, nonce-bound reply through the existing inbox.
-  async function catalogProof(groups) {
-    if (!queue || !/^[a-f0-9]{64}$/.test(targetLabel ?? '')) return groups.map(() => false);
+  // Proofs and receipt retries share a nonce-bound, authenticated round trip.
+  // Only the byte-verifying mode can produce a catalogVerified verdict.
+  async function queryCatalog(query, timeout, signal = shutdown) {
+    if (signal?.aborted || !queue || !/^[a-f0-9]{64}$/.test(targetLabel ?? '')) return null;
     const requestId = randomUUID();
-    const total = groups.flat().reduce((sum, part) => sum + part.bytes, 0);
-    const timeout = Math.min(120_000, Math.max(8_000, Math.ceil(total / (4 * 1024 ** 2) * 1000) + 6_000));
-    const payload = {requestId, targetLabel, expiresAt:Date.now() + timeout, groups};
+    const payload = signTransfer('proof',{requestId, targetLabel, expiresAt:Date.now() + timeout, ...query});
     const requestDigest = digest(payload);
     const name = 'proof-' + requestId + '.json';
     const file = join(queue, name);
-    const rejected = () => groups.map(() => false);
     let ownRequest;
     try {
-      const info = await lstat(queue);
-      if (!info.isDirectory() || info.dev !== exportRoot.dev || await realpath(queue) !== queue) return rejected();
-      await atomicJSON(queue, name, payload);
-      ownRequest = await lstat(file);
-      while (Date.now() < payload.expiresAt) {
-        // A response replaces the contents of the original request inode; a
-        // reader may briefly see partial JSON. Never accept a stale response.
-        const reply = await loadJSON(file).catch(() => null);
-        if (Date.now() < payload.expiresAt && reply?.requestId === requestId && reply.requestDigest === requestDigest &&
-            Array.isArray(reply.catalogVerified) && reply.catalogVerified.length === groups.length &&
-            reply.catalogVerified.every(x => typeof x === 'boolean')) return reply.catalogVerified;
-        await new Promise(resolve => setTimeout(resolve, 100));
+      await assertMounted();
+      ownRequest = await atomicJSON(queue, name, payload, assertMounted);
+      let delay = 100;
+      while (!signal?.aborted && Date.now() < payload.expiresAt) {
+        // The server updates this exact inode in place. Ignore partial JSON.
+        const reply = await loadJSON(file,ownRequest).catch(() => null);
+        if (reply?.requestId === requestId && reply.requestDigest === requestDigest &&
+            validTransfer('proof-reply',reply)) {
+          await assertMounted();
+          if (!signal?.aborted && Date.now() < payload.expiresAt) return reply;
+        }
+        await sleep(delay, undefined, {signal});
+        delay = Math.min(1000, delay + 50);
       }
-      return rejected();
-    } catch { return rejected(); }
-    finally {
-      const current = ownRequest && await lstat(file).catch(() => null);
-      if (current?.isFile() && current.ino === ownRequest.ino && current.dev === ownRequest.dev) {
-        await unlink(file).catch(() => debugFallback('receipts.discardProofRequest'));
-      }
-    }
+      return null;
+    } catch { return null; }
+    finally { if (ownRequest) await removeOwn(file, ownRequest); }
+  }
+  async function catalogProof(groups, signal) {
+    const total = groups.flat().reduce((sum, part) => sum + part.bytes, 0);
+    const timeout = Math.min(MAX_PROOF_MS, Math.max(8_000, Math.ceil(total / (4 * 1024 ** 2) * 1000) + 6_000));
+    const reply = await queryCatalog({groups}, timeout, signal && shutdown ? AbortSignal.any([signal,shutdown]) : signal);
+    const verified = reply?.catalogVerified;
+    return Array.isArray(verified) && verified.length === groups.length && verified.every(x => typeof x === 'boolean')
+      ? verified : groups.map(() => false);
   }
   async function summary(manifest) {
     return {
@@ -266,7 +347,64 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
     };
   }
 
+  // Called under the exclusive staging lease. A crash may have left a visible
+  // still without its movie, or a partially written SMB file. Preserve those
+  // bytes outside the scan tree until the phone retries from the originals.
+  async function recoverMarker(marker, info, requestId) {
+    await assertMounted();
+    const entry = await loadJSON(marker,info).catch(err => {
+      if (!(err instanceof SyntaxError)) throw err; // No export before marker fsync.
+    });
+    if (entry?.serverId === serverId && /^[a-f0-9]{64}$/.test(entry.receiptId)) {
+      const name = entry.receiptId + '-' + requestId + '.json';
+      const file = join(queue,name);
+      const st = await lstat(file).catch(err => { if (err.code !== 'ENOENT') throw err; });
+      // Older markers did not reserve a queue slot before linking files. A
+      // missing request therefore cannot prove there was nothing to publish.
+      if (!st && entry.journaled !== true) {
+        throw failed(503,'Missing interrupted delivery record. Inspect the export directory before retrying');
+      }
+      const draft = st && await loadJSON(file,st);
+      if (draft && validTransfer('publication',draft)) {
+        if (draft.serverId !== serverId || draft.targetId !== targetId || draft.requestFile !== name) {
+          throw failed(503,'Restore the original export target to recover an interrupted delivery');
+        }
+        let quarantine;
+        for (const saved of draft.files) {
+          const dest = join(exportRoot.dir,saved.rel);
+          const current = await lstat(dest).catch(err => { if (err.code !== 'ENOENT') throw err; });
+          if (!current) continue;
+          if (!current.isFile() || !sameLocation(current,saved) || current.birthtimeMs !== saved.birthtimeMs ||
+              await realpath(dest) !== dest || relative(exportRoot.dir,dest) !== saved.rel) {
+            throw failed(503,'Interrupted delivery changed. Inspect the export directory before retrying');
+          }
+          await assertMounted();
+          if (!quarantine) {
+            quarantine = join(queue,'.recovered-' + randomUUID());
+            await mkdir(quarantine,{mode:0o700});
+            await syncPath(queue,true);
+          }
+          await rename(dest,join(quarantine,basename(dest)));
+          await syncPath(quarantine,true);
+          await syncPath(dirname(dest),true);
+        }
+        await removeOwn(file,st,true);
+        await syncPath(queue,true);
+      } else if (st && (!validTransfer('delivery',draft) || draft.requestId !== requestId ||
+          draft.receiptId !== entry.receiptId)) {
+        throw failed(503,'Cannot verify interrupted delivery. Check the inbox key and shared storage');
+      }
+    }
+    await removeOwn(marker,info,true);
+    await syncPath(exportRoot.dir,true);
+  }
+
   async function commit(body, sources, cleanupEligibleRoleSet, backupVerified, authorizedDevice) {
+    async function assertWritable() {
+      await assertMounted();
+      if (!isAuthorized(authorizedDevice)) throw failed(401, 'Pairing revoked');
+    }
+    await assertWritable();
     const paths = albumPaths(body);
     const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim().slice(0,128) : '';
     const deviceName = typeof body.deviceName === 'string' ? body.deviceName.trim().slice(0,120) : '';
@@ -275,16 +413,18 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
     const resources = sources.map(({sha256,bytes,role,filename}) => ({
       sha256,bytes,role,...(typeof filename === 'string' ? {filename:filename.slice(0,255)} : {}),
     }));
-    const receiptId = digest([targetId, deviceId, resources.map(r => r.role + ':' + r.sha256).sort()]);
-    const prev = await read(receiptId);
-    // Preserve the deterministic receipt on retries without publishing a metadata
-    // update for an asset whose original pairing is different or unknown.
-    if (prev) {
-      await syncPath(manifestsRoot, true);
-      if (authorizedDevice && prev.restoreOwner !== authorizedDevice) return summary(prev);
+    // Preserve an old receipt only for the pairing which originally earned it.
+    // A new pairing with the same phone label gets an independent receipt.
+    let receiptId = receiptIdentity(targetId, deviceId, resources);
+    let prev = await read(receiptId);
+    if (authorizedDevice && prev && prev.restoreOwner !== authorizedDevice) {
+      receiptId = receiptIdentity(targetId, deviceId, resources, authorizedDevice);
+      prev = await read(receiptId);
+      if (prev && prev.restoreOwner !== authorizedDevice) throw failed(403, 'Receipt owner mismatch');
     }
+    if (prev) await syncPath(manifestsRoot, true);
     const attrs = {
-      receiptId, targetId, deviceId, deviceName, albumPaths:paths, favorite:body.favorite === true,
+      receiptId, targetId, targetLabel, deviceId, deviceName, albumPaths:paths, favorite:body.favorite === true,
       filename:typeof body.filename === 'string' ? body.filename.slice(0,255) : null,
       albumName:typeof body.albumName === 'string' ? body.albumName.slice(0,120) : paths[0]?.split('/').at(-1) || null,
       createdAt, resources, cleanupEligibleRoleSet, syntheticOnly,
@@ -292,41 +432,94 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
     };
     const fingerprint = digest(attrs);
     const previousStatus = prev && await status(prev);
-    const settled = previousStatus === 'imported' || previousStatus === 'duplicate';
+    let settled = previousStatus === 'imported' || previousStatus === 'duplicate';
+    const metadataChanged = prev && (prev.favorite !== attrs.favorite || prev.albumName !== attrs.albumName ||
+      JSON.stringify(prev.albumPaths) !== JSON.stringify(paths));
+    if (settled && targetLabel && !metadataChanged) {
+      // A purge removes bindings. Only that positive signal permits re-export:
+      // a timeout, lock or trashed item must not silently recreate originals.
+      const motion = resources.find(r => r.role === 'live-video');
+      const keys = resources.filter(r => ['photo','video','live-photo','raw-photo','adjusted-photo','adjusted-video'].includes(r.role))
+        .map(r => r.role === 'live-photo' ? r.sha256 + ':' + motion?.sha256 : r.sha256);
+      const answer = await queryCatalog({receiptId, keys}, 8_000);
+      if (!['linked','purged'].includes(answer?.binding)) throw failed(503,'Gallery binding unavailable');
+      settled = answer.binding === 'linked';
+    }
+    const pending = previousStatus === 'pending' && await loadJSON(join(queue, prev.requestFile));
+    if (pending && (!validTransfer('delivery',pending) || pending.requestId !== prev.requestId ||
+        pending.receiptId !== receiptId || pending.targetLabel !== targetLabel)) throw failed(503,'Invalid pending delivery');
     if (prev?.fingerprint === fingerprint && previousStatus !== 'failed' &&
-        (settled || !queue || await loadJSON(join(queue, prev.requestFile)))) {
+        (settled || !queue || pending)) {
+      await assertWritable();
       return summary(prev);
     }
 
     const requestId = randomUUID();
     const requestFile = receiptId + '-' + requestId + '.json';
+    const createdFiles = new Map();
+    await assertWritable();
     const manifest = {...attrs, fingerprint, requestId, requestFile, committedAt:new Date().toISOString(), exportedPaths:[]};
-    const marker = exportRoot && join(exportRoot.dir, '.lumina-export-' + requestId);
-    if (marker) {
-      await writeFile(marker, receiptId, {flag:'wx',mode:0o600, flush:true});
-      await syncPath(exportRoot.dir, true);
+    const marker = exportRoot && join(exportRoot.dir, '.lumina-export-' + serverId + '-' + requestId);
+    let markerCreated;
+    const planned = new Map();
+    let draft;
+    // Reserve the actual queue filename before making any original visible.
+    // A publication record is deliberately not a valid delivery. Even if the
+    // scanner ignores a day-old marker, it must stop rather than import loose files.
+    async function journal(dest, {dev,ino,birthtimeMs}) {
+      const rel = relative(exportRoot.dir,dest);
+      planned.set(rel,{rel,dev,ino,birthtimeMs});
+      const record = signTransfer('publication',{serverId,targetId,requestFile,files:[...planned.values()]});
+      await atomicJSON(queue, requestFile, record, assertWritable, own => { draft = own; });
     }
     try {
+      if (marker) {
+        const handle = await open(marker,'wx',0o600);
+        try {
+          markerCreated = await handle.stat();
+          await handle.writeFile(JSON.stringify({serverId,receiptId,journaled:true}));
+          await handle.sync();
+        } finally { await handle.close(); }
+        await syncPath(exportRoot.dir, true);
+      }
       if (queue) {
         // Metadata-only updates target the already linked receipt. Never copy a
         // second original just because the asset joined a different album.
-        if (settled || (previousStatus === 'pending' && await loadJSON(join(queue, prev.requestFile)))) {
+        manifest.metadataOnly = settled || pending?.metadataOnly === true;
+        if (settled || pending) {
           const oldByKey = new Map(prev.resources.map((r,i) => [r.role + r.sha256, prev.exportedPaths[i]]));
           manifest.exportedPaths = resources.map(r => oldByKey.get(r.role + r.sha256));
         } else {
-          manifest.exportedPaths = await publish(sources, manifest, exportRoot, digestFile, reserveSpace);
+          manifest.exportedPaths = await publish(sources, manifest, exportRoot, digestFile, reserveSpace,
+            serverId, createdFiles, assertWritable, journal);
         }
-        await atomicJSON(queue, requestFile, manifest);
+        await assertWritable();
+        const signed = signTransfer('delivery',manifest);
+        if (Buffer.byteLength(JSON.stringify(signed)) > 256 * 1024) throw failed(400,'Delivery metadata too large');
+        await atomicJSON(queue, requestFile, signed, assertWritable, () => {
+          createdFiles.clear(); // A visible request now owns the exported set.
+          draft = undefined;
+        });
       }
       // The authenticated pairing (never a client-provided device label) owns read-back.
       // Keep this identifier out of the export queue. A retry or metadata change cannot
       // transfer a previous receipt to a different device, including legacy receipts.
       const restoreOwner = prev ? prev.restoreOwner ?? null : authorizedDevice ?? null;
-      await atomicJSON(manifestsRoot, receiptId + '.json', {...manifest, restoreOwner});
+      await assertWritable();
+      await atomicJSON(manifestsRoot, receiptId + '.json', {...manifest, restoreOwner}, assertWritable);
       return summary(manifest);
     } finally {
-      if (marker) {
-        await unlink(marker);
+      // Keep the scan barrier until every newly linked file is rolled back.
+      for (const [file, own] of createdFiles) {
+        await removeOwn(file, own, true);
+        await syncPath(dirname(file),true);
+      }
+      if (draft) {
+        await removeOwn(join(queue,requestFile),draft,true);
+        await syncPath(queue,true);
+      }
+      if (markerCreated) {
+        await removeOwn(marker, markerCreated, true);
         await syncPath(exportRoot.dir, true);
       }
     }
@@ -335,25 +528,26 @@ export async function createReceiptStore({primary, manifestsRoot, exportRoot, di
   // Serialize only publication, not hashing or data transfers. This makes two
   // concurrent commits select distinct stems and collapse retries atomically.
   let publishing = Promise.resolve();
-  async function get(receiptId) {
+  async function get(receiptId, master, device) {
     const manifest = await read(receiptId);
-    return manifest?.targetId === targetId ? summary(manifest) : null;
+    return manifest?.targetId === targetId && manifest.receiptId === receiptId &&
+      (master || (device && manifest.restoreOwner === device)) ? summary(manifest) : null;
   }
-  async function getBatch(ids) {
+  async function getBatch(ids, master, device) {
     const unique = [...new Set(ids)];
     const out = Object.create(null);
     let next = 0;
     const worker = async () => {
       while (next < unique.length) {
         const id = unique[next++];
-        out[id] = await get(id);
+        out[id] = await get(id, master, device);
       }
     };
     await Promise.all(Array.from({length: Math.min(unique.length, 8)}, worker));
     return out;
   }
   return {
-    serverId, targetId, publishSetup,
+    serverId, targetId, publishSetup, recoverMarker,
     get,
     getBatch,
     catalogProof,

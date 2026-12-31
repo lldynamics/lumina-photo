@@ -54,7 +54,7 @@ function galleryUrl(raw: unknown): URL | null {
 // embedding secrets in a container definition or a release directory.
 function configuredReceiver() {
   const { LUMINA_DATA_DIR, LUMINA_TRANSFER_ENDPOINT, LUMINA_TRANSFER_PAIRING_KEY } = process.env;
-  if (LUMINA_TRANSFER_ENDPOINT !== undefined || LUMINA_TRANSFER_PAIRING_KEY !== undefined) {
+  if (LUMINA_TRANSFER_PAIRING_KEY !== undefined) {
     const endpoint = validateTransferEndpoint(LUMINA_TRANSFER_ENDPOINT);
     const key = LUMINA_TRANSFER_PAIRING_KEY ?? '';
     return endpoint && TOKEN_ASCII_RE.test(key) ? { endpoint, key } : null;
@@ -69,6 +69,9 @@ function configuredReceiver() {
           (info.mode & 0o077) !== 0 || info.size > 4096) return null;
       const config = JSON.parse(fs.readFileSync(fd, 'utf8'));
       const endpoint = validateTransferEndpoint(config.endpoint);
+      // Autostart can persist a public endpoint but never the pairing secret.
+      // Keep the private file authoritative and reject a different destination.
+      if (LUMINA_TRANSFER_ENDPOINT !== undefined && endpoint !== validateTransferEndpoint(LUMINA_TRANSFER_ENDPOINT)) return null;
       const key: unknown = config.key;
       return endpoint && typeof key === 'string' && TOKEN_ASCII_RE.test(key) ? { endpoint, key } : null;
     } finally {
@@ -104,7 +107,7 @@ export function registerIngestRoutes(
     }
     const model = req.body.model;
     if (model !== 'iPhone' && model !== 'iPad') return reply.code(400).send({ error: '未知设备类型' });
-    const identity = ['lb1', crypto.randomBytes(16).toString('hex'), model].join('.');
+    const identity = ['lb2', crypto.randomBytes(16).toString('hex'), model, Date.now()].join('.');
     const signature = crypto.createHmac('sha256', service.key).update(identity).digest('hex');
     return { endpoint: service.endpoint, token: identity + '.' + signature };
   });

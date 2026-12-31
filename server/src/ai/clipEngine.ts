@@ -25,7 +25,7 @@ export interface SemanticEmbeddingEngine {
   prefetch?(onProgress?: DownloadProgressCallback, signal?: AbortSignal): Promise<void>;
   cancelLoads?(): void;
   clearCache?(): Promise<void>;
-  embedImage(imagePath: string, onProgress?: DownloadProgressCallback): Promise<Float32Array>;
+  embedImage(imagePath: string, onProgress?: DownloadProgressCallback, signal?: AbortSignal): Promise<Float32Array>;
   embedText(query: string, onProgress?: DownloadProgressCallback, options?: { allowLoad?: boolean }): Promise<Float32Array>;
   dispose(): Promise<void>;
 }
@@ -137,13 +137,26 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     });
   }
 
-  private runExclusive<T>(channel: 'vision' | 'text', fn: () => Promise<T>): Promise<T> {
+  private runExclusive<T>(channel: 'vision' | 'text', fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
     const prev = channel === 'vision' ? this.visionChain : this.textChain;
-    const next = prev.then(fn, fn);
+    // A queued gallery task may be behind an unrelated manual download.
+    // Release its caller promptly, but leave the shared channel serialized.
+    let cancelQueued: (() => void) | undefined;
+    const next = prev.then(() => {
+      if (cancelQueued) signal?.removeEventListener('abort', cancelQueued);
+      signal?.throwIfAborted();
+      return fn();
+    });
     const settled = next.then(() => undefined, () => undefined);
     if (channel === 'vision') this.visionChain = settled;
     else this.textChain = settled;
-    return next;
+    if (!signal) return next;
+    return new Promise<T>((resolve, reject) => {
+      cancelQueued = () => reject(signal.reason);
+      signal.addEventListener('abort', cancelQueued, { once: true });
+      next.then(resolve, reject);
+    });
   }
 
   private runExclusiveAll<T>(fn: () => Promise<T>): Promise<T> {
@@ -274,9 +287,10 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
     return l2Normalize(tensor.data);
   }
 
-  async embedImage(imagePath: string, onProgress?: DownloadProgressCallback): Promise<Float32Array> {
+  async embedImage(imagePath: string, onProgress?: DownloadProgressCallback, signal?: AbortSignal): Promise<Float32Array> {
     return this.runExclusive('vision', async () => {
-      await this.ensureChannelLoaded('vision', onProgress);
+      await this.ensureChannelLoaded('vision', onProgress, false, signal);
+      signal?.throwIfAborted();
       const { data, info } = await sharp(imagePath)
         .rotate()
         .resize(224, 224, { fit: 'cover' })
@@ -285,10 +299,11 @@ export class Siglip2Engine implements SemanticEmbeddingEngine {
         .raw()
         .toBuffer({ resolveWithObject: true });
 
+      signal?.throwIfAborted();
       const RawImage = this.RawImageCtor!;
       const rawImg = new RawImage(new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength), info.width, info.height, 3);
       return this.infer(await this.processor!(rawImg), this.visionModel!);
-    });
+    }, signal);
   }
 
   async embedText(

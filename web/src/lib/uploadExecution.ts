@@ -126,25 +126,35 @@ export async function runPool<T>(
   items: readonly T[],
   concurrency: number,
   signal: AbortSignal,
-  fn: (item: T, index: number) => Promise<void>,
+  fn: (item: T, index: number, signal: AbortSignal) => Promise<void>,
 ): Promise<void> {
   if (items.length === 0) return;
+  signal.throwIfAborted();
+  const pool = new AbortController();
+  const abort = () => pool.abort(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
   let nextIdx = 0;
   let failed = false;
   let firstError: unknown;
   const worker = async () => {
     try {
       while (!failed) {
-        signal.throwIfAborted();
+        pool.signal.throwIfAborted();
         const idx = nextIdx++;
         if (idx >= items.length) break;
-        await fn(items[idx], idx);
+        await fn(items[idx], idx, pool.signal);
       }
     } catch (error) {
-      if (!failed) firstError = error;
+      if (failed) return;
+      firstError = error;
       failed = true;
+      pool.abort();
     }
   };
-  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
-  if (failed) throw firstError;
+  try {
+    await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+    if (failed) throw firstError;
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
 }

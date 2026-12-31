@@ -245,9 +245,9 @@ export function registerAiRoutes(
       if (mediaId === null || ai.getFaceMediaId(faceId) !== mediaId || !mediaAccessStillCurrent(req, mediaId)) {
         return reply.code(404).send({ error: '未找到人脸缩略图' });
       }
-      return reply.code(200).header('Content-Type', 'image/webp').header('Cache-Control', 'private, no-cache').send(buf);
+      return reply.code(200).header('Content-Type', 'image/webp').header('Cache-Control', 'private, no-store').send(buf);
     } catch (err) {
-      if (err instanceof FolderPrivacyUnavailableError || isSpaceError(err)) throw err;
+      if (err instanceof AiPermissionError || err instanceof FolderPrivacyUnavailableError || isSpaceError(err)) throw err;
       req.log.error({ err, faceId }, 'Face thumbnail generation failed');
       return reply.code(500).send({ error: '无法生成人脸缩略图' });
     }

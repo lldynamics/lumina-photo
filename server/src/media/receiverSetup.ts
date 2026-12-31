@@ -1,13 +1,13 @@
-import { createHash } from 'node:crypto';
+import { CLOCK_SKEW_MS, validTransfer } from '../../../mobile/nas/transferSigning.mjs';
 import { lstat, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { IngestWatcher, ReceiverSetup } from '../types.js';
 import { ImportSource } from './importSource.js';
-import { TRANSFER_QUEUE } from './transferIngest.js';
+import { TRANSFER_QUEUE, targetFor } from './transferIngest.js';
 
 type Target = Pick<IngestWatcher, 'id' | 'targetLibraryId' | 'targetFolderPath'>;
 export function receiverTarget(watcher: Target) {
-  return createHash('sha256').update(JSON.stringify([watcher.id, watcher.targetLibraryId, watcher.targetFolderPath])).digest('hex');
+  return targetFor(watcher.id, watcher.targetLibraryId, watcher.targetFolderPath);
 }
 
 // A recent status marker helps diagnose a shared mount. Never use it for a
@@ -31,11 +31,11 @@ export async function readReceiverSetup(watcher: Target & { sourcePath: string }
       const pin = await root.pin(file, info);
       try {
         const data = JSON.parse(await readFile(pin.path, 'utf8'));
-        if (!Number.isSafeInteger(data.at) || data.at <= 0 || data.at > 8.64e15 || data.exportReady !== true ||
+        if (!validTransfer('setup',data) || !Number.isSafeInteger(data.at) || data.at <= 0 || data.at > 8.64e15 || data.exportReady !== true ||
             typeof data.syntheticOnly !== 'boolean' || typeof data.backupMounted !== 'boolean' ||
             typeof data.primaryReady !== 'boolean') return empty;
         const age = Date.now() - data.at;
-        if (age > 120_000 || age < -5000) return { ...empty, state: 'stale' as const, observedAt: data.at };
+        if (age > 120_000 || age < -CLOCK_SKEW_MS) return { ...empty, state: 'stale' as const, observedAt: data.at };
         const state: ReceiverSetup['state'] = !data.targetLabel ? 'unbound'
           : data.targetLabel === receiverTarget(watcher) ? 'matched' : 'mismatch';
         return { state, observedAt: data.at, primaryReady: data.primaryReady, backupMounted: data.backupMounted, syntheticOnly: data.syntheticOnly };

@@ -1,3 +1,4 @@
+import { useSessionProofVersion } from '../../hooks/useSessionProofVersion';
 import { useConfirm } from '../shared/Confirmation';
 import { useEffect, useState } from 'react';
 import { ArrowLeft, ArrowRight, Check, Film, RefreshCw, Trophy, X } from 'lucide-react';
@@ -108,6 +109,7 @@ export function useConfirmDiscardCut(albumId: number) {
 export function FamilyPicks({album, dirty, setDirty}: {
   album: FamilyAlbum; dirty: boolean; setDirty: (changed: boolean) => void;
 }) {
+  useSessionProofVersion();
   const confirmDiscardCut = useConfirmDiscardCut(album.id);
   const {data, loading, error, reload} = useResource('picks/' + album.id, async signal => {
     const ballot = await family.picks(album.id, signal);

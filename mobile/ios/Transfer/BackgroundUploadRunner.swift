@@ -10,6 +10,7 @@ final class BackgroundUploadRunner: NSObject, URLSessionTaskDelegate, URLSession
     private struct PendingUpload {
         var continuation: CheckedContinuation<(Data, URLResponse), Error>
         let requestedURL: URL?
+        var redirected = false
         var buffer: Data
         var onProgress: (@Sendable (Int64, Int64) -> Void)?
     }
@@ -27,6 +28,7 @@ final class BackgroundUploadRunner: NSObject, URLSessionTaskDelegate, URLSession
     static let wifiIdentifier = "com.jinfang.luminatransfer.bg.wifi.v1"
     static let identifiers: Set<String> = [identifier, wifiIdentifier]
     private var pending: [TaskKey: PendingUpload] = [:]
+    private var redirects = UploadRedirectPolicy()
     private var finishHandlers: [String: [@Sendable () -> Void]] = [:]
     private var finishedEvents = Set<String>()
     private let sessionLock = NSLock()
@@ -87,7 +89,12 @@ final class BackgroundUploadRunner: NSObject, URLSessionTaskDelegate, URLSession
         for session in sessions {
             session.getAllTasks { [weak self] tasks in
                 guard let self else { return }
-                for task in tasks where task.taskDescription != self.launchID {
+                // A new task becomes visible to getAllTasks before its owner
+                // tag is assigned. Wait for creation and tagging to finish.
+                let stale = self.sessionLock.withLock {
+                    tasks.filter { $0.taskDescription != self.launchID }
+                }
+                for task in stale {
                     task.cancel()
                 }
             }
@@ -112,16 +119,17 @@ final class BackgroundUploadRunner: NSObject, URLSessionTaskDelegate, URLSession
         useBackground: Bool,
         onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws -> (Data, URLResponse) {
-        let session = sessionLock.withLock {
-            guard useBackground else { return fgSession }
-            return request.allowsCellularAccess ? bgCellularSession : bgWifiSession
+        let background = useBackground && lock.withLock { redirects.allowsBackground(request.url) }
+        let (session, task) = sessionLock.withLock {
+            let session = background ? (request.allowsCellularAccess ? bgCellularSession : bgWifiSession) : fgSession
+            let task = session.uploadTask(with: request, fromFile: fileURL)
+            task.taskDescription = launchID
+            return (session, task)
         }
-        let task = session.uploadTask(with: request, fromFile: fileURL)
-        task.taskDescription = launchID
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                guard !Task.isCancelled else {
+                guard !Task.isCancelled, task.state == .suspended else {
                     lock.unlock()
                     task.cancel()
                     continuation.resume(throwing: CancellationError())
@@ -167,15 +175,35 @@ final class BackgroundUploadRunner: NSObject, URLSessionTaskDelegate, URLSession
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        recordRedirect(session, task)
         completionHandler(nil)
+    }
+
+    // A redirect chain may return to the original URL. Metrics can expose
+    // the intermediate hops even if the system skipped the redirect delegate.
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        if metrics.redirectCount > 0 { recordRedirect(session, task) }
+    }
+
+    private func recordRedirect(_ session: URLSession, _ task: URLSessionTask) {
+        let key = TaskKey(session, task)
+        lock.withLock {
+            pending[key]?.redirected = true
+            redirects.recordRedirect(from: task.originalRequest?.url)
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
         let entry = pending.removeValue(forKey: TaskKey(session, task))
+        if let requested = entry?.requestedURL, let final = task.response?.url, final != requested {
+            redirects.recordRedirect(from: requested)
+        }
         lock.unlock()
         guard let entry else { return }
-        if let error {
+        if entry.redirected {
+            entry.continuation.resume(throwing: TransferError.wrongReceipt)
+        } else if let error {
             if (error as NSError).code == NSURLErrorCancelled {
                 entry.continuation.resume(throwing: CancellationError())
             } else {

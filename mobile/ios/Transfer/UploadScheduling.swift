@@ -90,13 +90,21 @@ extension TransferAutomation {
 @MainActor
 final class ChunkUploadActivity {
     private var identifier: UIBackgroundTaskIdentifier = .invalid
+    private var ended = false
+    private(set) var expired = false
 
     init(name: String, allowBackground: Bool = false, onExpire: (@MainActor () -> Void)? = nil) {
         guard allowBackground || UIApplication.shared.applicationState != .background else { return }
-        identifier = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+        // UIKit invokes expiry on the main actor. End synchronously before the
+        // callback can release the owner's last reference or start another task.
+        let grant = UIApplication.shared.beginBackgroundTask(withName: name) { [self] in
+            guard !ended else { return }
+            expired = true
+            end()
             onExpire?()
-            self?.end()
         }
+        if ended, grant != .invalid { UIApplication.shared.endBackgroundTask(grant) }
+        else { identifier = grant }
     }
 
     static func run(_ operation: @Sendable () async throws -> Void) async throws {
@@ -107,10 +115,28 @@ final class ChunkUploadActivity {
     }
 
     func end() {
+        ended = true
         guard identifier != .invalid else { return }
         let active = identifier
         identifier = .invalid
         UIApplication.shared.endBackgroundTask(active)
+    }
+}
+
+// Detached PhotoKit enumeration and SQLite transactions must observe a
+// suspension request. If a transaction already committed, return its result so
+// the coordinator can mirror that state before it observes cancellation.
+enum TransferPreparation {
+    static func perform<T: Sendable>(priority: TaskPriority = .utility,
+                                     _ operation: @escaping @Sendable () throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        let task = Task.detached(priority: priority) {
+            try Task.checkCancellation()
+            return try operation()
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: { task.cancel() }
     }
 }
 
@@ -283,6 +309,20 @@ extension UploadModel {
         for worker in workers.values { worker.cancel() }
     }
 
+    func discard(_ id: String) {
+        guard !preparingQueue, workers[id] == nil, let index = queue.position(of: id) else { return }
+        do {
+            try store.finish(id, endpoint: queueEndpoint, record: nil)
+            // Failed entries already contributed to progressDone.
+            if queue[index].state != .failed, activeBatchIDs.remove(id) != nil {
+                progressTotal = activeBatchIDs.count
+            }
+            queue.discard(at: index)
+            updateFailures()
+            if queue.isEmpty { paused = false }
+        } catch { message = error.localizedDescription }
+    }
+
     // An automatic item paused mid-batch can only return through a fresh
     // album and filter check. A manual item can still rejoin the current run.
     func canTogglePause(_ row: QueueEntry) -> Bool {
@@ -343,11 +383,11 @@ extension UploadModel {
         let requested = Set(pending.map(\.id))
         preparingQueue = true
         defer { preparingQueue = false }
-        let allowed = await Task.detached(priority: .utility) {
+        let allowed = try await TransferPreparation.perform {
             guard plan.endpoint == endpoint else { return Set<String>() }
             let current = TransferAutomation.automaticTargets(for: plan) { requested.contains($0) }
             return Set(current.map(\.id))
-        }.value
+        }
         try Task.checkCancellation()
         guard transferRules.automatic == plan else { throw TransferError.changedTarget }
         let rejected = pending.compactMap { row -> QueueEntry? in
@@ -358,9 +398,9 @@ extension UploadModel {
             return item
         }
         guard !rejected.isEmpty else { return [] }
-        try await Task.detached(priority: .utility) { [store] in
+        try await TransferPreparation.perform { [store] in
             try store.updatePayloads(rejected, endpoint: endpoint)
-        }.value
+        }
         for row in rejected {
             if let index = queue.position(of: row.id) { queue[index] = row }
         }
@@ -410,6 +450,7 @@ extension UploadModel {
         if keepScreenAwake { UIApplication.shared.isIdleTimerDisabled = true }
         defer {
             activeTask = nil
+            activeBatchIDs = []
             preparingQueue = false
             iCloudDownloadProgress = nil
             UIApplication.shared.isIdleTimerDisabled = previousIdle
@@ -450,7 +491,7 @@ extension UploadModel {
             preparingQueue = true
             message = "正在准备任务并整理相册层级…"
             let previous = queue
-            let batchTask = Task.detached(priority: .userInitiated) { [store] in
+            let rows = try await TransferPreparation.perform(priority: .userInitiated) { [store] in
                 let waiting = plan != nil || resume ? previous.entries(matching: .waiting).map(\.target) : []
                 // A plan can resume waiting rows and discover new IDs in the same pass.
                 // Paused and failed rows remain untouched, even if the scan finds them again.
@@ -460,6 +501,7 @@ extension UploadModel {
                 var active = [QueueEntry]()
                 var other = [QueueEntry]()
                 for (index, candidate) in expanded.enumerated() {
+                    try Task.checkCancellation()
                     var target = candidate
                     let old = previous.position(of: target.id).map { previous[$0] }
                     if let old {
@@ -480,17 +522,18 @@ extension UploadModel {
                 let selected = Set(active.map(\.id))
                 for entry in previous where !selected.contains(entry.id) { other.append(entry) }
                 let merged = active + other
+                try Task.checkCancellation()
                 try store.saveQueue(merged, endpoint: endpoint)
                 return (IndexedUploadQueue(merged), selected)
             }
-            let rows = try await batchTask.value
             queue = rows.0
-            var ids = rows.1
-            progressTotal = ids.count
+            activeBatchIDs = rows.1
+            var excluded = 0
+            progressTotal = activeBatchIDs.count
             preparingQueue = false
             updateFailures()
             try Task.checkCancellation()
-            guard !ids.isEmpty else {
+            guard !activeBatchIDs.isEmpty else {
                 message = "没有等待中的任务，请先恢复已单独暂停的项目，或重试失败项。"
                 return
             }
@@ -501,26 +544,27 @@ extension UploadModel {
             var verifiedNetwork = networkGeneration
             let scope = client.scope(for: status)
             guard generation == queueGeneration, scope.stable, expected == nil || expected == scope.key,
-                  queue.allSatisfy({ !ids.contains($0.id) || $0.scope == nil || $0.scope == scope.key }) else {
+                  queue.allSatisfy({ !activeBatchIDs.contains($0.id) || $0.scope == nil || $0.scope == scope.key }) else {
                 receiverFailed(TransferError.changedTarget, endpoint: endpoint, generation: generation)
                 throw TransferError.changedTarget
             }
             _ = try validateReceiver(client, status: status)
             receiverConnected(client, status: status, generation: generation)
             if resume || retry || beganOffline || verifiedNetwork != initialNetwork {
-                let rejected = try await recheckAutomaticRows(ids)
-                ids.subtract(rejected)
-                progressTotal = ids.count
-                guard !ids.isEmpty else {
+                let rejected = try await recheckAutomaticRows(activeBatchIDs)
+                activeBatchIDs.subtract(rejected)
+                excluded += rejected.count
+                progressTotal = activeBatchIDs.count
+                guard !activeBatchIDs.isEmpty else {
                     message = String(localized: "这些项目已不在当前自动备份范围内，任务已暂停。")
                     return
                 }
             }
             // Bind every selected job before the first write, including jobs that have not started yet.
-            if queue.contains(where: { ids.contains($0.id) && $0.scope == nil }) {
+            if queue.contains(where: { activeBatchIDs.contains($0.id) && $0.scope == nil }) {
                 preparingQueue = true
                 let pending = queue
-                queue = try await Task.detached { [store, ids] in
+                queue = try await TransferPreparation.perform { [store, ids = activeBatchIDs] in
                     var updated = [QueueEntry]()
                     let pinned = pending.map { item -> QueueEntry in
                         var item = item
@@ -532,7 +576,7 @@ extension UploadModel {
                     }
                     try store.updatePayloads(updated, endpoint: endpoint)
                     return IndexedUploadQueue(pinned)
-                }.value
+                }
                 preparingQueue = false
             }
             var writer = try client.boundForWriting(status)
@@ -555,9 +599,10 @@ extension UploadModel {
                             hub = VerificationHub(client: writer, enabled: fresh.verifyBatchSupported == true)
                             verifiedNetwork = networkGeneration
                             receiverConnected(client, status: fresh, generation: generation)
-                            let rejected = try await recheckAutomaticRows(ids)
-                            ids.subtract(rejected)
-                            progressTotal = ids.count
+                            let rejected = try await recheckAutomaticRows(activeBatchIDs)
+                            activeBatchIDs.subtract(rejected)
+                            excluded += rejected.count
+                            progressTotal = activeBatchIDs.count
                             if !wifiAvailable || verifiedNetwork != networkGeneration { continue }
                         } catch {
                             transientFailure = Self.isTemporary(error)
@@ -568,11 +613,11 @@ extension UploadModel {
                     }
                     let capacity = width
                     guard capacity > 0 else {
-                        if !workers.isEmpty || queue.nextWaiting(in: ids) != nil { pauseForHeat() }
+                        if !workers.isEmpty || queue.nextWaiting(in: activeBatchIDs) != nil { pauseForHeat() }
                         break
                     }
                     while workers.count < capacity && !Task.isCancelled && !paused,
-                          let index = queue.nextWaiting(in: ids) {
+                          let index = queue.nextWaiting(in: activeBatchIDs) {
                         var item = queue[index]
                         item.state = .active
                         do { try store.update(item, endpoint: endpoint) }
@@ -600,8 +645,7 @@ extension UploadModel {
             }
             workers = [:]
             cachedCount = scope.stable ? try store.count(scope: scope.key) : 0
-            let failed = queue.entries(matching: .failed).lazy.filter { ids.contains($0.id) }.count
-            let excluded = rows.1.count - ids.count
+            let failed = queue.entries(matching: .failed).lazy.filter { self.activeBatchIDs.contains($0.id) }.count
             let completed = !Task.isCancelled && !paused && progressDone == progressTotal && excluded == 0
             let log = TransferHistory(total: progressTotal, uploaded: uploadedItemCount,
                                       skipped: skippedRemoteCount + skippedCacheCount, failed: failed,

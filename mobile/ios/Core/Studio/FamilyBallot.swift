@@ -100,6 +100,7 @@ struct FamilyBallot: Decodable, Sendable {
         let mine: Bool
     }
     struct Vote: Encodable, Sendable { let poll: Int, mediaId: Int, selected: Bool }
+    struct Rebuild: Decodable, Sendable { let version: Int, stamp: String }
     struct Deadline: Encodable, Sendable { let closes: Int64, previous: Int64 }
     enum Kind: String, Codable, Identifiable, CaseIterable, Sendable {
         case trip, movie
@@ -114,6 +115,7 @@ struct FamilyBallot: Decodable, Sendable {
         var title: String
         var version = 0
         var ids: [Int]
+        var rebuildStamp: String?
         var seconds = 3
         var sound = "舒缓"
         var portrait = false
@@ -142,6 +144,7 @@ struct FamilyBallot: Decodable, Sendable {
     let items: [Item]
     let projects: [Project]
     let restricted: [Kind]
+    var rebuild: [String: Rebuild]?
 
     var votes: Int { items.reduce(0) { $0 + $1.count } }
     var ranked: [Item] { items.filter { $0.count > 0 }.sorted { $0.count > $1.count } }
@@ -154,7 +157,9 @@ struct FamilyBallot: Decodable, Sendable {
     func project(_ kind: Kind, album: String) -> Project {
         if let existing = projects.first(where: { $0.kind == kind }) { return existing }
         let selected = ranked.lazy.filter { kind == .trip || !$0.video }.prefix(kind.limit).map(\.id)
-        return Project(kind: kind, title: String((album + " · " + kind.title).prefix(60)), ids: Array(selected))
+        let prior = owner && edit && !restricted.contains(kind) ? rebuild?[kind.rawValue] : nil
+        return Project(kind: kind, title: String((album + " · " + kind.title).prefix(60)),
+                       version: prior?.version ?? 0, ids: Array(selected), rebuildStamp: prior?.stamp)
     }
 }
 

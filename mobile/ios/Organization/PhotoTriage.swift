@@ -14,6 +14,7 @@ struct PhotoTriageSheet: View {
     @State private var ratingBusy = false
     @State private var nasResult: String?
     @State private var removal: RemovalPlan?
+    @State private var removedHere = Set<String>()
     @State private var actions = GalleryActions()
     @State private var reviewMode = false
     @State private var excluded = Set<GalleryItem.ID>()
@@ -30,6 +31,11 @@ struct PhotoTriageSheet: View {
     @State private var scope: UUID?
     @State private var checking = true
     @State private var loaded = false
+    @State private var openedRelockID: UUID?
+    private var canSave: Bool {
+        loaded && openedRelockID == store.relockID && scope == store.visibleScope &&
+            store.api?.unlockCookie == nil && store.api?.session.isLocked != true
+    }
     @State private var progress = "正在读取挑片进度…"
     @State private var problem: String?
     @State private var saving: Task<Void, Never>?
@@ -90,12 +96,13 @@ struct PhotoTriageSheet: View {
     }
 
     private func checkpoint() {
-        guard scope == store.visibleScope, previous == nil, !deck.items.isEmpty else { return }
+        guard canSave, previous == nil, !deck.items.isEmpty else { return }
         started = true
         let current = position, items = deck.items, before = saving, account = scope, old = replacing
+        let access = store.api
         saving = Task {
             await before?.value
-            guard store.visibleScope == account else { return }
+            guard canSave, store.visibleScope == account, access?.matchesAccess(store.api) != false, !Task.isCancelled else { return }
             do {
                 try await PickShelf.shared.savePosition(current, items: items, scope: account, replacing: old)
                 problem = nil
@@ -112,7 +119,7 @@ struct PhotoTriageSheet: View {
         Task {
             await saving?.value
             do {
-                if discard { try await PickShelf.shared.discardPosition(scope, id: discardID) }
+                if discard && canSave { try await PickShelf.shared.discardPosition(scope, id: discardID) }
                 else if started && problem != nil { checking = false; return }
                 dismiss()
             } catch {
@@ -157,6 +164,7 @@ struct PhotoTriageSheet: View {
         draftID = UUID()
         rangeTitle = title
         deck = state.deck
+        removedHere.removeAll()
         excluded = state.excluded
         preferred = state.preferred
         batchSize = state.batchSize
@@ -178,6 +186,9 @@ struct PhotoTriageSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                if loaded && !canSave {
+                    Text("隐私文件夹解锁期间不保存或同步挑片进度。").font(.footnote).foregroundStyle(.secondary)
+                }
                 if let problem {
                     Text(problem).font(.footnote).foregroundStyle(.orange).padding(.horizontal)
                 }
@@ -195,7 +206,7 @@ struct PhotoTriageSheet: View {
                     } description: {
                         Text("可以返回照片墙调整筛选范围。")
                     } actions: {
-                        if store.api != nil && store.api?.session.role != "viewer" && !store.offline {
+                        if canSave && store.api != nil && store.api?.session.role != "viewer" && !store.offline {
                             Button("跨设备接续") { cloudOpen = true }.buttonStyle(.borderedProminent)
                         }
                     }
@@ -230,7 +241,7 @@ struct PhotoTriageSheet: View {
                 Button("复核结果（\(pendingCount) 项）") {
                     reviewMode = true
                 }
-                Button("保存进度并关闭") { leave() }
+                if canSave { Button("保存进度并关闭") { leave() } }
                 Button("放弃并关闭", role: .destructive) { leave(discard: true) }
                 Button("继续整理", role: .cancel) {}
             } message: {
@@ -243,7 +254,7 @@ struct PhotoTriageSheet: View {
                 Button("替换本机草稿", role: .destructive) { beginCurrent() }
             } message: { Text("本机会改为记录这 \(deck.items.count) 项。上次的进度和未应用的标记将被替换。") }
             .sheet(isPresented: $cloudOpen) {
-                if let api = store.api {
+                if canSave, let api = store.api {
                     TriageSyncSheet(api: api, deck: deck, position: previous == nil && !deck.items.isEmpty ? position : nil) { state, removed in
                         adopt(state, title: "从 NAS 接续", removed: removed)
                     }
@@ -258,7 +269,7 @@ struct PhotoTriageSheet: View {
                 Button("好") { nasResult = nil }
             } message: { Text(nasResult ?? "") }
             .sheet(item: $addToAlbumItem) { AlbumStudio(items: [$0]) }
-            .removalSheet($removal, onChange: {
+            .removalSheet($removal, onRemoved: { removedHere.formUnion($0) }, onChange: {
                 deck.finishTrashReview()
                 excluded.removeAll()
                 checkpoint()
@@ -270,20 +281,33 @@ struct PhotoTriageSheet: View {
                 guard !loaded else { return }
                 loaded = true
                 scope = store.visibleScope
-                do { previous = try await PickShelf.shared.position(scope) }
+                if store.api?.unlockCookie == nil { openedRelockID = store.relockID }
+                guard canSave else { checking = false; return }
+                do {
+                    let saved = try await PickShelf.shared.position(scope)
+                    if canSave { previous = saved }
+                }
                 catch { problem = error.localizedDescription }
                 checking = false
             }
             .onDisappear { resuming?.cancel() }
             .onChange(of: store.visibleScope) { dismiss() }
-            .onChange(of: store.api?.unlockCookie) { dismiss() }
+            .onChange(of: store.api?.unlockCookie) { resuming?.cancel(); saving?.cancel(); dismiss() }
+            .onChange(of: store.relockID) { resuming?.cancel(); saving?.cancel(); dismiss() }
             .onChange(of: store.status) { if deck.items.contains(where: { $0.local != nil }) { dismiss() } }
-            .onChange(of: store.localGeneration) {
-                if !checking && previous == nil && PickReference.lostAccess(to: deck.items, in: store.local) { dismiss() }
-            }
+            .onChange(of: store.localGeneration) { checkRemainingAccess() }
+            .onChange(of: removal?.id) { _, id in if id == nil { checkRemainingAccess() } }
             .sensoryFeedback(.impact(weight: .light), trigger: feedbackCount)
             .sensoryFeedback(.selection, trigger: crossedCommitThreshold)
         }
+    }
+
+    private func checkRemainingAccess() {
+        guard !checking, previous == nil else { return }
+        // PhotoKit notifies observers before removePhotos returns the result.
+        // Recheck the proposed IDs on dismissal, excluding only confirmed removals.
+        let excluded = removedHere.union(removal?.device.map(\.id) ?? [])
+        if PickReference.lostAccess(to: deck.items, in: store.local, excluding: excluded) { dismiss() }
     }
 
     private func continuePicking() {
@@ -306,9 +330,9 @@ struct PhotoTriageSheet: View {
                     }.pickerStyle(.inline)
                 }
                 Button("查看结果") { reviewMode = true; checkpoint() }
-                Button("保存进度并关闭") { leave(saveCurrent: true) }
+                if canSave { Button("保存进度并关闭") { leave(saveCurrent: true) } }
             }
-            if store.api != nil && store.api?.session.role != "viewer" {
+            if canSave && store.api != nil && store.api?.session.role != "viewer" {
                 Button("跨设备接续", systemImage: "arrow.triangle.2.circlepath") { cloudOpen = true }
                     .disabled(store.offline)
             }
@@ -400,6 +424,9 @@ struct PhotoTriageSheet: View {
                             .accessibilityActions {
                                 if deck.canUndo { Button("撤销上一步") { undo() } }
                             }
+                            // A missing thumbnail can leave just a small icon and the bottom gradient.
+                            // Keep the full visible card interactive while the image is unavailable.
+                            .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                             .offset(drag)
                             .rotationEffect(.degrees(Double(drag.width / 22)))
                             .gesture(
@@ -508,6 +535,7 @@ struct PhotoTriageSheet: View {
             .padding(14)
         }
         .frame(width: width, height: height)
+        .background(Color(uiColor: .secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .shadow(color: .black.opacity(0.18), radius: 12, y: 6)
     }

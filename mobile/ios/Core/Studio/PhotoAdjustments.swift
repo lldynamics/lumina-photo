@@ -254,7 +254,14 @@ struct Adjustments: Codable, Equatable, Sendable {
 
     static func key(_ item: GalleryItem, _ scope: UUID?, defaults: UserDefaults = .standard,
                     includeHistory: Bool = false) -> String {
-        EditHistory.resolve(keys(item, scope), defaults: defaults, includeHistory: includeHistory)
+        EditHistory.resolve(keys(item, scope), defaults: defaults, includeHistory: includeHistory,
+                            account: item.local == nil ? scope : nil)
+    }
+
+    static func lookupKeys(_ item: GalleryItem, _ scope: UUID?) -> [String] {
+        let legacy = keys(item, scope)
+        guard item.local == nil, let scope else { return legacy }
+        return EditHistory.scopedKeys(legacy, account: scope) + legacy
     }
 
     /// Fast read for scrolling grid tiles: avoids SHA-256 hashing and UserDefaults lookups
@@ -262,9 +269,9 @@ struct Adjustments: Codable, Equatable, Sendable {
     static func fastRead(_ item: GalleryItem, _ scope: UUID?, defaults: UserDefaults = .standard) -> Self? {
         if defaults === UserDefaults.standard {
             guard EditHistory.hasAnyStandardEdits() else { return nil }
-            let candidates = keys(item, scope)
+            let candidates = lookupKeys(item, scope)
             guard EditHistory.standardContainsAny(candidates) else { return nil }
-            let resolved = EditHistory.resolve(candidates, defaults: defaults, includeHistory: false)
+            let resolved = key(item, scope, defaults: defaults)
             guard let edit = stored(resolved, defaults: defaults), edit != Adjustments() else { return nil }
             return edit
         }

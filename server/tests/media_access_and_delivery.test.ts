@@ -18,6 +18,7 @@ import { privacyCaseFold } from '../src/db/privacyCaseFold.js';
 import { extractClientIp, getOrCreateHmacSecret } from '../src/services/cryptoAuth.js';
 import { openSseStream } from '../src/routes/routeUtils.js';
 import { ScanManager } from '../src/media/scanner.js';
+import { exiftool, extractMediaMetadata } from '../src/media/metadata.js';
 import { buildVideoTranscodeArgs, extractVideoPoster, FFMPEG_BIN, streamVideoRange } from '../src/media/videoPipeline.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
 import { decodeThumbBatchBinary, decodeTimelineSkeletonBinary, encodeTimelineSkeletonBinary } from '../src/timelineBinary.js';
@@ -210,6 +211,56 @@ test('SSE refuses already closed connections before acquiring a slot', () => {
     streams, owner: null, limitError: 'busy', sessionStillCurrent: () => true, heartbeatMs: 100, heartbeatPayload: '', onClose() {},
   }), null);
   assert.equal(streams.size, 0);
+});
+
+test('timestamp-only scans use UTC while explicit camera and filename dates survive a day boundary', async t => {
+  const mtime = new Date('2024-01-01T00:30:00Z');
+  const tags: Record<string, unknown> = { ImageWidth: 32, ImageHeight: 16 };
+  t.mock.method(exiftool, 'read', async () => tags);
+  const scan = (name: string) => extractMediaMetadata(name, 'jpg', 'photo', {mtime});
+  const bare = await scan('bare.jpg');
+  assert.equal(bare.timeSource, 'mtime');
+  assert.equal(bare.dayBucket, '2024-01-01');
+  for (const clock of ['000001', '235959']) {
+    const named = await scan('IMG_20240201_' + clock + '.jpg');
+    assert.equal(named.timeSource, 'filename');
+    assert.equal(named.dayBucket, '2024-02-01');
+  }
+  tags.DateTimeOriginal = '2023-12-31T16:30:00-08:00';
+  const camera = await scan('IMG_20240201_000001.jpg');
+  assert.equal(camera.timeSource, 'exif');
+  assert.equal(camera.takenAtTs, mtime.getTime());
+  assert.equal(camera.dayBucket, '2023-12-31');
+  assert.equal(camera.monthBucket, '2023-12');
+});
+
+test('manual dates use the editor time zone per instant without changing timestamps', async t => {
+  const { app, db } = await fixture(t);
+  const change = (takenAt: string, timeZone: unknown) =>
+    app.inject({ method:'PATCH', url:'/api/media/20001', payload:{takenAt,timeZone} });
+  const instant = '2025-12-31T16:01:00.000Z';
+  assert.equal((await change(instant, 'Asia/Shanghai')).statusCode, 200);
+  const read = () => db.prepare('SELECT taken_at,taken_at_ts,month_bucket,day_bucket FROM media ORDER BY id').all()
+    .map(row => [row.taken_at, row.taken_at_ts, row.month_bucket, row.day_bucket]);
+  assert.deepEqual(read(), [[instant, Date.parse(instant), '2026-01', '2026-01-01']]);
+  for (const zone of ['no/such-zone', null, 5, '']) assert.equal((await change(instant, zone)).statusCode, 400);
+  assert.equal((await change('0001-01-01T00:00:00Z', 'America/New_York')).statusCode, 400);
+  db.exec(`INSERT INTO media (id,library_id,rel_path,folder_path,filename,ext,media_type,mime_type,
+    file_size,mtime_ms,taken_at,taken_at_ts,month_bucket,day_bucket,created_at,updated_at)
+    VALUES (20002,1,'b.jpg','','b.jpg','jpg','photo','image/jpeg',10,1,'2026-01-02',1767312000000,'2026-01','2026-01-02','now','now')`);
+  const batch = (payload: object) => app.inject({ method:'POST', url:'/api/media/batch-date', payload:{
+    mediaIds:[20001,20002], timeZone:'America/Los_Angeles', ...payload,
+  }});
+  // Local 23:30 PST, then 00:30 PDT two calendar days later.
+  assert.equal((await batch({mode:'set',takenAt:'2025-03-09T07:30:00Z',incrementSeconds:86400})).statusCode, 200);
+  assert.deepEqual(read().map(r => r[3]), ['2025-03-08', '2025-03-10']);
+  assert.equal((await batch({mode:'offset',offsetMinutes:60})).statusCode, 200);
+  assert.deepEqual(read().map(r => [r[0], r[3]]), [
+    ['2025-03-09T08:30:00.000Z','2025-03-09'], ['2025-03-10T08:30:00.000Z','2025-03-10'],
+  ]);
+  const before = read();
+  assert.equal((await batch({mode:'offset',offsetMinutes:60,timeZone:'bad'})).statusCode, 400);
+  assert.deepEqual(read(), before);
 });
 
 test('manual dates keep valid four-digit local buckets and roll back an overflowing sequence', async t => {

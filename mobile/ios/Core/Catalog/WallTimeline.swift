@@ -20,7 +20,18 @@ struct CaptureEstimate: Codable, Sendable {
 
 enum WallDate {
     static let unknown = "0000-00-00"
-    static let calendar = Calendar(identifier: .gregorian)
+    static var calendar: Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .autoupdatingCurrent
+        return cal
+    }
+
+    // Capture uses the local calendar. The NAS groups mtime and ingestion timestamps by UTC day.
+    static func bucketCalendar(for order: WallOrder) -> Calendar {
+        var cal = calendar
+        if order != .capture { cal.timeZone = .gmt }
+        return cal
+    }
     static func key(_ date: Date, _ calendar: Calendar = calendar) -> String {
         guard date != .distantPast else { return unknown }
         let c = calendar.dateComponents([.year, .month, .day], from: date)
@@ -398,6 +409,7 @@ struct WallFeed: Sendable {
         feed.remoteIDs = previous?.remoteIDs ?? []
         var changed = [String:[Int]]()
         let cal = WallDate.calendar
+        let bucketCalendar = WallDate.bucketCalendar(for: order)
         var interval: DateInterval?, cached = ""
         for (i, item) in rows.enumerated() {
             if i.isMultiple(of: 256) && Task.isCancelled { return Self() }
@@ -411,8 +423,8 @@ struct WallFeed: Sendable {
             } else {
                 let time = time(item, order: order, phone: phone)
                 if interval.map({ time >= $0.start && time < $0.end }) != true {
-                    interval = cal.dateInterval(of: .day, for: time)
-                    cached = WallDate.key(time, cal)
+                    interval = bucketCalendar.dateInterval(of: .day, for: time)
+                    cached = WallDate.key(time, bucketCalendar)
                 }
                 key = cached
             }

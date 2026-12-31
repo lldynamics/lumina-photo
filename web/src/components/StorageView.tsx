@@ -1,3 +1,4 @@
+import { useSessionProofVersion } from '../hooks/useSessionProofVersion';
 import { useConfirm } from './shared/Confirmation';
 import React, { useEffect, useState } from 'react';
 import { CheckSquare, Film, HardDrive, PieChart, Trash2 } from 'lucide-react';
@@ -18,7 +19,7 @@ const TABS: ReadonlyArray<{ id: StorageTab; label: string }> = [
 
 export const StorageView: React.FC<{
   reloadToken: number;
-  onTrashIds: (ids: number[]) => Promise<void>;
+  onTrashIds: (ids: number[], shown: MediaItem[]) => Promise<void>;
   onOpenLightbox: (item: MediaItem, list: MediaItem[]) => void;
   onExportIds: (ids: number[] | null) => void;
   onTotalCountChange?: (total: number) => void;
@@ -27,6 +28,7 @@ export const StorageView: React.FC<{
   onNotify?: (msg: string) => void;
   onReloadRequest?: () => void;
 }> = ({ reloadToken, onTrashIds, onOpenLightbox, onExportIds, onTotalCountChange, readOnly = false, isAdmin = false, onNotify, onReloadRequest }) => {
+  useSessionProofVersion();
   const ask = useConfirm();
   const [tab, setTab] = useState<StorageTab>('videos');
   const [data, setData] = useState<StorageBreakdownResponse | null>(null);
@@ -42,7 +44,7 @@ export const StorageView: React.FC<{
   const runTrashIds = async (ids: number[]) => {
     if (ids.length === 0 || trashing) return;
     setTrashing(true);
-    try { await onTrashIds(ids); setSelectedIds(new Set()); }
+    try { await onTrashIds(ids, data?.largestItems ?? []); setSelectedIds(new Set()); }
     catch (err) { onNotify?.((err as Error).message || '移入回收站失败'); }
     finally { setTrashing(false); }
   };

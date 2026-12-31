@@ -132,11 +132,13 @@ export function LightboxVideo({
       if (key === 'j' || key === 'l') {
         const duration = durationMs / 1000 || video.duration;
         if (!Number.isFinite(duration) || duration <= 0) return;
+        const progressive = isTranscodingActive && !useHlsPlayback;
+        const offset = progressive ? transcodeStartSec : 0;
         const position = Math.max(
           0,
-          Math.min(duration - 1, transcodeStartSec + video.currentTime + (key === 'j' ? -10 : 10)),
+          Math.min(duration - 1, offset + video.currentTime + (key === 'j' ? -10 : 10)),
         );
-        if (isTranscodingActive) {
+        if (progressive) {
           seekDraft.current = Math.floor(position);
           commitSeek();
         } else video.currentTime = position;

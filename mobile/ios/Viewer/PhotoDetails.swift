@@ -252,14 +252,32 @@ struct PhotoDetails: View {
             }
         }
         .task(id: "\(item.id)-\(metaRefresh)") {
+            detail = Detail()
+            name = nil
+            bytes = nil
+            let access = store.api
+            @MainActor func stillCurrent() -> Bool {
+                guard !Task.isCancelled else { return false }
+                guard item.remote != nil else { return true }
+                guard let access, !access.session.isLocked else { return false }
+                return access.matchesAccess(store.api)
+            }
             if let remote = item.remote, let api = store.api, !store.offline {
-                do { detail = try await api.get("media/\(remote.id)") }
-                catch { await store.handle(error, scope: api.session.scope) }
+                do {
+                    let fresh: Detail = try await api.get("media/\(remote.id)")
+                    guard !Task.isCancelled, api.matchesAccess(store.api), !api.session.isLocked else { return }
+                    detail = fresh
+                } catch {
+                    guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
+                    await store.handle(error, scope: api.session.scope)
+                    guard api.matchesAccess(store.api) else { return }
+                }
             }
             if let remote = item.remote, !item.video, let api = store.api,
                let file = await OfflineFiles.shared.file(remote, session: api.session) {
                 let metadata = await Task.detached { CaptureInfo(CGImageSourceCreateWithURL(file as CFURL, nil)) }.value
-                if !Task.isCancelled { detail.update(metadata) }
+                guard !Task.isCancelled, api.matchesAccess(store.api), !api.session.isLocked else { return }
+                detail.update(metadata)
             }
             guard let local = item.local else { sizeHint = "未知"; return }
             let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
@@ -270,8 +288,10 @@ struct PhotoDetails: View {
             }
             detail.width = asset.pixelWidth
             detail.height = asset.pixelHeight
-            detail.gpsLat = asset.location?.coordinate.latitude
-            detail.gpsLng = asset.location?.coordinate.longitude
+            if let coordinates = asset.location?.coordinate, CLLocationCoordinate2DIsValid(coordinates) {
+                detail.gpsLat = coordinates.latitude
+                detail.gpsLng = coordinates.longitude
+            }
             guard let resource = PHAssetResource.assetResources(for: asset).first(where: { $0.type == (local.video ? .video : .photo) }) else {
                 sizeHint = "未知"; return
             }
@@ -294,6 +314,7 @@ struct PhotoDetails: View {
                         }
                     }
                 }
+                guard stillCurrent() else { return }
                 if let (fileBytes, capture) = urlMeta {
                     if bytes == nil, let fileBytes, fileBytes > 0 { bytes = fileBytes }
                     detail.update(capture)
@@ -313,7 +334,12 @@ struct PhotoDetails: View {
                             if case .cancelled = reason { Task { @MainActor in PhoneMedia.manager.cancelImageRequest(request) } }
                         }
                     }
-                    for await metadata in stream { bytes = Int64(metadata.0); detail.update(metadata.1); break }
+                    for await metadata in stream {
+                        guard stillCurrent() else { return }
+                        bytes = Int64(metadata.0)
+                        detail.update(metadata.1)
+                        break
+                    }
                 }
             } else if item.remote == nil {
                 let options = PHVideoRequestOptions()

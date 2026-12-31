@@ -24,7 +24,14 @@ export function assertPrivateWindowsDataDirectory(directory) {
     }
     $root = $env:LUMINA_PRIVATE_WINDOWS_DIRECTORY
     Assert-PrivateItem (Get-Item -LiteralPath $root -Force)
-    $entries = @('lumina.db','lumina.db-wal','lumina.db-shm','.admin_secret','.share_secret','.owner-access',
+    function Assert-PrivateBackups($directory) {
+      foreach ($child in (Get-ChildItem -LiteralPath $directory.FullName -Force)) {
+        Assert-PrivateItem $child
+        # Never descend through a junction, even in backups/db-snapshots.
+        if ($child.PSIsContainer) { Assert-PrivateBackups $child }
+      }
+    }
+    $entries = @('lumina.db','lumina.db-wal','lumina.db-shm','lumina.db-journal','.admin_secret','.share_secret','.owner-access',
       '.supervisor-lock.sqlite','.supervisor-lock.sqlite-journal','.supervisor-lock.sqlite-wal','.supervisor-lock.sqlite-shm',
       'tray-runtime.json','.process-lock.sqlite','.process-lock.sqlite-wal','.process-lock.sqlite-shm',
       '.process-lock.sqlite-journal','backups','tmp','logs','logs/server.log','logs/server.log.1','thumbs','thumbs/sm','thumbs/lg','thumbs/faces','thumbs/video-previews','ai-models')
@@ -33,9 +40,7 @@ export function assertPrivateWindowsDataDirectory(directory) {
       catch [System.Management.Automation.ItemNotFoundException] { continue }
       Assert-PrivateItem $item
       if ($relative -eq 'backups') {
-        foreach ($archive in (Get-ChildItem -LiteralPath $item.FullName -File -Force)) {
-          Assert-PrivateItem $archive
-        }
+        Assert-PrivateBackups $item
       }
     }
   `;

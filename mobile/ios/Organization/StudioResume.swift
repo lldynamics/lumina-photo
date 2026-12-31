@@ -92,8 +92,17 @@ struct StudioResume: View {
     private var items: [GalleryItem] { refs.compactMap { snapshot.assets[$0] ?? extra[$0] } }
     private var side: CGFloat { type.isAccessibilitySize ? 146 : 104 }
 
+    private func current(_ access: GalleryAPI?) -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard let access else { return store.api == nil }
+        return access.unlockCookie == nil && !access.session.isLocked && access.matchesAccess(store.api)
+    }
+
     @ViewBuilder var body: some View {
-        if module == .drafts {
+        if store.api?.unlockCookie != nil {
+            Text("请先锁定隐私文件夹，再打开最近项目或恢复草稿。")
+                .font(.footnote).foregroundStyle(.secondary)
+        } else if module == .drafts {
             drafts
             if snapshot.partial { Text(StudioFailure.unreadable.localizedDescription).font(.footnote).foregroundStyle(.orange) }
         } else if !items.isEmpty || refs.contains(where: { $0.remote != nil }) {
@@ -192,7 +201,7 @@ struct StudioResume: View {
                  (plan.project.deviceOnly ? "" : "需要联网核对 NAS 照片。") +
                  (plan.project.settings.sound == "自选音频" ? "请重新选择原配乐文件。" : ""))
         }
-        .onChange(of: store.visibleScope) { _, _ in
+        .onChange(of: store.api?.unlockEpoch) { _, _ in
             document = nil; saveDocument = false; exporting = nil; incoming = nil
             importing = false; removing = nil; movie = nil; issue = nil
         }
@@ -255,14 +264,15 @@ struct StudioResume: View {
     }
 
     private func exportPlan(_ item: MovieRecord) {
-        let session = store.api?.session
+        let access = store.api, session = access?.session
+        guard current(access) else { return }
         fileBusy = true
         issue = nil
         Task {
             defer { fileBusy = false }
             do {
                 let bytes = try await StudioArchive.shared.exportPlan(item, session: session)
-                guard session == store.api?.session else { return }
+                guard current(access) else { return }
                 document = StudioDocument(bytes)
                 saveDocument = true
             } catch { fileError(error) }
@@ -270,8 +280,8 @@ struct StudioResume: View {
     }
 
     private func readPlan(_ url: URL) {
-        let session = store.api?.session
-        guard importScope == session?.scope else { return }
+        let access = store.api, session = access?.session
+        guard current(access), importScope == session?.scope else { return }
         fileBusy = true
         issue = nil
         Task {
@@ -280,15 +290,15 @@ struct StudioResume: View {
                 let plan = try await Task.detached(priority: .userInitiated) {
                     try StudioPlan.read(url, session: session)
                 }.value
-                guard session == store.api?.session else { return }
+                guard current(access) else { return }
                 incoming = plan
             } catch { fileError(error) }
         }
     }
 
     private func restorePlan(_ plan: StudioPlan) {
-        let session = store.api?.session
-        guard importScope == session?.scope else { return }
+        let access = store.api, session = access?.session
+        guard current(access), importScope == session?.scope else { return }
         fileBusy = true
         issue = nil
         Task {
@@ -296,9 +306,9 @@ struct StudioResume: View {
             do {
                 let refs = plan.project.settings.slides
                 let assets = try await lookup(refs, required: refs, fresh: !plan.project.deviceOnly)
-                guard session == store.api?.session else { return }
+                guard current(access) else { return }
                 try await StudioArchive.shared.restorePlan(plan, assets: assets, session: session)
-                guard session == store.api?.session else { return }
+                guard current(access) else { return }
                 store.studioGeneration += 1
                 issue = "已恢复为新草稿，原有草稿和照片均已保留。"
             } catch { fileError(error) }
@@ -306,39 +316,44 @@ struct StudioResume: View {
     }
 
     private func lookup(_ options: [StudioReference], required: [StudioReference], fresh: Bool = false) async throws -> [StudioReference: GalleryItem] {
-        let scope = store.visibleScope
+        let scope = store.visibleScope, access = store.api
+        guard current(access) else { throw GalleryError.access }
         let generation = store.localGeneration
         if fresh && (store.offline || store.api == nil) { throw GalleryError.access }
         var assets = await StudioSnapshot.resolve(options, local: store.local, remote: fresh ? [] : store.remote,
                                                   saved: fresh ? [:] : store.savedOriginals, scope: scope)
         let missing = required.filter { assets[$0] == nil }.compactMap(\.remote)
-        if let api = store.api, scope == api.session.scope, !store.offline, !missing.isEmpty {
+        guard current(access) else { throw CancellationError() }
+        if let api = access, scope == api.session.scope, !store.offline, !missing.isEmpty {
             do {
                 var page = GalleryPage(ids: missing, filter: [:])
                 var photos = [RemotePhoto]()
                 while page.remaining > 0 {
                     try Task.checkCancellation()
                     photos += try await api.items(page)
+                    guard current(access) else { throw CancellationError() }
                     page.cursor += page.next.count
                 }
                 assets.merge(await StudioSnapshot.resolve(required, local: [], remote: photos, saved: [:], scope: scope)) { a, _ in a }
             } catch {
-                await store.handle(error, scope: api.session.scope)
+                if current(access) { await store.handle(error, scope: api.session.scope) }
                 throw error
             }
         }
-        guard generation == store.localGeneration && scope == store.visibleScope else { throw GalleryError.access }
+        guard current(access), generation == store.localGeneration && scope == store.visibleScope else { throw GalleryError.access }
         return assets
     }
 
     private func open(_ item: MovieRecord) {
-        let scope = store.visibleScope
+        let scope = store.visibleScope, access = store.api
+        guard current(access) else { return }
         opening = item.id
         issue = nil
         Task {
             defer { opening = nil }
             do {
                 let assets = try await lookup(item.choices + item.settings.slides, required: item.settings.slides)
+                guard current(access) else { return }
                 let (original, options) = try item.restore(assets)
                 var draft = original
                 var music: ShareBatch?
@@ -351,7 +366,7 @@ struct StudioResume: View {
                         }
                     } catch StudioFailure.audio { draft.trackID = nil }
                 }
-                guard scope == store.visibleScope, opening == item.id else { return }
+                guard current(access), scope == store.visibleScope, opening == item.id else { return }
                 let story = SmartStory(id: item.id.uuidString, title: item.title, subtitle: "本机草稿", items: options)
                 movie = RestoredMovie(story: story, draft: draft, music: music)
             } catch { issue = error.localizedDescription }

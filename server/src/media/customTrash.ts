@@ -86,7 +86,21 @@ export async function moveToCustomTrash(
           retained = true;
         }
       } else if (source.isDirectory()) {
-        await moveDirectoryAndRecord(src, dest, () => {});
+        // A cross-device folder transfer parks the source as another retained
+        // copy. Never do this to the backup being cleaned, including edits.
+        const backup =
+          /^\.lumina-retained-(?:folder|original)-/.test(path.basename(src)) ||
+          path.basename(path.dirname(src)) === '.lumina-originals';
+        await moveDirectoryAndRecord(
+          src,
+          dest,
+          () => {},
+          undefined,
+          async () => {
+            if (backup)
+              throw new Error('回收目录与留底不在同一卷，已保留原件。请配置同卷回收目录后重试');
+          },
+        );
       } else if (source.isSymbolicLink()) {
         await fs.symlink(await fs.readlink(src), dest);
         await fs.unlink(src);

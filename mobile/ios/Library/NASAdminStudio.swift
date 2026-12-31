@@ -5,6 +5,27 @@ import SwiftUI
 struct NASControlCenterView: View {
     @Environment(GalleryStore.self) private var store
 
+    private struct AccessKey: Hashable {
+        let scope: UUID?
+        let epoch: UUID?
+        let endpoint: URL?
+        let offline: Bool
+    }
+
+    var body: some View {
+        let api = store.api
+        // Discard the entire view state, including dialogs and rule drafts,
+        // before rendering another account or a different set of grants.
+        NASControlSession(source: api)
+            .id(AccessKey(scope: api?.session.scope, epoch: api?.unlockEpoch,
+                          endpoint: api?.session.effectiveOrigin, offline: store.offline))
+    }
+}
+
+private struct NASControlSession: View {
+    @Environment(GalleryStore.self) private var store
+    let source: GalleryAPI?
+
     @State private var systemInfo: NASSystemInfoSnapshot?
     @State private var libraries = [NASLibraryInfo]()
     @State private var aiStatus: NASAiStatus?
@@ -31,7 +52,11 @@ struct NASControlCenterView: View {
         var id: String { "\(libraryId)::\(folderPath)" }
     }
 
-    private var isAdmin: Bool { store.api?.session.isGlobalAdmin == true }
+    private var isAdmin: Bool { source?.session.isGlobalAdmin == true }
+    private var current: GalleryAPI? {
+        guard let source, source.matchesAccess(store.api), !store.offline, !Task.isCancelled else { return nil }
+        return source
+    }
     private var shouldPoll: Bool {
         (systemInfo?.scan.isActive == true) || (aiStatus?.anyRunning == true)
     }
@@ -75,7 +100,7 @@ struct NASControlCenterView: View {
             }
         }
         .refreshable { await reloadAll(refreshTools: false) }
-        .task(id: store.api?.session.scope) {
+        .task {
             await reloadAll(refreshTools: false)
         }
         .task(id: shouldPoll) {
@@ -93,6 +118,7 @@ struct NASControlCenterView: View {
                 title: target.folderPath.isEmpty ? "\(target.libraryName)（根目录）" : target.folderPath,
                 existingRule: target.existing
             ) { msg, updated in
+                guard current != nil else { return }
                 privacyRules = updated
                 toast = msg
             }
@@ -528,37 +554,34 @@ struct NASControlCenterView: View {
     }
 
     private func reloadAll(refreshTools: Bool) async {
-        guard let api = store.api, !store.offline else { return }
+        guard let api = current, !loading else { return }
         loading = true
         defer { loading = false }
-
-        async let infoTask: NASSystemInfoSnapshot? = try? api.fetchSystemInfo()
-        async let libsTask: [NASLibraryInfo]? = try? api.fetchLibraries()
-        async let aiTask: NASAiStatus? = try? api.fetchAiStatus()
-
-        let (info, libs, ai) = await (infoTask, libsTask, aiTask)
-        guard api.matchesAccess(store.api), !Task.isCancelled else { return }
-        systemInfo = info
-        if let libs { libraries = libs }
-        aiStatus = ai
+        await pollLiveProgress()
+        guard current != nil else { return }
+        guard isAdmin else {
+            diagnosticsRestricted = true
+            privacyRestricted = true
+            return
+        }
         do {
             let result = try await api.fetchDiagnostics(refresh: refreshTools)
-            guard api.matchesAccess(store.api) else { return }
+            guard current != nil else { return }
             diagnostics = result
             diagnosticsRestricted = false
         } catch {
-            guard api.matchesAccess(store.api) else { return }
+            guard current != nil else { return }
             if case GalleryError.access = error { diagnosticsRestricted = true; diagnostics = nil }
             else { await store.handle(error, scope: api.session.scope) }
         }
-        guard api.matchesAccess(store.api) else { return }
+        guard current != nil else { return }
         do {
             let rules = try await api.fetchFolderPrivacyRules()
-            guard api.matchesAccess(store.api) else { return }
+            guard current != nil else { return }
             privacyRules = rules
             privacyRestricted = false
         } catch {
-            guard api.matchesAccess(store.api) else { return }
+            guard current != nil else { return }
             privacyRestricted = true
             privacyRules = []
             if case GalleryError.access = error { return }
@@ -567,52 +590,77 @@ struct NASControlCenterView: View {
     }
 
     private func pollLiveProgress() async {
-        guard let api = store.api, !store.offline else { return }
-        if let info = try? await api.fetchSystemInfo() { systemInfo = info }
-        if let ai = try? await api.fetchAiStatus() { aiStatus = ai }
-        if let libs = try? await api.fetchLibraries() { libraries = libs }
+        guard let api = current else { return }
+        async let info = api.fetchSystemInfo()
+        async let ai = api.fetchAiStatus()
+        async let libs = api.fetchLibraries()
+        do {
+            let value = try await info
+            guard current != nil else { return }
+            systemInfo = value
+        } catch { await handle(error, polling: true) }
+        do {
+            let value = try await ai
+            guard current != nil else { return }
+            aiStatus = value
+        } catch { await handle(error, polling: true) }
+        do {
+            let value = try await libs
+            guard current != nil else { return }
+            libraries = value
+        } catch { await handle(error, polling: true) }
+    }
+
+    private func handle(_ error: Error, polling: Bool = false) async {
+        guard let api = current else { return }
+        if !polling { errorMsg = error.localizedDescription }
+        await store.handle(error, scope: api.session.scope)
     }
 
     private func triggerLibraryScan(_ lib: NASLibraryInfo, verify: Bool) async {
-        guard let api = store.api else { return }
+        guard let api = current, !api.session.isReadOnly, !verify || isAdmin, busyAction == nil else { return }
         busyAction = "scan-\(lib.id)"
         defer { busyAction = nil }
         do {
             try await api.scanLibrary(id: lib.id, verifyIndex: verify)
+            guard current != nil else { return }
             toast = verify ? "已启动「\(lib.name)」索引核验扫描" : "已启动「\(lib.name)」增量扫描"
             await pollLiveProgress()
         } catch {
-            errorMsg = error.localizedDescription
+            await handle(error)
         }
     }
 
     private func triggerScanAll() async {
-        guard let api = store.api else { return }
+        guard let api = current, !api.session.isReadOnly, busyAction == nil else { return }
         busyAction = "scan-all"
         defer { busyAction = nil }
         do {
             try await api.scanAllLibraries()
+            guard current != nil else { return }
             toast = "已启动全部图库扫描"
             await pollLiveProgress()
         } catch {
-            errorMsg = error.localizedDescription
+            await handle(error)
         }
     }
 
     private func runAiAction(start: Bool, task: NASAiTaskKey) async {
-        guard let api = store.api else { return }
+        guard let api = current, isAdmin, busyAction == nil else { return }
         busyAction = "ai-\(task.rawValue)"
         defer { busyAction = nil }
         do {
-            aiStatus = start ? try await api.startAiTask(task) : try await api.stopAiTask(task)
+            let status = start ? try await api.startAiTask(task) : try await api.stopAiTask(task)
+            guard current != nil else { return }
+            aiStatus = status
             toast = start ? "已启动 \(task.title)" : "已停止 \(task.title)"
         } catch {
-            errorMsg = error.localizedDescription
+            await handle(error)
         }
     }
 
     private func runClearCache() async {
-        guard let api = store.api else { return }
+        guard let api = current, isAdmin, busyAction == nil else { return }
         var targets = [NASClearCacheTarget]()
         if clearThumbsLg { targets.append(.thumbsLg) }
         if clearVideoPreviews { targets.append(.videoPreviews) }
@@ -621,10 +669,11 @@ struct NASControlCenterView: View {
         defer { busyAction = nil }
         do {
             let result = try await api.clearServerCache(targets: targets)
+            guard current != nil else { return }
             toast = "已清理 \(result.removedFiles) 个缓存文件，释放 \(formatByteSize(result.freedBytes))"
             await reloadAll(refreshTools: false)
         } catch {
-            errorMsg = error.localizedDescription
+            await handle(error)
         }
     }
 }

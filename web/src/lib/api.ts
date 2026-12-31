@@ -21,6 +21,7 @@ export class ApiHttpError extends Error {
   authRequired: boolean;
   folderLocked: boolean;
   partialResult?: ImportResult;
+  restoreIssues?: BatchActionResult['restoreIssues'];
   constructor(message: string, status: number, authRequired = false, folderLocked = false) {
     super(message);
     this.status = status;
@@ -34,13 +35,25 @@ async function ensureResponseOk(res: Response): Promise<void> {
   let msg = `请求失败 (${res.status})`;
   let authRequired = false;
   let folderLocked = false;
+  let restoreIssues: BatchActionResult['restoreIssues'];
   try {
-    const data = (await res.json()) as { error?: string; authRequired?: boolean; folderLocked?: boolean };
+    const data = (await res.json()) as Partial<BatchActionResult> & {
+      error?: string; authRequired?: boolean; folderLocked?: boolean;
+    };
     if (data?.error) msg = data.error;
     if (data?.authRequired) authRequired = true;
     if (data?.folderLocked) folderLocked = true;
+    // A page with no restorable files has no stats. Keep its per-file
+    // receipt separate from ordinary version or permission conflicts.
+    if (res.status === 409 && !authRequired && !folderLocked && Array.isArray(data?.restoreIssues) &&
+        !data.ok && !data.trashUndo && (data.affected === undefined || data.affected === 0) &&
+        (data.restoredIds === undefined || (Array.isArray(data.restoredIds) && !data.restoredIds.length))) {
+      restoreIssues = data.restoreIssues;
+    }
   } catch { /* ignore non-json */ debugFallback('api.parseErrorResponse'); }
-  throw new ApiHttpError(msg, res.status, authRequired, folderLocked);
+  const error = new ApiHttpError(msg, res.status, authRequired, folderLocked);
+  if (restoreIssues) error.restoreIssues = restoreIssues;
+  throw error;
 }
 
 async function handleResponse<T>(res: Response): Promise<T> {
@@ -227,12 +240,17 @@ export const api = {
 
   splitLivePhoto: (id: number) => apiPost<{ media: MediaDetail; videoIndexed: boolean }>(`/api/media/${id}/split-live`),
   getMediaDetail: (id: number, signal?: AbortSignal) => apiGet<MediaDetail>(`/api/media/${id}`, signal),
-  updateMedia: (id: number, patch: MediaMetadataPatch) => apiPatch<MediaDetail>(`/api/media/${id}`, patch),
+  updateMedia: (id: number, patch: MediaMetadataPatch) => apiPatch<MediaDetail>(`/api/media/${id}`,
+    patch.takenAt === undefined ? patch : { ...patch, timeZone: patch.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone }),
   batchMedia: (req: BatchActionRequest) => apiPost<BatchActionResult>('/api/media/batch',
     req.action === 'restore' || req.action === 'trash' ? req : { requireAll: true, ...req }),
   trashChecked: (expected: ReviewedVersion[], keeper?: ReviewedVersion) =>
     apiPost<BatchActionResult>('/api/media/batch', {
       action: keeper ? 'trashCompared' : 'trashChecked', mediaIds: expected.map(item => item.id), expected, keeper,
+    }),
+  restoreChecked: (expected: ReviewedVersion[]) =>
+    apiPost<BatchActionResult>('/api/media/batch', {
+      action: 'restoreChecked', mediaIds: expected.map(item => item.id), expected,
     }),
   trashDuplicates: (mediaIds: number[], groups: DuplicateReview[]) =>
     apiPost<BatchActionResult>('/api/media/batch', { action:'trashDuplicates', mediaIds, groups }),
@@ -241,7 +259,10 @@ export const api = {
   previewBatchDate: (mediaIds: number[], signal?: AbortSignal) =>
     apiPost<{ expectedEditPages: string[]; sampleItem: MediaItem }>('/api/media/batch-date/preview', { mediaIds }, signal),
   batchDate: (req: BatchDateRequest & { expectedEditPages: string[] }) =>
-    apiPost<{ ok: boolean; affected: number }>('/api/media/batch-date', { ...req, requireAll: true }),
+    apiPost<{ ok: boolean; affected: number }>('/api/media/batch-date', {
+      ...req, requireAll: true,
+      timeZone: req.mode === 'keep' ? undefined : req.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+    }),
   rotateMedia: (id: number, angle: 90 | 180 | 270) => apiPost<RotateMediaResult>(`/api/media/${id}/rotate`, { angle }),
   transformMedia: (id: number, payload: PhotoTransformRequest) => apiPost<PhotoTransformResult>(`/api/media/${id}/transform`, payload),
   revertMediaOriginal: (id: number) => apiPost<{ ok: boolean; media: MediaDetail }>(`/api/media/${id}/revert-original`, {}),

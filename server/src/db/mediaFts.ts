@@ -1,8 +1,8 @@
 import { debugFallback } from '../services/logger.js';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { bumpSearchRevision } from './catalogRevisions.js';
-import { toNumber, withTransactionWhenReady } from './connection.js';
+import { isDatabaseBusy, toNumber, withTransactionWhenReady } from './connection.js';
 
 export const searchColumns = [
   'filename', 'folder_path', 'camera_model', 'lens_model', 'location_name', 'notes', 'tags_text',
@@ -162,27 +162,41 @@ function syncShortRows(db: DatabaseSync, ids: readonly number[]): void {
 }
 
 export async function backfillShortSearchIndex(db: DatabaseSync, signal?: AbortSignal, waitForSpace?: () => Promise<boolean>): Promise<void> {
+  let retryMs = 250;
   while (!signal?.aborted) {
     await setImmediate();
     if (signal?.aborted) return;
-    if (shortSearchReady(db)) return;
-    if (waitForSpace && !await waitForSpace()) return;
-    const done = await withTransactionWhenReady(db, () => {
-      if (signal?.aborted) return true;
-      const { cursor } = shortSearchState(db);
-      const read = db.prepare(`SELECT rowid, ${shortFields} FROM media_fts
-        ${cursor === null ? '' : 'WHERE rowid > ?'} ORDER BY rowid LIMIT ?`);
-      read.setReadBigInts(true);
-      const rows = cursor === null ? read.all(batchSize) : read.all(cursor, batchSize);
-      writeShortRows(db, rows);
-      const complete = rows.length < batchSize;
-      const last = rows.at(-1)?.rowid as bigint | undefined;
-      db.prepare('UPDATE media_fts_short_state SET cursor = ?, ready = ? WHERE id = 1')
-        .run(last ?? cursor, Number(complete));
-      return complete;
-    });
-    if (done) return;
+    try {
+      if (shortSearchReady(db)) return;
+      if (waitForSpace && !await waitForSpace()) return;
+      if (await backfillShortBatch(db, signal)) return;
+      retryMs = 250;
+    } catch (error) {
+      if (signal?.aborted) return;
+      if (!isDatabaseBusy(error)) throw error;
+      // A batch and its checkpoint commit together. Retry from that checkpoint
+      // even if the scanner held a write lock longer than the normal timeout.
+      await delay(retryMs, undefined, { signal }).catch(err => { if (!signal?.aborted) throw err; });
+      retryMs = Math.min(30_000, retryMs * 2);
+    }
   }
+}
+
+function backfillShortBatch(db: DatabaseSync, signal?: AbortSignal) {
+  return withTransactionWhenReady(db, () => {
+    if (signal?.aborted) return true;
+    const { cursor } = shortSearchState(db);
+    const read = db.prepare(`SELECT rowid, ${shortFields} FROM media_fts
+      ${cursor === null ? '' : 'WHERE rowid > ?'} ORDER BY rowid LIMIT ?`);
+    read.setReadBigInts(true);
+    const rows = cursor === null ? read.all(batchSize) : read.all(cursor, batchSize);
+    writeShortRows(db, rows);
+    const complete = rows.length < batchSize;
+    const last = rows.at(-1)?.rowid as bigint | undefined;
+    db.prepare('UPDATE media_fts_short_state SET cursor = ?, ready = ? WHERE id = 1')
+      .run(last ?? cursor, Number(complete));
+    return complete;
+  }, { signal });
 }
 
 export function syncMediaFtsBatch(db: DatabaseSync, mediaIds: number[]): void {

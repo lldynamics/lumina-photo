@@ -115,7 +115,7 @@ describe('High-Impact I/O, Media Pipeline & Off-Transaction AI Clustering', () =
         await fsPromises.writeFile(path.join(importDir, 'dup_1.jpg'), bufDup);
         await fsPromises.writeFile(path.join(importDir, 'dup_2.jpg'), bufDup);
 
-        const preview = await previewLocalImport(db, importDir, [tmp]);
+        const preview = await previewLocalImport(db, importDir, cfg);
         assert.equal(preview.totalFiles, 3);
         assert.equal(preview.newFilesCount, 2);
         assert.equal(preview.duplicateCount, 1);
@@ -383,7 +383,7 @@ describe('High-Impact I/O, Media Pipeline & Off-Transaction AI Clustering', () =
       await fsPromises.copyFile(photo1, external);
       await fsPromises.symlink(external, path.join(srcDir, 'link.jpg')).catch(() => {});
 
-      const preview = await previewLocalImport(db, srcDir, cfg.allowedRoots);
+      const preview = await previewLocalImport(db, srcDir, cfg);
       assert.equal(preview.totalFiles, 3);
       assert.equal(preview.newFilesCount, 2);
       assert.equal(preview.duplicateCount, 1);

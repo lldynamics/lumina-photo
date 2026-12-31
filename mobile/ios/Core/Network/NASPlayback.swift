@@ -18,6 +18,43 @@ enum PlaybackByteRange {
     }
 }
 
+// Capture the byte range on AVFoundation's delegate queue. Keep the request
+// retained until retirement, so ObjectIdentifier cannot be reused while a job
+// is still removing itself. Detached readers only call these queue-bound methods.
+final class PlaybackRequest: @unchecked Sendable {
+    private let request: AVAssetResourceLoadingRequest
+    private let queue: DispatchQueue
+    let offset: Int64, current: Int64, length: Int, toEnd: Bool
+
+    init(_ request: AVAssetResourceLoadingRequest, data: AVAssetResourceLoadingDataRequest, queue: DispatchQueue) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        self.request = request
+        self.queue = queue
+        offset = data.requestedOffset
+        current = data.currentOffset
+        length = data.requestedLength
+        toEnd = data.requestsAllDataToEndOfResource
+    }
+
+    func respond(_ bytes: Data) throws {
+        try queue.sync {
+            guard !Task.isCancelled, !request.isCancelled, !request.isFinished,
+                  let data = request.dataRequest else { throw CancellationError() }
+            data.respond(with: bytes)
+        }
+    }
+
+    func finish(_ error: Error?, retire: @escaping @Sendable () -> Bool) {
+        queue.async { [self] in
+            let active = retire()
+            guard !request.isCancelled, !request.isFinished else { return }
+            if !active || error is CancellationError { request.finishLoading(with: CocoaError(.userCancelled)) }
+            else if let error { request.finishLoading(with: error) }
+            else { request.finishLoading() }
+        }
+    }
+}
+
 enum MovieQuality: String, CaseIterable, Sendable {
     case original = "原画", fullHD = "1080p", hd = "720p", download = "下载播放"
     var transcoded: Bool { self == .fullHD || self == .hd }
@@ -47,6 +84,25 @@ enum HLSPlaylistRewriter {
         guard name.hasPrefix("seg-"), name.hasSuffix(".ts"), name.count == 12 else { return false }
         let digits = name.dropFirst(4).dropLast(3)
         return digits.count == 5 && digits.allSatisfy(\.isASCII) && digits.allSatisfy(\.isNumber)
+    }
+
+    // Only the VOD grammar emitted by buildHlsPlaylist is safe to hand to AVPlayer.
+    // Unknown directives can reference additional resources outside the proxy.
+    private static func validDirective(_ line: String) -> Bool {
+        switch line {
+        case "#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-MEDIA-SEQUENCE:0",
+             "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-ENDLIST":
+            return true
+        default:
+            if line.hasPrefix("#EXT-X-TARGETDURATION:") {
+                let value = line.dropFirst("#EXT-X-TARGETDURATION:".count)
+                return (1...10).contains(Int(value) ?? 0)
+            }
+            guard line.hasPrefix("#EXTINF:"), line.last == "," else { return false }
+            let value = line.dropFirst("#EXTINF:".count).dropLast()
+            return value.utf8.allSatisfy { $0 == 46 || (48...57).contains($0) }
+                && (Double(value) ?? 0) > 0
+        }
     }
 
     static func masterPlaylistRequest(api: GalleryAPI, photo: RemotePhoto) throws -> URLRequest {
@@ -134,6 +190,7 @@ enum HLSPlaylistRewriter {
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                guard trimmed.isEmpty || validDirective(trimmed) else { throw GalleryError.invalid }
                 rewritten.append(trimmed)
                 continue
             }
@@ -196,20 +253,26 @@ final class HLSLocalProxy: Sendable {
     deinit { stop() }
 
     func start() async throws -> URL {
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            do {
+                let url = try await startListening()
+                try Task.checkCancellation()
+                return url
+            } catch {
+                stop()
+                throw error
+            }
+        } onCancel: {
+            self.stop()
+        }
+    }
+
+    private func startListening() async throws -> URL {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         let listener = try NWListener(using: params)
-        let alreadyStopped = state.withLock { st -> Bool in
-            if st.stopped { return true }
-            st.listener = listener
-            return false
-        }
-        if alreadyStopped {
-            listener.cancel()
-            throw CancellationError()
-        }
-
         listener.newConnectionHandler = { [weak self] connection in
             self?.accept(connection)
         }
@@ -224,10 +287,10 @@ final class HLSLocalProxy: Sendable {
                 }
                 if shouldResume { continuation.resume(with: result) }
             }
-            listener.stateUpdateHandler = { [weak self] state in
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
                 switch state {
                 case .ready:
-                    if let p = listener.port?.rawValue, p > 0 {
+                    if let p = listener?.port?.rawValue, p > 0 {
                         resumeOnce(.success(p))
                     } else {
                         resumeOnce(.failure(GalleryError.invalid))
@@ -250,7 +313,17 @@ final class HLSLocalProxy: Sendable {
                     break
                 }
             }
-            listener.start(queue: queue)
+            // Install handlers and start before making the listener cancellable by stop().
+            let started = state.withLock { st -> Bool in
+                guard !st.stopped else { return false }
+                st.listener = listener
+                listener.start(queue: queue)
+                return true
+            }
+            if !started {
+                listener.cancel()
+                resumeOnce(.failure(CancellationError()))
+            }
         }
         guard let url = URL(string: "http://127.0.0.1:\(port)/hls/\(token)/index.m3u8") else {
             stop()
@@ -381,7 +454,7 @@ final class HLSLocalProxy: Sendable {
                         let rewritten = try HLSPlaylistRewriter.rewritePlaylist(
                             text, photoID: self.photo.id, quality: self.quality, relativeSegments: true
                         )
-                        self.state.withLock { $0.playlist = rewritten }
+                        self.state.withLock { if !$0.stopped { $0.playlist = rewritten } }
                         payload = rewritten
                     }
                 } else if HLSPlaylistRewriter.isValidSegmentName(leaf) {
@@ -418,7 +491,7 @@ final class HLSLocalProxy: Sendable {
             }
         }
         let cancelled = state.withLock { st -> Bool in
-            if st.stopped { return true }
+            guard !st.stopped, st.connections[id] === connection else { return true }
             st.tasks[id] = task
             return false
         }
@@ -543,11 +616,15 @@ struct MovieFragments {
 // while the consumer is writing or AVFoundation is opening a completed fragment.
 private final class MovieResponse: NSObject, URLSessionDataDelegate, Sendable {
     let api: GalleryAPI
+    private let progressiveMP4: Bool
     let pipe = AsyncThrowingStream<Data, Error>.makeStream()
     private let pending = OSAllocatedUnfairLock(initialState: 0)
     private let threshold = 1024 * 1024
 
-    init(api: GalleryAPI) { self.api = api }
+    init(api: GalleryAPI, progressiveMP4: Bool = true) {
+        self.api = api
+        self.progressiveMP4 = progressiveMP4
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
@@ -557,8 +634,8 @@ private final class MovieResponse: NSObject, URLSessionDataDelegate, Sendable {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
         do {
-            try api.check(response)
-            guard response.mimeType == "video/mp4" else { throw GalleryError.invalid }
+            if progressiveMP4 || (response as? HTTPURLResponse)?.statusCode != 206 { try api.check(response) }
+            guard !progressiveMP4 || response.mimeType == "video/mp4" else { throw GalleryError.invalid }
             completionHandler(.allow)
         } catch {
             pipe.continuation.finish(throwing: error)
@@ -587,6 +664,45 @@ private final class MovieResponse: NSObject, URLSessionDataDelegate, Sendable {
 }
 
 extension GalleryAPI {
+    // URLSession.download creates its own temporary file before the caller can
+    // set file protection. For unlocked media, protect even a partial download.
+    func downloadMedia(_ request: URLRequest, directory: URL,
+                       progress: ResourceProgress.Handler? = nil) async throws -> (URL, URLResponse) {
+        guard unlockCookie != nil else {
+            return try await GalleryTransport.shared.download(for: request, delegate: progress.map(ResourceProgress.init))
+        }
+        let file = directory.appending(path: ".private-" + UUID().uuidString)
+        try Data().write(to: file, options: [.withoutOverwriting, .completeFileProtection])
+        var complete = false
+        defer { if !complete { try? FileManager.default.removeItem(at: file) } }
+        let output = try FileHandle(forWritingTo: file)
+        defer { try? output.close() }
+        let response = MovieResponse(api: self, progressiveMP4: false)
+        let transport = URLSession(configuration: GalleryTransport.shared.configuration, delegate: response, delegateQueue: nil)
+        let task = transport.dataTask(with: request)
+        defer { transport.invalidateAndCancel() }
+        var total: Int64 = 0
+        var last: ContinuousClock.Instant?
+        task.resume()
+        for try await data in response.pipe.stream {
+            try Task.checkCancellation()
+            guard !session.isLocked else { throw GalleryError.expired }
+            try output.write(contentsOf: data)
+            response.consumed(data.count, task: task)
+            total += Int64(data.count)
+            if last.map({ $0.duration(to: .now) >= .milliseconds(100) }) ?? true {
+                progress?(total, task.countOfBytesExpectedToReceive)
+                last = .now
+            }
+        }
+        try Task.checkCancellation()
+        guard total > 0, let received = task.response else { throw GalleryError.invalid }
+        try output.close()
+        complete = true
+        progress?(total, total)
+        return (file, received)
+    }
+
     // A move to the background rotates the pending unlock nonce even if
     // there were no grants. Don't interrupt public picture-in-picture for
     // that alone. Any credential change or private grant still invalidates it.
@@ -600,7 +716,7 @@ extension GalleryAPI {
     func streamMovie(_ request: URLRequest, to url: URL,
                      progress: @MainActor @Sendable (Int64, Int64) -> Void,
                      playable: @MainActor @Sendable (Bool) async throws -> Void) async throws {
-        try Data().write(to: url, options: .withoutOverwriting)
+        try Data().write(to: url, options: unlockCookie == nil ? .withoutOverwriting : [.withoutOverwriting, .completeFileProtection])
         let output = try FileHandle(forWritingTo: url)
         defer { try? output.close() }
         let response = MovieResponse(api: self)

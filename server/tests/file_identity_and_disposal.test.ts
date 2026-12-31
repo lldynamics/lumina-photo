@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import fs, { writeFileSync } from 'node:fs';
 import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, realpath, rename, lstat, symlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +10,9 @@ import type { AiManager } from '../src/ai/aiManager.js';
 import { createConfig, ensureDataDirs } from '../src/config.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initSchema } from '../src/db/schema.js';
-import { syncMediaFts } from '../src/db/queries.js';
+import { getMediaItemsByIds, syncMediaFts } from '../src/db/queries.js';
+import { setRequestAuth } from '../src/routes/auth.js';
+import { registerFolderAlbumRoutes } from '../src/routes/folderAlbums.js';
 import { registerLibraryRoutes } from '../src/routes/libraries.js';
 import { cleanIngestDirectories, type AutoIngestManager } from '../src/media/autoIngest.js';
 import { computeQuickHash, fileIdentity, fileRevision } from '../src/media/hash.js';
@@ -21,8 +23,12 @@ import { retainedFileLookup, rootIdentity } from '../src/media/libraryRoots.js';
 import { assertRealPathInsideRoot, moveFilesToOsTrash } from '../src/media/osTrash.js';
 import { isCaseInsensitiveDirectory } from '../src/media/folderPrivacy.js';
 import { ImportSource } from '../src/media/importSource.js';
-import { executeLocalImport, previewLocalImport } from '../src/media/importer.js';
-import type { ScanManager } from '../src/media/scanner.js';
+import { assertNotOverlappingRegisteredLibraries, executeLocalImport, previewLocalImport } from '../src/media/importer.js';
+import { checkRegistration } from '../src/media/scan/registration.js';
+import { classifyFile } from '../src/media/formats.js';
+import { loadScanCatalog, findMissingMedia } from '../src/media/scan/catalog.js';
+import { reconcileMoves } from '../src/media/scan/relocations.js';
+import { ScanManager } from '../src/media/scanner.js';
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'lumina-v8-integrity-'));
@@ -54,6 +60,229 @@ async function fixture(t: TestContext) {
   } as unknown as ScanManager;
   return { root, lib, cfg, db, photo, data, inbox, trash, scanner, add };
 }
+
+test('volume root cannot be imported into a nested library', async t => {
+  const {db, lib} = await fixture(t);
+  assert.throws(() => assertNotOverlappingRegisteredLibraries(db, path.parse(lib).root), /重叠/);
+});
+
+test('numeric roots probe nested names on the same volume for case aliases', async t => {
+  const {lib} = await fixture(t);
+  const root = path.join(lib,'2024');
+  await mkdir(path.join(root,'家庭','Private'),{recursive:true});
+  const probe = t.mock.method(fs,'lstatSync');
+  const insensitive = isCaseInsensitiveDirectory(root);
+  assert.ok(probe.mock.calls.some(call => call.arguments[0] === path.join(root,'家庭','private')));
+  assert.equal(insensitive,fs.existsSync(path.join(root,'家庭','private')));
+});
+
+test('scan defers a moved still when its motion track became a symlink', async t => {
+  const {db,lib,photo,cfg} = await fixture(t);
+  db.exec(`UPDATE media SET live_photo_rel_path='a.mov', live_photo_size=1;
+    INSERT INTO live_fingerprints(media_id,motion_hash,mtime_ms,file_revision) VALUES(1,'motion',1,'before')`);
+  const moved = path.join(lib,'moved.jpg');
+  await rename(photo,moved);
+  await symlink(lib,path.join(lib,'alias'),'junction');
+  const catalog = loadScanCatalog(db,1);
+  const manager = new ScanManager(db,cfg);
+  try {
+    const scan = {db,cfg,libraryId:1,rootPath:lib,progress:manager.getState(),stillMounted:()=>true,
+      stopped:()=>false,mediaRemoved:()=>{}};
+    const incoming = [{existingId:null,file:{
+      absPath:moved,relPath:'moved.jpg',folderPath:'',filename:'moved.jpg',stemLower:'moved',
+      classified:classifyFile('moved.jpg')!,stat:await lstat(moved,{bigint:true}),
+      livePhotoRelPath:'alias/moved.mov',livePhotoSize:1,motionHash:'motion',motionRevision:'before',
+    }}];
+    const missing = findMissingMedia(scan,catalog,[],new Set(['moved.jpg']),incoming);
+    assert.equal(missing.missingById.size,1);
+    assert.deepEqual(await reconcileMoves(scan,incoming,missing,assert.fail),[]);
+    assert.equal(missing.missingById.size,0);
+    assert.equal(db.prepare('SELECT rel_path FROM media').get()?.rel_path,'a.jpg');
+  } finally { await manager.stopAll(); }
+});
+
+test('reconnect seeks use a partial index even when IDs are sparse', async t => {
+  const {db,lib,add} = await fixture(t);
+  for (let i=2;i<=50;i++) add(i < 49 ? i : i*10000,'missing-'+i+'.jpg');
+  const plan=db.prepare(`EXPLAIN QUERY PLAN SELECT id,rel_path,file_size,quick_hash FROM media
+    WHERE library_id=? AND (deleted_at IS NOT NULL)=? AND quick_hash IS NOT NULL AND missing_since IS NULL
+      AND id >= ? ORDER BY id LIMIT 1`).all(1,0,21);
+  assert.match(String(plan[0].detail),/SEARCH .*idx_media_reconnect/);
+  const identity = rootIdentity(lib)!;
+  db.exec("UPDATE libraries SET root_identity='old:0'");
+  let blocked = false;
+  await checkRegistration(db,1,lib,identity,'Lib',()=>{blocked=true;});
+  assert.equal(blocked,true);
+});
+
+for (const wrongDisk of [true,false]) test('sparse reconnect weighs the majority across a large ID gap, wrong disk: '+wrongDisk, async t => {
+  const {db,lib,add,data} = await fixture(t);
+  const identity = rootIdentity(lib)!;
+  db.prepare('UPDATE libraries SET root_identity=?').run('mount-old:'+identity.split(':')[1]);
+  // Other libraries received the IDs in the gap. The first 31 rows alone
+  // may neither establish the volume's identity nor veto the other 128.
+  const alternate = Buffer.from(data);
+  alternate[0] ^= 1;
+  await writeFile(path.join(lib,'alternate.jpg'),alternate);
+  const otherHash = await computeQuickHash(path.join(lib,'alternate.jpg'),alternate.length);
+  const setHash = db.prepare('UPDATE media SET quick_hash=? WHERE id=?');
+  for (let i=1; i<=159; i++) {
+    const id = i<=31 ? i : 100000+i;
+    const name = i===1 ? 'a.jpg' : i+'.jpg';
+    if (i!==1) add(id,name);
+    if (i%2===0) setHash.run(otherHash,id);
+    const matches = (i<=31) === wrongDisk;
+    await writeFile(path.join(lib,name), matches === (i%2===0) ? alternate : data);
+  }
+  let blocked = false;
+  const result = await checkRegistration(db,1,lib,identity,'Lib',()=>{blocked=true;});
+  assert.equal(blocked,wrongDisk);
+  assert.equal(result?.reconnect,wrongDisk ? undefined : true);
+});
+
+test('reconnect samples exact row positions across index pages and rejects a changing catalog', async t => {
+  const {db,lib} = await fixture(t);
+  const identity = rootIdentity(lib)!;
+  db.exec(`UPDATE libraries SET root_identity='old:0';
+    WITH RECURSIVE entries(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM entries WHERE i<6200)
+    INSERT INTO media(id,library_id,rel_path,filename,ext,media_type,mime_type,file_size,mtime_ms,
+      taken_at,taken_at_ts,month_bucket,day_bucket,created_at,updated_at,quick_hash)
+    SELECT i*3,1,i||'.jpg',i||'.jpg','jpg','photo','image/jpeg',1,1,
+      '2025-12-31',1,'2025-12','2025-12-31','now','now','missing' FROM entries`);
+  const stats = t.mock.method(fs.promises,'lstat');
+  const result = await checkRegistration(db,1,lib,identity,'Lib',()=>{});
+  assert.equal(result,undefined);
+  const paths = stats.mock.calls.map(call => String(call.arguments[0])).filter(file => file.endsWith('.jpg'));
+  assert.deepEqual(paths,Array.from({length:32},(_,i) =>
+    path.join(lib,i===0 ? 'a.jpg' : Math.floor(6199*i/31)+1+'.jpg')));
+  let message = '';
+  const pending = checkRegistration(db,1,lib,identity,'Lib',change => { message = change.message ?? ''; });
+  db.exec("UPDATE media SET missing_since='offline' WHERE id=6");
+  assert.equal(await pending,undefined);
+  assert.match(message,/核对期间图库发生变化/);
+});
+
+test('library roots registered at runtime protect custom trash in import and direct writes', async t => {
+  const {db,cfg,inbox,lib,data,add} = await fixture(t);
+  const old = process.env.LUMINA_TRASH_DIR;
+  const trash = path.join(lib,'Trash');
+  process.env.LUMINA_TRASH_DIR = trash;
+  const manager = new ScanManager(db,cfg);
+  try {
+    db.prepare("UPDATE libraries SET root_path=?").run(inbox);
+    await manager.initializeStoragePolicy();
+    db.prepare("UPDATE libraries SET root_path=?").run(lib);
+    assert.throws(() => add(2,'Trash/a.jpg'),/应用数据目录/);
+    assert.throws(() => db.exec("UPDATE media SET live_photo_rel_path='Trash/a.mov'"),/应用数据目录/);
+    await mkdir(path.join(inbox,'Trash'));
+    await writeFile(path.join(inbox,'Trash','asset.jpg'),data);
+    await assert.rejects(executeLocalImport(db,cfg,manager,{
+      sourcePath:inbox, targetLibraryId:1, targetFolderPath:'', structureMode:'preserve',
+      transferMode:'copy', skipDuplicates:false,
+    }),{statusCode:403,message:/回收目录/});
+    assert.equal(db.prepare('SELECT count(*) AS n FROM media').get()?.n,1);
+    await assert.rejects(lstat(trash),{code:'ENOENT'});
+  } finally {
+    if (old === undefined) delete process.env.LUMINA_TRASH_DIR; else process.env.LUMINA_TRASH_DIR=old;
+    await manager.stopAll();
+  }
+});
+
+test('member trees hide host paths and snapshot verification accepts excluded but unlocked media', async t => {
+  const {db,cfg,lib,photo,scanner} = await fixture(t);
+  const app = Fastify();
+  t.after(()=>app.close());
+  let role: 'member'|'admin' = 'member';
+  app.addHook('onRequest',async req => {
+    setRequestAuth(req,{authenticated:true,authRequired:true,hasPasscode:true,isLoopback:false,requireOnLoopback:false,envManaged:false,
+      currentUser:{role,id:42,username:'lin',displayName:'lin',allowedLibraryIds:null}});
+  });
+  registerLibraryRoutes(app,cfg,db,scanner);
+  registerFolderAlbumRoutes(app,cfg,db,scanner);
+  await mkdir(path.join(lib,'hidden'));
+  await rename(photo,path.join(lib,'hidden','a.jpg'));
+  db.exec(`UPDATE media SET folder_path='hidden',rel_path='hidden/a.jpg';
+    INSERT INTO folder_privacy(library_id,folder_path,is_excluded,updated_at) VALUES(1,'hidden',1,'now')`);
+  const [item] = getMediaItemsByIds(db,[1],{includeExcludedForVerify:true},true);
+  const key = (item.sourceVersion || item.contentKey) + '#a.jpg';
+  const copy = (version:string) => app.inject({method:'POST',url:'/api/media/move-to-folder',payload:{
+    mediaIds:[1],targetLibraryId:1,targetFolderPath:'target',mode:'copy',expected:{1:version},
+  }});
+  assert.equal((await copy(key+'changed')).statusCode,409);
+  const response = await copy(key);
+  assert.equal(response.statusCode,200,response.body);
+  assert.equal(response.json().copiedCount,1);
+  assert.equal(response.json().libraries[0].rootPath,'');
+  for (const url of ['/api/libraries','/api/folder-albums/tree']) {
+    role = 'member';
+    assert.equal((await app.inject(url)).json().libraries[0].rootPath,'');
+    role = 'admin';
+    assert.equal((await app.inject(url)).json().libraries[0].rootPath,lib);
+  }
+});
+
+test('protected subfolder with a symlink ancestor is not a valid registration', async t => {
+  const {db,lib} = await fixture(t);
+  await mkdir(path.join(lib,'moved','private'),{recursive:true});
+  await symlink(path.join(lib,'moved'),path.join(lib,'original'),'junction');
+  db.exec(`INSERT INTO folder_privacy(library_id,folder_path,lock_passcode_hash,updated_at)
+    VALUES (1,'original/private','hash','now');
+    UPDATE media SET folder_path='original/private',rel_path='original/private/a.jpg'`);
+  let message = '';
+  const result = await checkRegistration(db,1,lib,rootIdentity(lib)!,'Lib', change => { message = change.message ?? ''; });
+  assert.equal(result,undefined);
+  assert.match(message,/受保护/);
+});
+
+test('folder changes keep compatibility-distinct catalog rows and privacy rules separate', async t => {
+  const {db,lib,scanner,photo,add} = await fixture(t);
+  const left = '日本(2024)', right = '日本（2024）';
+  await mkdir(path.join(lib,left));
+  await mkdir(path.join(lib,right));
+  await rename(photo,path.join(lib,left,'a.jpg'));
+  db.prepare('UPDATE media SET folder_path=?,rel_path=?').run(left,left+'/a.jpg');
+  add(2,right+'/b.jpg');
+  db.prepare('UPDATE media SET folder_path=? WHERE id=2').run(right);
+  db.prepare("INSERT INTO folder_privacy(library_id,folder_path,lock_passcode_hash,updated_at) VALUES(1,?,'hash','now')").run(right);
+  await renameFolderAlbum(db,scanner,1,left,'renamed');
+  assert.deepEqual(db.prepare('SELECT rel_path FROM media ORDER BY id').all().map(row=>row.rel_path),['renamed/a.jpg',right+'/b.jpg']);
+  assert.equal(db.prepare('SELECT folder_path FROM folder_privacy').get()?.folder_path,right);
+});
+
+test('empty-folder deletion leaves unverified retained-folder contents in place', async t => {
+  const {db,lib,scanner,trash} = await fixture(t);
+  const old = process.env.LUMINA_TRASH_DIR;
+  process.env.LUMINA_TRASH_DIR = trash;
+  t.after(()=>{ if (old === undefined) delete process.env.LUMINA_TRASH_DIR; else process.env.LUMINA_TRASH_DIR=old; });
+  const dir = path.join(lib,'album','.lumina-retained-folder-example','original');
+  await mkdir(dir,{recursive:true});
+  await writeFile(path.join(dir,'document.txt'),'only copy');
+  const result = await deleteFolderAlbum(db,scanner,1,'album','empty_only');
+  assert.equal(result.removedDir,false);
+  assert.equal(await readFile(path.join(dir,'document.txt'),'utf8'),'only copy');
+});
+
+test('cross-volume recycling never nests or duplicates a retained directory', async t => {
+  const {lib,trash} = await fixture(t);
+  const old = process.env.LUMINA_TRASH_DIR;
+  process.env.LUMINA_TRASH_DIR = trash;
+  t.after(()=>{ if (old === undefined) delete process.env.LUMINA_TRASH_DIR; else process.env.LUMINA_TRASH_DIR=old; });
+  const dir = path.join(lib,'.lumina-retained-original-example');
+  await mkdir(dir);
+  await writeFile(path.join(dir,'asset.jpg'),'copy');
+  const renameOriginal = atomicFileOps.renameNoReplace;
+  t.mock.method(atomicFileOps,'renameNoReplace',async (from:string,to:string) => {
+    if (from===dir && path.dirname(to)===trash) throw Object.assign(new Error('cross-device'),{code:'EXDEV'});
+    return renameOriginal(from,to);
+  });
+  for (let i=0;i<2;i++) {
+    const result = await moveFilesToOsTrash([dir],[lib]);
+    assert.deepEqual(result.trashed,[]);
+    assert.equal(result.errors.length,1);
+    assert.equal(await readFile(path.join(dir,'asset.jpg'),'utf8'),'copy');
+    assert.deepEqual(await readdir(trash),['.lumina-trash-info']);
+  }
+});
 
 test('a catalog hash alone cannot authorize removing retained inbox originals', async t => {
   const { db, inbox, data, photo } = await fixture(t);
@@ -95,9 +324,9 @@ test('duplicate disposal rechecks the indexed copy after the import callback', a
 test('previews recalculate counts for duplicates that are no longer visible', async t => {
   const { db, inbox, data, cfg } = await fixture(t);
   await writeFile(path.join(inbox,'inbox.jpg'),data);
-  const visible = await previewLocalImport(db,inbox,cfg.allowedRoots);
+  const visible = await previewLocalImport(db,inbox,cfg);
   assert.equal(visible.duplicateCount,1);
-  const hidden = await previewLocalImport(db,inbox,cfg.allowedRoots,undefined,() => false);
+  const hidden = await previewLocalImport(db,inbox,cfg,undefined,() => false);
   assert.equal(hidden.duplicateCount,0);
   assert.equal(hidden.duplicateBytes,0);
   assert.equal(hidden.newFilesCount,1);
@@ -247,6 +476,15 @@ test('retention respects volume case rules and updates both paths without rebuil
   assert.equal(retained(path.join(lib,'MOTION.MOV')), ci);
   db.exec("UPDATE media SET rel_path='else.jpg', live_photo_rel_path=NULL");
   assert.equal(retained(path.join(lib,'MOTION.MOV')), false);
+  assert.equal(retained(path.join(lib,'mÉDIA.JPG')),false);
+  db.exec("BEGIN; UPDATE media SET live_photo_rel_path='休日/Été.mov'");
+  assert.equal(retained(path.join(lib,'休日/ÉTÉ.mov')),ci);
+  db.exec('ROLLBACK');
+  assert.equal(retained(path.join(lib,'休日/ÉTÉ.mov')),false);
+  if (ci) {
+    const plan = db.prepare('EXPLAIN QUERY PLAN SELECT media_id FROM temp.lumina_unicode_paths WHERE library_id=? AND folded=?').all(1,'é');
+    assert.match(String(plan[0].detail),/SEARCH .*PRIMARY KEY/);
+  }
 });
 
 test('a distinct sibling cannot be authorized through a compatibility fold', async t => {

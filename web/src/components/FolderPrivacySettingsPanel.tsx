@@ -3,20 +3,21 @@ import { EyeOff, FolderOpen, Lock, Plus, ShieldCheck, Unlock } from 'lucide-reac
 import { api } from '../lib/api';
 import { flattenFolderTrees, formatFolderKey, parseFolderKey } from '../lib/folderTree';
 import type { FolderPrivacyRuleItem, LibraryFolderTree } from '../lib/types';
+import { useFolderPrivacyWrite } from '../context/CatalogContext';
 import { EmptyState } from './shared/ui';
 
 export const FolderPrivacySettingsPanel: React.FC<{
   folderTrees: LibraryFolderTree[];
-  onOpenFolderPrivacy: (libraryId: number, folderPath: string) => void;
+  onOpenFolderPrivacy: (libraryId: number, folderPath: string, rule?: FolderPrivacyRuleItem) => void;
   onJumpToFolder: (libraryId: number, folderPath: string) => void;
-  onTreesUpdated: (libraries: LibraryFolderTree[], displayOnly?: boolean) => void;
+  onTreesUpdated: (libraries: LibraryFolderTree[], displayOnly?: boolean, notice?: string) => void;
   onNotify: (msg: string) => void;
   refreshNonce?: number;
 }> = ({ folderTrees, onOpenFolderPrivacy, onJumpToFolder, onTreesUpdated, onNotify, refreshNonce = 0 }) => {
   const [rules, setRules] = useState<FolderPrivacyRuleItem[]>([]);
   const [unlockedCount, setUnlockedCount] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const { busy, run } = useFolderPrivacyWrite();
   const [selectedFolderKey, setSelectedFolderKey] = useState('');
 
   const flatFolders = useMemo(() => [
@@ -51,11 +52,9 @@ export const FolderPrivacySettingsPanel: React.FC<{
     if (!selectedFolderKey && flatFolders.length > 0) setSelectedFolderKey(flatFolders[0].key);
   }, [flatFolders, selectedFolderKey]);
 
-  const runBusy = async (key: string, fn: () => Promise<void>, fallback: string) => {
-    setBusyKey(key);
-    try { await fn(); }
+  const update = async (request: () => Promise<{ libraries: LibraryFolderTree[] }>, notice: string, fallback: string, displayOnly = false) => {
+    try { await run(request, res => onTreesUpdated(res.libraries, displayOnly, notice)); }
     catch (err) { onNotify((err as Error).message || fallback); }
-    finally { setBusyKey(null); }
   };
 
   const lockedCount = rules.filter((r) => r.isLocked).length;
@@ -76,12 +75,8 @@ export const FolderPrivacySettingsPanel: React.FC<{
         </div>
         {unlockedCount > 0 && (
           <button
-            type="button" disabled={busyKey !== null}
-            onClick={() => void runBusy('lock-all', async () => {
-              const res = await api.lockFolder({ all: true });
-              onTreesUpdated(res.libraries); await loadRules();
-              onNotify('已将所有已解锁的隐私文件夹重新上锁');
-            }, '上锁失败')}
+            type="button" disabled={busy || loading}
+            onClick={() => void update(() => api.lockFolder({ all: true }), '已将所有已解锁的隐私文件夹重新上锁', '上锁失败')}
             className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-medium flex items-center gap-1.5 shadow-2xs disabled:opacity-50"
           >
             <Lock className="w-3.5 h-3.5" />一键全部上锁 ({unlockedCount})
@@ -103,7 +98,7 @@ export const FolderPrivacySettingsPanel: React.FC<{
               {flatFolders.map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}
             </select>
             <button
-              type="button"
+              type="button" disabled={busy}
               onClick={() => {
                 const picked = parseFolderKey(selectedFolderKey);
                 if (picked) onOpenFolderPrivacy(picked.libraryId, picked.folderPath);
@@ -159,11 +154,11 @@ export const FolderPrivacySettingsPanel: React.FC<{
                   <div className="flex items-center gap-1.5 shrink-0">
                     {rule.isLocked && rule.isUnlocked && (
                       <button
-                        type="button" disabled={busyKey === rKey}
-                        onClick={() => void runBusy(rKey, async () => {
-                          const res = await api.lockFolder({ libraryId: rule.libraryId, folderPath: rule.folderPath });
-                          onTreesUpdated(res.libraries); await loadRules(); onNotify('已立即重新上锁');
-                        }, '上锁失败')}
+                        type="button" disabled={busy}
+                        onClick={() => void update(
+                          () => api.lockFolder({ libraryId: rule.libraryId, folderPath: rule.folderPath }),
+                          '已立即重新上锁', '上锁失败',
+                        )}
                         className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium disabled:opacity-50"
                       >
                         上锁
@@ -171,19 +166,17 @@ export const FolderPrivacySettingsPanel: React.FC<{
                     )}
                     {(rule.isExcluded || rule.exclusionScope === 'allPhotos') && !rule.isLocked && (
                       <button
-                        type="button" disabled={busyKey === rKey}
-                        onClick={() => void runBusy(rKey, async () => {
-                          const res = await api.updateFolderPrivacyRule({ libraryId: rule.libraryId, folderPath: rule.folderPath, exclusionScope: 'none' });
-                          setRules(res.rules); setUnlockedCount(res.unlockedCount);
-                          onTreesUpdated(res.libraries, rule.exclusionScope === 'allPhotos');
-                          onNotify('已取消排除显示');
-                        }, '更新失败')}
+                        type="button" disabled={busy}
+                        onClick={() => void update(
+                          () => api.updateFolderPrivacyRule({ libraryId: rule.libraryId, folderPath: rule.folderPath, exclusionScope: 'none' }),
+                          '已取消排除显示', '更新失败', rule.exclusionScope === 'allPhotos',
+                        )}
                         className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 disabled:opacity-50"
                       >
                         {rule.exclusionScope === 'allPhotos' ? '取消隐藏' : '取消排除'}
                       </button>
                     )}
-                    <button type="button" onClick={() => onOpenFolderPrivacy(rule.libraryId, rule.folderPath)} className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:border-amber-400 font-medium">
+                    <button type="button" disabled={busy} onClick={() => onOpenFolderPrivacy(rule.libraryId, rule.folderPath, rule)} className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:border-amber-400 font-medium">
                       管理
                     </button>
                     <button type="button" onClick={() => onJumpToFolder(rule.libraryId, rule.folderPath)} aria-label={`打开文件夹「${rule.folderPath || rule.libraryName}」`} title="打开该文件夹" className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500">

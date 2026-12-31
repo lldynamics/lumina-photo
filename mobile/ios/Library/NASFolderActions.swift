@@ -102,11 +102,15 @@ struct FolderMoveSheet: View {
             ) {
                 guard store.applyFolderUnlockCookie(rotated.isEmpty ? nil : rotated, from: api) else { return }
             } else if !api.matchesAccess(store.api) { return }
+            let applied = store.api
             await store.refreshRemote()
+            guard applied?.matchesAccess(store.api) == true else { return }
             onSuccess("已将「\(folder.title)」移动到「\(target.title)」")
             dismiss()
         } catch {
+            guard api.matchesAccess(store.api) else { return }
             errorMsg = error.localizedDescription
+            await store.handle(error, scope: api.session.scope)
         }
     }
 }
@@ -216,6 +220,7 @@ struct FolderDeleteSheet: View {
             plan = result
         } catch {
             errorMsg = error.localizedDescription
+            if let api = originalAPI, api.matchesAccess(store.api) { await store.handle(error, scope: api.session.scope) }
         }
     }
 
@@ -229,8 +234,13 @@ struct FolderDeleteSheet: View {
             guard !store.offline else { throw RemovalFailure.offline }
             let res = try await api.deleteFolder(reviewed, trashContents: trashContents)
             guard api.matchesAccess(store.api) else { throw RemovalFailure.account }
-            await store.refreshRemote()
             let trashed = res.effectiveTrashedCount
+            if trashed > 0 {
+                store.changeGeneration += 1
+                store.studioGeneration += 1
+            }
+            await store.refreshRemote()
+            guard api.matchesAccess(store.api) else { return }
             if res.removedDir == true {
                 onSuccess(trashed > 0
                           ? String(localized: "已删除目录「\(folder.title)」，\(trashed) 项已移入回收站")
@@ -243,6 +253,7 @@ struct FolderDeleteSheet: View {
             dismiss()
         } catch {
             errorMsg = error.localizedDescription
+            if let api = originalAPI, api.matchesAccess(store.api) { await store.handle(error, scope: api.session.scope) }
         }
     }
 }
@@ -404,6 +415,7 @@ struct FolderPrivacyRuleSheet: View {
             guard api.matchesAccess(store.api), !Task.isCancelled else { return }
             loadFailed = true
             errorMsg = "无法读取隐私规则，请重试。"
+            await store.handle(error, scope: api.session.scope)
         }
     }
 
@@ -431,7 +443,8 @@ struct FolderPrivacyRuleSheet: View {
 
         do {
             let result = try await api.updateFolderPrivacyRule(patch)
-            guard store.applyFolderUnlockCookie(result.unlockCookie, from: api) else { return }
+            let restricted = action == .set || action == .change || patch.exclusionScope == .global || patch.exclusionScope == .allPhotos
+            guard store.applyFolderUnlockCookie(result.unlockCookie, from: api, privacyChanged: restricted) else { return }
             let applied = store.api
             await store.refreshRemote()
             guard applied?.matchesAccess(store.api) == true else { return }
@@ -444,7 +457,9 @@ struct FolderPrivacyRuleSheet: View {
             onSaved(summary, result.rules)
             dismiss()
         } catch {
+            guard api.matchesAccess(store.api) else { return }
             errorMsg = error.localizedDescription
+            await store.handle(error, scope: api.session.scope)
         }
     }
 }

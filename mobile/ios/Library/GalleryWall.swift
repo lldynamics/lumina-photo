@@ -116,7 +116,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
     var home = false
     var paging: ViewerPaging?
     var bulk: SelectionSource?
-    var nextPage: (() -> Void)?
+    var nextPage: (@MainActor () async -> Void)?
     var highlight: [String: OCRHit] = [:]
     var availability: [Int: OfflineAvailability] = [:]
     @ViewBuilder let header: () -> Header
@@ -195,7 +195,9 @@ struct GalleryWall<Header: View, Footer: View>: View {
                     actions.toast = GalleryToast("照片列表已更新，请重新核对选择范围", .info)
                 }
             }
-            .onChange(of: rows.isEmpty) { _, empty in if empty { finishSelection() } }
+            .onChange(of: rows.isEmpty) { _, empty in
+                if empty { cachedLanes = []; laneRevision = nil; finishSelection() }
+            }
             .onChange(of: store.source) { _, _ in finishSelection(); top = nil; compact = false }
             .onChange(of: favorites) { _, _ in if home { finishSelection(); top = nil; compact = false } }
             .onChange(of: backup) { _, _ in if home { finishSelection(); top = nil; compact = false } }
@@ -476,7 +478,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
         viewedID = id
         if home || album != nil {
             WallBookmark.save(latest.items[i], key: positionKey)
-            store.sync.track([latest.items[i]], position: store.source)
+            store.sync.track([latest.items[i]], position: store.source, access: store.api)
         }
         if let day = latest.day(at: i), !day.stacks.isEmpty { expanded.insert(day.id) }
         top = id
@@ -488,7 +490,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
         guard let i = grid.index[item.id] else { return }
         if home || album != nil {
             WallBookmark.save(item, key: positionKey)
-            store.sync.track([item], position: store.source)
+            store.sync.track([item], position: store.source, access: store.api)
         }
         viewer = ViewerSelection(id:item.id,items:rows,index:i)
     }
@@ -507,7 +509,7 @@ struct GalleryWall<Header: View, Footer: View>: View {
         let count = sizeClass == .regular ? max(2, Int(width / 112) + columns - 3) : columns
         return Group {
             if masonry {
-                let lanes = cachedLanes
+                let lanes = laneRevision == grid.revision ? cachedLanes : []
                 let edge = masonryEdge
                 let laneWidth = max(1, (width - CGFloat(count - 1) * gap) / CGFloat(count))
                 HStack(alignment: .top, spacing: gap) {
@@ -646,8 +648,12 @@ struct GalleryWall<Header: View, Footer: View>: View {
             .onAppear {
                 if viewer == nil, pending == nil, let nextPage, let i = grid.index[item.id], i >= grid.threshold,
                    requested != grid.revision, !selecting {
-                    requested = grid.revision
-                    nextPage()
+                    let revision = grid.revision
+                    requested = revision
+                    Task {
+                        await nextPage()
+                        if requested == revision { requested = nil }
+                    }
                 }
             }
     }

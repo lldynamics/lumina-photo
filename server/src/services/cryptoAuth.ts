@@ -1,4 +1,3 @@
-import { debugFallback } from './logger.js';
 import crypto from 'node:crypto';
 import { isIP } from 'node:net';
 import fs from 'node:fs';
@@ -7,29 +6,30 @@ import type { AppConfig } from '../config.js';
 
 export const MAX_SECRET_LENGTH = 256;
 
+class UnsafeCredentialError extends Error {}
+
 export function getOrCreateHmacSecret(cfg: AppConfig, filename: string, required = false): string {
   const secretPath = path.join(cfg.dataDir, filename);
   try {
-    if (fs.existsSync(secretPath)) {
-      if (required) {
-        const st = fs.lstatSync(secretPath);
-        if (!st.isFile() || st.nlink !== 1 || (process.platform !== 'win32' &&
-            (st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0))) {
-          throw new Error('本机管理员凭据必须是仅当前用户可读的普通文件');
+    const prior = fs.lstatSync(secretPath, { throwIfNoEntry: false, bigint: true });
+    if (prior) {
+      if (!prior.isFile() || prior.nlink !== 1n) throw new UnsafeCredentialError('凭据不能是链接或特殊文件');
+      const fd = fs.openSync(secretPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+      try {
+        const st = fs.fstatSync(fd, { bigint: true });
+        if (!st.isFile() || st.nlink !== 1n || prior.dev !== st.dev || prior.ino !== st.ino ||
+            (process.platform !== 'win32' && Number(st.uid) !== process.getuid?.())) {
+          throw new UnsafeCredentialError('凭据必须是当前用户拥有的普通文件');
         }
-      }
-      const content = fs.readFileSync(secretPath, 'utf8').trim();
-      if (required && !/^[0-9a-f]{64}$/.test(content)) throw new Error('本机管理员凭据格式不正确');
-      if (content.length >= 32) {
-        if (process.platform !== 'win32') {
-          try {
-            fs.chmodSync(secretPath, 0o600);
-          } catch {
-            // ignore chmod failure on read-only or special filesystems
-            debugFallback('cryptoAuth.chmodExistingSecret');
-          }
+        if (process.platform !== 'win32' && (st.mode & 0o077n) !== 0n) {
+          if (required) throw new UnsafeCredentialError('本机管理员凭据必须是仅当前用户可读的普通文件');
+          fs.fchmodSync(fd, 0o600);
         }
-        return content;
+        const content = fs.readFileSync(fd, 'utf8').trim();
+        if (required && !/^[0-9a-f]{64}$/.test(content)) throw new Error('本机管理员凭据格式不正确');
+        if (content.length >= 32) return content;
+      } finally {
+        fs.closeSync(fd);
       }
     }
     const generated = crypto.randomBytes(32).toString('hex');
@@ -42,17 +42,10 @@ export function getOrCreateHmacSecret(cfg: AppConfig, filename: string, required
       fs.closeSync(fd);
     }
     fs.renameSync(tmpPath, secretPath);
-    if (process.platform !== 'win32') {
-      try {
-        fs.chmodSync(secretPath, 0o600);
-      } catch {
-        // ignore chmod failure
-        debugFallback('cryptoAuth.chmodNewSecret');
-      }
-    }
     return generated;
   } catch (err) {
     if (required) throw new Error('无法读写本机管理员凭据文件', { cause: err });
+    if (err instanceof UnsafeCredentialError) throw err;
     console.error(`[auth] Failed to persist HMAC secret (${filename}), falling back to ephemeral secret:`, err);
     return crypto.randomBytes(32).toString('hex');
   }

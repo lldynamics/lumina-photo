@@ -100,6 +100,7 @@ export const MobileBackupPanel: React.FC<{
   const [cleanupExecuting, setCleanupExecuting] = useState(false);
   const [cleanupError, setCleanupError] = useState<string | null>(null);
   const [cleanupResult, setCleanupResult] = useState<SourceCleanupResult | null>(null);
+  const executingCleanup = useRef(false);
   const cleanupAbortRef = useRef<AbortController | null>(null);
 
   // Lumina Transfer (iOS native uploader) pairing generator state (ephemeral, never persisted)
@@ -213,6 +214,7 @@ export const MobileBackupPanel: React.FC<{
   }, [pairWatcherId, selectedWatcher?.targetLibraryId, selectedWatcher?.targetFolderPath, selectedWatcher?.sourcePath, targetReady, receiveOnly]);
 
   const closeCleanupPanel = useCallback(() => {
+    if (executingCleanup.current) return;
     cleanupAbortRef.current?.abort();
     cleanupAbortRef.current = null;
     setCleanupExecuting(false);
@@ -224,6 +226,7 @@ export const MobileBackupPanel: React.FC<{
   }, []);
 
   const inspectWatcherCleanup = useCallback(async (watcherId: number) => {
+    if (executingCleanup.current) return;
     cleanupAbortRef.current?.abort();
     const controller = new AbortController();
     cleanupAbortRef.current = controller;
@@ -250,7 +253,8 @@ export const MobileBackupPanel: React.FC<{
   }, []);
 
   const executeWatcherCleanup = async (watcherId: number, opts: CleanupSelection) => {
-    if (cleanupAbortRef.current) return;
+    if (cleanupAbortRef.current || executingCleanup.current) return;
+    executingCleanup.current = true;
     const controller = new AbortController();
     cleanupAbortRef.current = controller;
     setCleanupExecuting(true);
@@ -280,6 +284,7 @@ export const MobileBackupPanel: React.FC<{
     } finally {
       if (cleanupAbortRef.current === controller) {
         cleanupAbortRef.current = null;
+        executingCleanup.current = false;
         setCleanupExecuting(false);
       }
     }
@@ -620,13 +625,13 @@ export const MobileBackupPanel: React.FC<{
                               <StopCircle className="w-3.5 h-3.5" />{cancelling ? '停止中…' : '安全停止'}
                             </button>
                           ) : (
-                            <button type="button" disabled={!w.isSourceOnline || !w.isTargetOnline} onClick={() => void handleRunNow(w)} className="px-2.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white font-medium flex items-center gap-1">
+                            <button type="button" disabled={cleanupExecuting || !w.isSourceOnline || !w.isTargetOnline} onClick={() => void handleRunNow(w)} className="px-2.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white font-medium flex items-center gap-1">
                               <Play className="w-3.5 h-3.5" />立即入库
                             </button>
                           )}
                           <button
                             type="button"
-                            disabled={busy || !w.isSourceOnline}
+                            disabled={cleanupExecuting || busy || !w.isSourceOnline}
                             onClick={() => {
                               if (cleanupOpen) closeCleanupPanel();
                               else void inspectWatcherCleanup(w.id);
@@ -642,7 +647,7 @@ export const MobileBackupPanel: React.FC<{
                           </button>
                           <button
                             type="button"
-                            disabled={busy}
+                            disabled={busy || cleanupExecuting}
                             aria-label={`编辑收件箱「${w.name}」规则`} title="编辑收件箱规则"
                             className={`p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-200/70 dark:hover:bg-zinc-700 ${isEditing ? 'text-blue-600 dark:text-blue-400 border-blue-400' : 'text-zinc-600 dark:text-zinc-300'}`}
                             onClick={() => openEditor(w)}
@@ -657,10 +662,11 @@ export const MobileBackupPanel: React.FC<{
                             {w.enabled ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
                           </button>
                           <button
-                            type="button" aria-label={`移除收件箱「${w.name}」的规则，保留磁盘文件`} title="移除规则（不删除磁盘文件）"
+                            type="button" disabled={cleanupExecuting} aria-label={`移除收件箱「${w.name}」的规则，保留磁盘文件`} title="移除规则（不删除磁盘文件）"
                             className="p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-zinc-400 hover:text-rose-600"
                             onClick={async () => {
                               if (!await ask(`确认移除自动收件箱规则「${w.name}」吗？（不会删除硬盘上的任何文件）`)) return;
+                              if (executingCleanup.current) return;
                               if (cleanupWatcherId === w.id) closeCleanupPanel();
                               if (editingWatcherId === w.id) setEditingWatcherId(null);
                               void act.run(async () => {
@@ -1003,6 +1009,7 @@ export const MobileBackupPanel: React.FC<{
                   {pairing.targetLabel && (
                     <div className="space-y-1 break-all">
                       <p>Compose 自动入库须同时加载 <code>docker-compose.ingest.yml</code>。将此目标标识配置到接收器。</p>
+                      <p>主相册和接收器还需单独配置相同的 <code>LUMINA_TRANSFER_INBOX_KEY</code>。请生成独立的 32 字节随机密钥并使用十六进制编码。下方配置片段和配对码不含此密钥。升级前请先处理完旧版待入库任务。</p>
                       <ConfigSnippet value={'LUMINA_TRANSFER_TARGET_ID=' + pairing.targetLabel} label="复制入库目标标识" onNotify={onNotify} />
                     </div>
                   )}

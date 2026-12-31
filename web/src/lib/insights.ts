@@ -24,7 +24,8 @@ export function overviewTotals(rows: Overview['months']) {
   for (const { month } of months) {
     const period = parsePeriodKey(month);
     if (period?.startYear && period.endYear) {
-      for (let y = period.startYear; y <= period.endYear; y++) available.add(String(y).padStart(4, '0'));
+      const step = period.endYear - period.startYear > 50 ? period.endYear - period.startYear : 1;
+      for (let y = period.startYear; y <= period.endYear; y += step) available.add(String(y).padStart(4, '0'));
     } else if (/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) available.add(month.slice(0, 4));
   }
   const years = [...available].sort().reverse();

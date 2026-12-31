@@ -26,9 +26,11 @@ test('autostart preserves snapshot, log and receiver settings without embedding 
     LUMINA_AUTO_SNAPSHOT_INTERVAL_HOURS: '720', LUMINA_AUTO_SNAPSHOT_KEEP: '12',
     LUMINA_LOG_LEVEL: 'warn', LUMINA_LOG_FORMAT: 'json',
     LUMINA_TRANSFER_ENDPOINT: 'https://nas.example.test/phone%20backup',
+    LUMINA_PUBLIC_ORIGIN: 'https://gallery.example.test',
+    LUMINA_TRUSTED_GALLERY_ORIGINS: 'https://gallery.local:8443,https://[::1]',
   };
   const secret = 'synthetic-only-do-not-store-in-launchers';
-  const env = { ...settings, LUMINA_TRANSFER_PAIRING_KEY: secret, LUMINA_TRANSFER_TOKEN: secret, LUMINA_ADMIN_PASSCODE: secret };
+  const env = { ...settings, LUMINA_TRANSFER_INBOX_KEY: secret, LUMINA_TRANSFER_PAIRING_KEY: secret, LUMINA_TRANSFER_TOKEN: secret, LUMINA_ADMIN_PASSCODE: secret };
   const previous = new Map(Object.keys(env).map(key => [key, process.env[key]]));
   t.after(() => {
     for (const [key, value] of previous) {
@@ -52,6 +54,11 @@ test('autostart preserves snapshot, log and receiver settings without embedding 
   delete process.env.LUMINA_TRANSFER_ENDPOINT;
   assert.ok(!buildMacosPlist(options).includes('LUMINA_TRANSFER_ENDPOINT'));
   assert.ok(!buildLinuxAutostartDesktop(options).includes('LUMINA_TRANSFER_ENDPOINT'));
+  for (const key of ['LUMINA_TRUSTED_GALLERY_ORIGINS', 'LUMINA_PUBLIC_ORIGIN'] as const) {
+    process.env[key] = `https://guest:${secret}@photos.local`;
+    for (const build of [buildMacosPlist, buildLinuxAutostartDesktop]) assert.throws(() => build(options), new RegExp(key));
+    process.env[key] = settings[key];
+  }
 });
 
 test('desktop keys reject line breaks and NUL instead of modifying paths', () => {

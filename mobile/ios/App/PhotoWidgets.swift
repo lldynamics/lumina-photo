@@ -4,6 +4,7 @@ import WidgetKit
 
 @MainActor enum DailyCards {
     private static let routeFile = URL.applicationSupportDirectory.appending(path: "WidgetRoutes.json")
+    private static let policyKey = "widget.photos.cachedPolicy"
     private static var generation = UUID()
 
     static var filter: WidgetFilter {
@@ -78,10 +79,26 @@ import WidgetKit
     static func clearNAS() {
         guard filter.scope != nil else { return }
         generation = UUID()
-        TransferSnapshot.defaults?.set(false, forKey: PhotoCard.enabledKey)
-        if let root = PhotoCard.root { try? FileManager.default.removeItem(at: root) }
-        try? FileManager.default.removeItem(at: routeFile)
+        try? invalidate()
         reload()
+    }
+
+    private static func invalidate() throws {
+        TransferSnapshot.defaults?.set(false, forKey: PhotoCard.enabledKey)
+        UserDefaults.standard.removeObject(forKey: policyKey)
+        try? FileManager.default.removeItem(at: routeFile)
+        if let root = PhotoCard.root, FileManager.default.fileExists(atPath: root.path) {
+            try PhotoCard.updating(root) { directory in try FileManager.default.removeItem(at: directory) }
+        }
+    }
+
+    private static func transient(_ error: Error) -> Bool {
+        if let url = error as? URLError {
+            return [.networkConnectionLost, .notConnectedToInternet, .timedOut, .cannotConnectToHost,
+                    .cannotFindHost, .dnsLookupFailed, .dataNotAllowed].contains(url.code)
+        }
+        if case GalleryError.unavailable(let status) = error { return status == 429 || (500..<600).contains(status) }
+        return false
     }
 
     static func reload() {
@@ -90,26 +107,34 @@ import WidgetKit
     }
 
     static func update(_ store: GalleryStore, enabled: Bool) async throws {
+        try Task.checkCancellation()
         let ticket = UUID()
         generation = ticket
         let rules = filter
+        defer { reload() }
+        let mayReuse = enabled && TransferSnapshot.defaults?.bool(forKey: PhotoCard.enabledKey) == true &&
+            rules.mayReuse(routes(), policy: UserDefaults.standard.string(forKey: policyKey), session: store.api?.session)
+        if !mayReuse { try invalidate() }
+        guard enabled else { return }
+        if mayReuse && store.offline { return }
+        do {
+            try await render(store, ticket: ticket, rules: rules)
+        } catch {
+            guard generation == ticket, !Task.isCancelled else { return }
+            if mayReuse && transient(error) && rules.mayReuse(routes(), policy: UserDefaults.standard.string(forKey: policyKey),
+                                                             session: store.api?.session) { return }
+            try invalidate()
+            throw error
+        }
+    }
+
+    private static func render(_ store: GalleryStore, ticket: UUID, rules: WidgetFilter) async throws {
         let scope = store.visibleScope
         let expected = store.api
         var widgetAPI = expected
         widgetAPI?.unlockCookie = nil
         let fm = FileManager.default
-        try Task.checkCancellation()
-        TransferSnapshot.defaults?.set(false, forKey: PhotoCard.enabledKey)
-        defer { reload() }
-        if !enabled { try? fm.removeItem(at: routeFile) }
-        guard let root = PhotoCard.root else {
-            if enabled { throw TransferError.unavailable }
-            return
-        }
-        try Task.checkCancellation()
-        if fm.fileExists(atPath: root.path) { try fm.removeItem(at: root) }
-        else if !enabled { return }
-        guard enabled else { return }
+        guard let root = PhotoCard.root else { throw TransferError.unavailable }
         let candidates: [GalleryItem]
         let title: String
         let expires: Date?
@@ -193,36 +218,41 @@ import WidgetKit
                                           source: rules.source, expires: routeExpiry,
                                           fingerprint: ReplicaState.digest(item.revision))
             registry.append(route)
-            let blobName = ReplicaState.digest(item.id) + ".jpg"
+            let blobName = ReplicaState.digest(ticket.uuidString + item.id) + ".jpg"
             cards[history, default: []].append(PhotoCard(day: day, title: label, data: Data(), imageFile: blobName,
                                                         token: route.token, routeExpiry: route.expires))
         }
         try Task.checkCancellation()
         guard ticket == generation, scope == store.visibleScope, expected?.matchesAccess(store.api) != false,
-              UserDefaults.standard.bool(forKey: "widget.photos.enabled") else { return }
+              UserDefaults.standard.bool(forKey: "widget.photos.enabled"), rules.cachePolicy == filter.cachePolicy else { return }
         if let expires, expires <= Date() || expires != store.api?.session.expires { throw GalleryError.access }
+        guard !cards.isEmpty else { throw GalleryError.emptyCollection }
+        TransferSnapshot.defaults?.set(false, forKey: PhotoCard.enabledKey)
         try fm.createDirectory(at: URL.applicationSupportDirectory, withIntermediateDirectories: true)
         var routeURL = routeFile
         try JSONEncoder().encode(Array(registry.suffix(224))).write(to: routeURL, options: [.atomic, .completeFileProtection])
         var routeFlags = URLResourceValues()
         routeFlags.isExcludedFromBackup = true
         try? routeURL.setResourceValues(routeFlags)
-        guard !cards.isEmpty else { throw GalleryError.emptyCollection }
-        let blobDir = root.appending(path: "blobs", directoryHint: .isDirectory)
-        try fm.createDirectory(at: blobDir, withIntermediateDirectories: true)
-        var dir = root
-        var flags = URLResourceValues()
-        flags.isExcludedFromBackup = true
-        try dir.setResourceValues(flags)
-        for (itemID, jpeg) in rendered {
-            let blobName = ReplicaState.digest(itemID) + ".jpg"
-            try jpeg.write(to: blobDir.appending(path: blobName),
-                           options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try PhotoCard.updating(root) { directory in
+            if fm.fileExists(atPath: directory.path) { try fm.removeItem(at: directory) }
+            let blobDir = directory.appending(path: "blobs", directoryHint: .isDirectory)
+            try fm.createDirectory(at: blobDir, withIntermediateDirectories: true)
+            var dir = directory
+            var flags = URLResourceValues()
+            flags.isExcludedFromBackup = true
+            try dir.setResourceValues(flags)
+            for (itemID, jpeg) in rendered {
+                let blobName = ReplicaState.digest(ticket.uuidString + itemID) + ".jpg"
+                try jpeg.write(to: blobDir.appending(path: blobName),
+                               options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
+            for (key, batch) in cards {
+                try PropertyListEncoder().encode(batch).write(to: directory.appending(path: key ? "history" : "random"),
+                                                            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
         }
-        for (key, batch) in cards {
-            try PropertyListEncoder().encode(batch).write(to: root.appending(path: key ? "history" : "random"),
-                                                        options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        }
+        UserDefaults.standard.set(rules.cachePolicy, forKey: policyKey)
         TransferSnapshot.defaults?.set(0, forKey: PhotoCard.cycleKey(true))
         TransferSnapshot.defaults?.set(0, forKey: PhotoCard.cycleKey(false))
         TransferSnapshot.defaults?.set(true, forKey: PhotoCard.enabledKey)
@@ -308,7 +338,7 @@ struct WidgetNavigation: ViewModifier {
     @State private var missing = false
     private var sourceRevision: String {
         guard enabled, DailyCards.filter.scope != nil else { return "" }
-        return "\(store.api?.unlockEpoch.uuidString ?? "")-\(store.discovery.people.count)-\(store.albums.count)-\(store.loadingRemote)-\(store.api?.session.expires.timeIntervalSince1970 ?? 0)"
+        return "\(store.api?.unlockEpoch.uuidString ?? "")-\(store.discovery.people.count)-\(store.albums.count)-\(store.loadingRemote)-\(store.offline)-\(store.api?.session.expires.timeIntervalSince1970 ?? 0)"
     }
     func body(content: Content) -> some View {
         content

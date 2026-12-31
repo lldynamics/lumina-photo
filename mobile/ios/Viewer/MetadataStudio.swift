@@ -126,7 +126,13 @@ struct SingleDateEditorSheet: View {
     @State private var busy = false
     @State private var issue: String?
 
-    private var canNAS: Bool { item.remote != nil && store.api != nil && !store.offline }
+    @State private var openingAccess: GalleryEditorAccess?
+    private var actionAccess: GalleryAPI? {
+        openingAccess?.forNewAction(store.api, relockID: store.relockID)
+    }
+    private var canNAS: Bool {
+        item.remote != nil && !store.offline && store.api?.session.isReadOnly == false && store.api?.session.isLocked == false
+    }
     private var canLocal: Bool { item.local != nil && store.canRead }
 
     init(item: GalleryItem, initialEstimate: CaptureEstimate?, initialBasis: String?, onSaved: @escaping () -> Void) {
@@ -154,7 +160,7 @@ struct SingleDateEditorSheet: View {
                         Text("老照片大致年代").tag(1)
                     }.pickerStyle(.segmented)
                 }
-                if mode == 0 {
+                if mode == 0 || !canNAS {
                     Section {
                         DatePicker("拍摄时间", selection: $date, displayedComponents: [.date, .hourAndMinute])
                     } footer: {
@@ -194,11 +200,19 @@ struct SingleDateEditorSheet: View {
                 if let issue { Text(issue).foregroundStyle(.red).font(.footnote) }
                 if busy { ProgressView("正在更新拍摄时间…") }
             }
+            .disabled(busy)
+            .onAppear {
+                if openingAccess == nil {
+                    openingAccess = GalleryEditorAccess(api: store.api, relockID: store.relockID)
+                }
+            }
             .navigationTitle("调整拍摄时间").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") { Task { await save() } }.disabled(busy)
+                    Button("保存") {
+                        Task { [api = actionAccess] in await save(api: api) }
+                    }.disabled(busy || (!canLocal && !canNAS))
                 }
             }
             .interactiveDismissDisabled(busy)
@@ -215,40 +229,62 @@ struct SingleDateEditorSheet: View {
         )
     }
 
-    private func save() async {
+    private func save(api: GalleryAPI?) async {
         guard !busy else { return }
         busy = true
         issue = nil
         defer { busy = false }
-        let api = store.api
+        let writeNAS = canNAS
+        let writeLocal = canLocal && (!writeNAS || mode == 0)
+        let chosen = date
+        var nasSaved = false
+        var localSaved = false
+        func checkAccess() throws {
+            try Task.checkCancellation()
+            guard item.remote == nil || (api?.matchesAccess(store.api) == true && api?.session.isLocked == false
+                                         && writeNAS == canNAS) else { throw GalleryError.expired }
+        }
+        func writableAsset(_ local: LocalPhoto) throws -> PHAsset {
+            guard store.canRead, let asset = PHAsset.fetchAssets(withLocalIdentifiers: [local.id], options: nil).firstObject,
+                  asset.canPerform(.properties) else { throw TransferError.permission }
+            guard asset.modificationDate?.timeIntervalSince1970 == local.modified else { throw GalleryError.mismatch }
+            return asset
+        }
         do {
-            if mode == 0 {
-                if let localID = item.local?.id, store.canRead {
-                    let assets = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil)
-                    if let asset = assets.firstObject {
-                        try await PHPhotoLibrary.shared().performChanges {
-                            PHAssetChangeRequest(for: asset).creationDate = date
-                        }
-                        store.scheduleRefresh(work: TransferAutomation.shared.work)
-                    }
+            try checkAccess()
+            guard writeNAS || writeLocal else { throw GalleryError.access }
+            if writeNAS, let remote = item.remote, let api {
+                if writeLocal, let local = item.local { _ = try writableAsset(local) }
+                let patch = mode == 0
+                    ? MediaMetadataPatch(takenAt: chosen.ISO8601Format(), expectedSourceVersion: remote.sourceVersion)
+                    : MediaMetadataPatch(estimatedDate: .some(try buildEstimate()), expectedSourceVersion: remote.sourceVersion)
+                try await api.updateMetadata(remote.id, patch: patch)
+                nasSaved = true
+                try checkAccess()
+            }
+            if writeLocal, let local = item.local {
+                let asset = try writableAsset(local)
+                try await PHPhotoLibrary.shared().performChanges {
+                    PHAssetChangeRequest(for: asset).creationDate = chosen
                 }
-                if let remote = item.remote, let api, !store.offline {
-                    let iso = date.ISO8601Format()
-                    try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(takenAt: iso, expectedSourceVersion: remote.sourceVersion))
-                    await store.refreshRemote()
-                }
-            } else if let remote = item.remote, let api, !store.offline {
-                let est = try buildEstimate()
-                try await api.updateMetadata(remote.id, patch: MediaMetadataPatch(estimatedDate: .some(est), expectedSourceVersion: remote.sourceVersion))
+                localSaved = true
+                store.scheduleRefresh(work: TransferAutomation.shared.work)
+                try checkAccess()
+            }
+            if nasSaved {
                 await store.refreshRemote()
-            } else {
-                throw TransferError.unavailable
+                try checkAccess()
             }
             onSaved()
             dismiss()
         } catch {
-            if let api { await store.handle(error, scope: api.session.scope) }
-            issue = error.localizedDescription
+            if let api, api.matchesAccess(store.api) {
+                if nasSaved { await store.refreshRemote() }
+                else if writeNAS { await store.handle(error, scope: api.session.scope) }
+            }
+            issue = nasSaved && writeLocal && !localSaved
+                ? String(localized: "NAS 拍摄时间已更新，系统相册未更新。") + " " + error.localizedDescription
+                : error.localizedDescription
         }
     }
 }
@@ -282,7 +318,7 @@ struct TagPickerSheet: View {
                         TextField("支持多级路径，如 旅行/日本", text: $newTagText)
                             .textInputAutocapitalization(.never)
                         Button("添加") { Task { await addNewTag() } }
-                            .disabled(newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+                            .disabled(MediaTag.normalizedPath(newTagText).isEmpty || busy)
                     }
                 }
                 if let issue {
@@ -341,7 +377,7 @@ struct TagPickerSheet: View {
     }
 
     private func addNewTag() async {
-        let clean = newTagText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = MediaTag.normalizedPath(newTagText)
         guard !clean.isEmpty, let api = store.api, !store.offline else { return }
         busy = true
         issue = nil

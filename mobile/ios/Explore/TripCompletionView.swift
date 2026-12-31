@@ -311,10 +311,7 @@ struct TripCompletionView: View {
         } catch is CancellationError { return }
         catch {
             guard !Task.isCancelled else { return }
-            let response = error as NSError
-            let missingEndpoint: Bool
-            if case GalleryError.unavailable(404) = error { missingEndpoint = true }
-            else { missingEndpoint = response.domain == "LuminaAPI" && response.code == 404 }
+            let missingEndpoint = error.luminaStatusCode == 404
             self.error = action == .create && missingEndpoint
                 ? "当前 NAS 尚未支持从草稿创建相册，请更新相册服务。"
                 : error.localizedDescription

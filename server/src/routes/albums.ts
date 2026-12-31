@@ -7,6 +7,7 @@ import { getAllowedLibraryIds } from './auth.js';
 import { albumScopeDenied } from '../db/queryFilters.js';
 import { requirePositiveId, resolveScopedMediaIds } from './routeUtils.js';
 import { collectionDeletionPreview, deletionMediaIds, type DeleteCollectionRequest } from './collectionDeletion.js';
+import { assertEditSelection } from './mediaEdits.js';
 
 function wouldCreateCycle(db: DatabaseSync, albumId: number, targetParentId: number | null): boolean {
   if (targetParentId === null) return false;
@@ -57,7 +58,8 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
     albums: getAlbumTree(db, getAllowedLibraryIds(req), getUnlockedFolderKeys(req)),
   }));
 
-  app.post<{ Body: { name: string; description?: string; parentId?: number | null; mediaIds?: number[] } }>('/api/albums', { config: { minRole: 'member' } }, async (req, reply) => {
+  app.post<{ Body: { name: string; description?: string; parentId?: number | null; mediaIds?: number[];
+    requireAll?: boolean; expectedEditPages?: string[] } }>('/api/albums', { config: { minRole: 'member' } }, async (req, reply) => {
     if (typeof req.body?.name !== 'string' || (req.body.description != null && typeof req.body.description !== 'string')) {
       return reply.code(400).send({ error: '相册名称和说明必须为文本' });
     }
@@ -81,6 +83,9 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
 
     const nowIso = new Date().toISOString();
     const requested = req.body.mediaIds;
+    if (requested === undefined && (req.body.requireAll || req.body.expectedEditPages !== undefined)) {
+      return reply.code(400).send({ error: '请选择有效的照片' });
+    }
     const id = withTransaction(db, () => {
       let items: number[] = [];
       if (requested !== undefined) {
@@ -100,6 +105,7 @@ export function registerAlbumRoutes(app: FastifyInstance, db: DatabaseSync): voi
           reply.code(409).send({ error: '所选照片或访问权限已变化，未创建精选集，请刷新后重试' });
           return null;
         }
+        assertEditSelection(db, requested, scoped, req.body, allowed, unlocked);
         items = scoped;
       }
       const res = db.prepare('INSERT INTO albums (name, description, parent_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')

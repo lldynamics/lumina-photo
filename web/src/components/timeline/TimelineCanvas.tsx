@@ -40,6 +40,7 @@ interface TimelineCanvasProps {
   totalCanvasHeight: number;
   canvasOffset: number;
   compressed: boolean;
+  revealTile: (top: number, height: number) => void;
   headerHeight: number;
   marqueeRect: MarqueeRect | null;
   isFullSkeletonMode: boolean;
@@ -73,6 +74,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = React.memo(({
   totalCanvasHeight,
   canvasOffset,
   compressed,
+  revealTile,
   headerHeight,
   marqueeRect,
   isFullSkeletonMode,
@@ -170,7 +172,10 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = React.memo(({
         if (next === undefined) return;
         const button = event.currentTarget.querySelector<HTMLButtonElement>(`[data-tile-id="${next}"]`);
         button?.focus({ preventScroll: true });
-        button?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        if (compressed) {
+          const box = boxes.find(candidate => candidate.id === next);
+          if (box) revealTile(box.top, box.height);
+        } else button?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       }}
       style={{ height: `${totalCanvasHeight}px`, overflow: compressed ? 'clip' : undefined }}>
       {marqueeRect && marqueeRect.width > 2 && marqueeRect.height > 2 && (

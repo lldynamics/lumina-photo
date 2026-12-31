@@ -90,12 +90,13 @@ struct TransferView: View {
         else if let index = path.firstIndex(of: page) { path = Array(path.prefix(through: index)) }
         else { path.append(page) }
     }
-    @State private var confirmUnlink = false
+    @State private var unlinkGeneration: UUID?
     @State private var sheet: Sheet?
     @State private var selecting = false
     @State var draft = ReceiverDraft()
-    @State var endpoint = CredentialStore.loadEndpoint()
-    @State var token = CredentialStore.loadToken()
+    @State private var credentialGeneration: UUID?
+    @State private(set) var endpoint = CredentialStore.loadEndpoint()
+    @State private(set) var token = ""
     @State private var mode: SelectionMode = .albums
     @State private var selection: [PhotosPickerItem] = []
     private struct ManualReview {
@@ -176,6 +177,42 @@ struct TransferView: View {
         return (work.authStatus == .authorized || work.authStatus == .limited) && (uploadCount ?? 0) > 0
     }
 
+    // Another TransferView (including one presented from NASManager) may
+    // complete pairing while this navigation stack is still alive.
+    @discardableResult
+    private func syncPairing() -> Bool {
+        let paired = CredentialStore.loadEndpoint()
+        let current = paired.isEmpty ? "" : try? CredentialStore.readToken()
+        if credentialGeneration != work.queueGeneration || paired != endpoint || current != token {
+            credentialGeneration = nil
+            endpoint = paired
+            token = current ?? ""
+            draft = manager.rules.receiverDraft(primary: paired, token: token)
+            unlinkGeneration = nil
+            devices = nil
+            revoking = nil
+            deviceMessage = ""
+            receiptDisplay = ReceiptDisplay()
+            shareReview = ShareInboxReview()
+            pendingSelection = nil
+            configureAuto = false
+            offeredEndpoint = nil
+            discoveryScope = nil
+        }
+        guard current != nil, paired == work.queueEndpoint else {
+            manager.diagnostics = String(localized: "无法读取当前配对，请解锁设备后重试。")
+            return false
+        }
+        credentialGeneration = work.queueGeneration
+        return true
+    }
+
+    var pairingIsCurrent: Bool {
+        credentialGeneration == work.queueGeneration && endpoint == work.queueEndpoint &&
+            endpoint == CredentialStore.loadEndpoint() &&
+            (endpoint.isEmpty || (try? CredentialStore.readToken()) == token)
+    }
+
     private var uploadButtonTitle: String {
         guard let count = uploadCount, count > 0 else { return String(localized: "核验并上传") }
         switch mode {
@@ -226,11 +263,7 @@ struct TransferView: View {
             if let startAt, !routed { navigate(startAt); routed = true }
         }
         .task {
-            if !endpoint.isEmpty {
-                do { token = try CredentialStore.readToken() }
-                catch { manager.diagnostics = "无法读取钥匙串，请解锁设备后重试。"; return }
-            }
-            if draft == ReceiverDraft() { draft = manager.rules.receiverDraft(primary: endpoint, token: token) }
+            guard syncPairing() else { return }
             if !appliedPair, let confirmedPair {
                 appliedPair = true
                 connect(confirmedPair)
@@ -248,6 +281,7 @@ struct TransferView: View {
             }
             await work.refreshLibrary(requestAccess: false)
         }
+        .onChange(of: work.queueGeneration) { _, _ in syncPairing() }
         .task(id: discoveryAttempt) {
             if endpoint.isEmpty && !pairing { await discover() }
         }
@@ -256,6 +290,7 @@ struct TransferView: View {
             if endpoint.isEmpty && !pairing { discoveryAttempt &+= 1 }
         }
         .onChange(of: backupScenePhase) { _, phase in
+            if phase == .active { syncPairing() }
             if phase == .active && endpoint.isEmpty && !pairing && !pairMessage.isEmpty {
                 discoveryAttempt &+= 1
             }
@@ -508,6 +543,12 @@ struct TransferView: View {
                     }
                 }.buttonStyle(.borderless).padding(.vertical, 10)
             }
+            if let feedback = shareReview.feedback {
+                Section("系统分享") {
+                    Text(feedback).font(.footnote)
+                    Button("关闭提示") { shareReview.feedback = nil }
+                }
+            }
             if !manager.pendingShares.isEmpty {
                 ShareInboxSection(manager: manager, work: work, review: $shareReview,
                                   clientTitle: clientTitle, hasEndpoint: !endpoint.isEmpty, busy: busy,
@@ -604,12 +645,14 @@ struct TransferView: View {
                     Button("保存并测试连接") { saveConnection() }
                     Button("扫码配对") { sheet = .pairing }
                     if !endpoint.isEmpty {
-                        Button("解除本机配对", role: .destructive) { confirmUnlink = true }
+                        Button("解除本机配对", role: .destructive) { unlinkGeneration = work.queueGeneration }
                             .disabled(busy || work.checkingStatus)
-                            .confirmationDialog("解除配对并移除本机保存的令牌？", isPresented: $confirmUnlink) {
-                                Button("解除配对", role: .destructive) { unlinkReceiver() }
-                            } message: {
-                                Text("自动备份将停止。保留传输记录与所有照片。其他设备和服务器上的授权不变。")
+                            .confirmationDialog("解除配对并移除本机保存的令牌？", isPresented: Binding(
+                                get: { unlinkGeneration != nil }, set: { if !$0 { unlinkGeneration = nil } }
+                            ), presenting: unlinkGeneration) { generation in
+                                Button("解除配对", role: .destructive) { unlinkReceiver(generation: generation) }
+                            } message: { _ in
+                                Text("接收端为 \(endpoint)。自动备份将停止。保留传输记录与所有照片。其他设备和服务器上的授权不变。")
                             }
                     }
                     Button("添加另一台 NAS") { draft = ReceiverDraft() }
@@ -677,6 +720,8 @@ struct TransferView: View {
                 }))
                 Toggle("上传时保持屏幕常亮", isOn: $work.keepScreenAwake)
                 Toggle("后台会话传输", isOn: $work.useBackgroundSession)
+                Text("后台传输前会核对接收端。iOS 仍可能自动跟随上传地址的重定向，仅在确认接收端和反向代理均不重定向上传请求时开启。")
+                    .font(.footnote).foregroundStyle(.secondary)
                 if work.cachedCount > 0 {
                     Button("清除本机增量缓存（当前目标 \(work.cachedCount) 项）") { work.clearSyncCache() }
                 }

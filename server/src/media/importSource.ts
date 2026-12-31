@@ -1,13 +1,11 @@
 import { debugFallback } from '../services/logger.js';
 import fs, { constants, type BigIntStats } from 'node:fs';
 import { fileIdentity, syncDirectory } from './hash.js';
-import { atomicFileOps } from './atomicFile.js';
+import { atomicFileOps, darwinVolume } from './atomicFile.js';
 import { open, lstat, stat, statfs, mkdtemp, rmdir } from 'node:fs/promises';
 import path from 'node:path';
-import { execFile, spawn } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { assertPrivateWindowsDataDirectory } from '../services/windowsDataDirectory.mjs';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 
@@ -37,6 +35,20 @@ public static class ImportLock {
   public static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
   [DllImport("kernel32.dll", SetLastError=true)]
   static extern bool GetFileInformationByHandle(SafeFileHandle file, IntPtr info);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  static extern bool GetVolumeInformationByHandleW(SafeFileHandle file, IntPtr volume, uint volumeSize,
+    out uint serial, out uint maxComponent, out uint flags, System.Text.StringBuilder fs, uint fsSize);
+  public static bool SyntheticPermissions(SafeFileHandle file) {
+    uint serial, maxComponent, flags;
+    var fs = new System.Text.StringBuilder(64);
+    if (!GetVolumeInformationByHandleW(file,IntPtr.Zero,0,out serial,out maxComponent,out flags,fs,64))
+      return false;
+    if ((flags & 8) != 0) return false; // FILE_PERSISTENT_ACLS
+    switch (fs.ToString().ToUpperInvariant()) {
+      case "FAT": case "FAT32": case "EXFAT": return true;
+      default: return false;
+    }
+  }
   public static bool IsNormal(SafeFileHandle file) {
     IntPtr buffer = Marshal.AllocHGlobal(52);
     try { return GetFileInformationByHandle(file, buffer) && (Marshal.ReadInt32(buffer) & 0x400) == 0; }
@@ -60,7 +72,21 @@ try {
         }
         $h=[ImportLock]::CreateFileW($file,0x81,1,[IntPtr]::Zero,3,0x02200000,[IntPtr]::Zero)
         if ($h.IsInvalid -or -not [ImportLock]::IsNormal($h)) { $h.Dispose(); throw 'lock failed' }
-        $handles[$key]=$h
+        try {
+          if ($r.create -and -not [ImportLock]::SyntheticPermissions($h)) {
+            # Only a new, empty stage needs checking. Never run a recursive
+            # data-directory audit or start another PowerShell per file.
+            $trusted=@($sid,'S-1-5-18','S-1-5-32-544')
+            $idType=[System.Security.Principal.SecurityIdentifier]
+            $actual=[IO.Directory]::GetAccessControl($file)
+            $raw=[System.Security.AccessControl.RawSecurityDescriptor]::new($actual.GetSecurityDescriptorBinaryForm(),0)
+            if ($null -eq $raw.DiscretionaryAcl -or $trusted -notcontains $actual.GetOwner($idType).Value) { throw 'bad owner' }
+            foreach ($rule in $actual.GetAccessRules($true,$true,$idType)) {
+              if ($rule.AccessControlType -eq 'Allow' -and $trusted -notcontains $rule.IdentityReference.Value) { throw 'bad stage ACL' }
+            }
+          }
+          $handles[$key]=$h
+        } catch { $h.Dispose(); throw }
       } else { $handles[$key].Dispose(); $handles.Remove($key) }
       [Console]::WriteLine('ok')
     } catch { [Console]::WriteLine('error') }
@@ -150,24 +176,15 @@ async function closePinsBestEffort(pins: ImportPin[]): Promise<void> {
 
 // Some removable / network volumes synthesize uid and mode from mount
 // options. Never relax the directory check for an unknown or local POSIX FS.
-async function hasSyntheticPermissions(directory: string, dev: bigint): Promise<boolean> {
+async function hasSyntheticPermissions(directory: string): Promise<boolean> {
   if (process.platform === 'linux') {
     const type = Number((await statfs(directory)).type) >>> 0;
     return [0x4d44, 0x2011bab0, 0x6969, 0x517b, 0xff534d42, 0xfe534d42, 0x7366746e, 0x5346544e].includes(type);
   }
   if (process.platform !== 'darwin') return false;
-  // Match by st_dev against mounted synthetic-permission filesystems so /.vol/... paths
-  // (where realpath() returns ENOENT on macOS) are handled accurately without path resolution.
-  const { stdout } = await promisify(execFile)('/sbin/mount', [], { timeout: 2000, killSignal: 'SIGKILL' });
-  for (const line of stdout.split('\n')) {
-    const match = /^.* on (\/.*) \(([^, )]+)/.exec(line);
-    if (!match) continue;
-    const type = match[2].toLowerCase();
-    if (!/^(?:fskit\.)?(?:msdos|exfat|smbfs|nfs)$/.test(type)) continue;
-    const mpStat = await stat(match[1], { bigint: true }).catch(() => null);
-    if (mpStat && mpStat.dev === dev) return true;
-  }
-  return false;
+  // Query the filesystem of the pinned stage itself, never parse mount paths.
+  const { type } = await darwinVolume(directory);
+  return /^(?:fskit\.)?(?:msdos|exfat|smbfs|nfs)$/i.test(type);
 }
 
 export class ImportSource {
@@ -230,8 +247,9 @@ export class ImportSource {
       this.windows ??= new WindowsLocks();
       const close = await this.windows.acquire(directory, true);
       try {
-        assertPrivateWindowsDataDirectory(directory);
-        return { directory, stage: { path: directory, identity: await lstat(directory, { bigint: true }), close } };
+        const identity = await lstat(directory, { bigint: true });
+        if (!identity.isDirectory() || !identity.ino) throw changed();
+        return { directory, stage: { path: directory, identity, close } };
       } catch (error) {
         await close();
         await rmdir(directory).catch(() => debugFallback('importSource.removeStage'));
@@ -242,9 +260,12 @@ export class ImportSource {
     const st = await lstat(directory, { bigint: true });
     try {
       if (!st.isDirectory() || !st.ino) throw changed();
-      if ((st.uid !== BigInt(process.getuid!()) || (st.mode & 0o077n)) &&
-          !(await hasSyntheticPermissions(directory, st.dev))) throw changed();
-      return { directory, stage: await this.pin(directory, st) };
+      const stage = await this.pin(directory, st);
+      try {
+        if ((st.uid !== BigInt(process.getuid!()) || (st.mode & 0o077n)) &&
+            !(await hasSyntheticPermissions(stage.path))) throw changed();
+        return { directory, stage };
+      } catch (error) { await stage.close(); throw error; }
     } catch (error) {
       const current = await lstat(directory, { bigint: true }).catch(() => null);
       if (current?.isDirectory() && sameImportObject(current, st)) await rmdir(directory).catch(() => debugFallback('importSource.removeStage'));

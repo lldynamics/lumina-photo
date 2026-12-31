@@ -108,8 +108,18 @@ final class PhotoSync {
 
     func layoutChanged() { if enabled { trigger += 1 } }
 
-    func track(_ items: [GalleryItem], position: PhotoSource? = nil) {
-        guard enabled, current != nil else { return }
+    func recordAdjustmentBase(_ entry: ReplicaEntry, scope: UUID) async throws -> Bool {
+        guard enabled, !running, current == scope else { return false }
+        let cycle = token
+        running = true
+        defer { if cycle == token { running = false } }
+        let saved = try await ReplicaDisk.shared.recordAdjustmentBase(entry, scope: scope)
+        return saved && cycle == token && enabled && current == scope
+    }
+
+    func track(_ items: [GalleryItem], position: PhotoSource? = nil, access: GalleryAPI?) {
+        guard enabled, let access, access.session.scope == current, access.unlockCookie == nil,
+              !access.session.isLocked else { return }
         let ids = items.compactMap { $0.remote?.id }
         guard !ids.isEmpty else {
             if position == nil && !items.isEmpty { trigger += 1 }
@@ -137,11 +147,9 @@ final class PhotoSync {
         trigger += 1
     }
 
-    private func syncLayout(_ value: ReplicaState.Layout, key: String, links: [String]) -> [String] {
+    private func syncLayout(_ value: ReplicaState.Layout, key: String, keys: [String: String]) -> [String] {
         if prefs.string(forKey: "albums.sections") != value.order { prefs.set(value.order, forKey: "albums.sections") }
         if prefs.string(forKey: "albums.hidden") != value.hidden { prefs.set(value.hidden, forKey: "albums.hidden") }
-        var keys = [String: String]()
-        for id in links { keys[ReplicaState.digest(id)] = id }
         var seen = Set<String>()
         let pins = value.pins.compactMap { keys[$0] }.filter { seen.insert($0).inserted }
         let resolved = pins.joined(separator: "\n")
@@ -160,10 +168,7 @@ final class PhotoSync {
         var next = [Conflict]()
         var reviews = store.review.choices
         var changedReview = false, changedColors = false
-        let pinKey = "gallery.pins." + scope.uuidString
-        let pins = (prefs.string(forKey: pinKey) ?? "").split(separator: "\n").map { ReplicaState.digest(String($0)) }
-        let layout = ReplicaState.Layout(order: prefs.string(forKey: "albums.sections") ?? "",
-                                         hidden: prefs.string(forKey: "albums.hidden") ?? "", pins: try state.fullPins(pins))
+        var pendingWallWrite = false
         func merge(_ local: ReplicaEntry, empty: Bool, title: String, apply: (ReplicaEntry) throws -> Void) throws {
             let remote = pulled.changes[local.key]
             var choice = state.decision(local, empty: empty, remote: remote)
@@ -172,7 +177,10 @@ final class PhotoSync {
             }
             switch choice {
             case .send:
-                guard !pulled.readonly else { return }
+                guard !pulled.readonly else {
+                    if local.kind == "wall" { pendingWallWrite = true }
+                    return
+                }
                 var entry = local
                 entry.revision = remote?.revision ?? 0
                 sends.append(entry)
@@ -188,14 +196,23 @@ final class PhotoSync {
             }
         }
 
-        let entry = try ReplicaEntry.entry("layout", nil, layout)
-        var receivedLayout: ReplicaState.Layout?
-        try merge(entry, empty: layout == .init(), title: "相册排序") { remote in
-            receivedLayout = try remote.value()
-        }
-        if receivedLayout != nil || entry.same(state.known[entry.key]) {
-            let links = ["favorites"] + (store.albums + store.folders.filter { !$0.locked }).map(\.id)
-            state.projectedPins = syncLayout(receivedLayout ?? layout, key: pinKey, links: links)
+        if store.foldersLoaded {
+            let pinKey = "gallery.pins." + scope.uuidString
+            let links = visibleLinks(store)
+            var keys = [String: String]()
+            for id in links { keys[ReplicaState.digest(id)] = id }
+            let pins = projectedPins(key: pinKey, links: links)
+            let fullPins = try state.fullPins(pins, available: Set(keys.keys))
+            let layout = ReplicaState.Layout(order: prefs.string(forKey: "albums.sections") ?? "",
+                                             hidden: prefs.string(forKey: "albums.hidden") ?? "", pins: fullPins)
+            let entry = try ReplicaEntry.entry("layout", nil, layout)
+            var receivedLayout: ReplicaState.Layout?
+            try merge(entry, empty: layout == .init(), title: "相册排序") { remote in
+                receivedLayout = try remote.value()
+            }
+            if receivedLayout != nil || entry.same(state.known[entry.key]) {
+                state.projectedPins = syncLayout(receivedLayout ?? layout, key: pinKey, keys: keys)
+            }
         }
         let wall = prefs.stringArray(forKey: pending) ?? []
         let location = pulled.changes["wall"]
@@ -203,7 +220,7 @@ final class PhotoSync {
             let value = ReplicaState.Wall(source: wall[0])
             let local = try ReplicaEntry.entry("wall", photo, value)
             try merge(local, empty: false, title: "浏览位置") { _ in }
-            if state.known["wall"]?.same(location) == true && !next.contains(where: { $0.id == "wall" }) &&
+            if !pendingWallWrite && state.known["wall"]?.same(location) == true && !next.contains(where: { $0.id == "wall" }) &&
                 !sends.contains(where: { $0.key == "wall" }) { prefs.removeObject(forKey: pending) }
         } else if let location {
             if state.known["wall"]?.revision != location.revision { received += 1 }
@@ -285,8 +302,22 @@ final class PhotoSync {
         return sends
     }
 
+    private func visibleLinks(_ store: GalleryStore) -> [String] {
+        ["favorites"] + (store.albums + store.folders).filter { !$0.locked && !$0.unlocked }.map(\.id)
+    }
+
+    private func projectedPins(key: String, links: [String]) -> [String] {
+        let visible = Set(links)
+        return (prefs.string(forKey: key) ?? "").split(separator: "\n").map(String.init)
+            .filter(visible.contains).map(ReplicaState.digest)
+    }
+
     func synchronize(_ store: GalleryStore) async {
         guard !running, enabled, let api = store.api, let scope = current, scope == api.session.scope else { return }
+        guard api.unlockCookie == nil, !api.session.isLocked else {
+            message = String(localized: "锁定隐私文件夹并确认账号有效后会继续同步。")
+            return
+        }
         guard !store.offline else { message = "等待 NAS 恢复连接。"; return }
         running = true
         let cycle = UUID()
@@ -295,8 +326,9 @@ final class PhotoSync {
         message = nil
         sent = 0
         received = 0
-        func verify() throws {
-            guard !Task.isCancelled, current == scope, token == cycle, enabled, store.visibleScope == scope else { throw CancellationError() }
+        func verify(acknowledging: Bool = false) throws {
+            guard acknowledging || !Task.isCancelled, current == scope, token == cycle, enabled, store.visibleScope == scope,
+                  api.matchesAccess(store.api), !api.session.isLocked else { throw CancellationError() }
         }
         do {
             let original = try await ReplicaDisk.shared.read(scope)
@@ -308,28 +340,51 @@ final class PhotoSync {
             for photo in store.remote where photos[photo.id] == nil { photos[photo.id] = photo }
             let changed = Set(prefs.array(forKey: tracking) as? [Int] ?? [])
             let position = prefs.stringArray(forKey: pending)
-            var missing = changed.filter { photos[$0] == nil }
-            if let position, position.count == 2, let id = Int(position[1]), photos[id] == nil { missing.insert(id) }
-            var page = GalleryPage(ids: Array(missing), filter: [:])
-            while page.remaining > 0 {
-                for photo in try await api.items(page) { photos[photo.id] = photo }
+            let initialTrigger = trigger
+            func makePlan(_ candidates: [Int: RemotePhoto], verified: Set<Int>? = nil) async -> ReplicaPlan {
+                await Task.detached(priority: .utility) {
+                    [local = store.local, index = store.insights.records, sets = store.insights.groups,
+                     choices = store.review.choices, known = original.known] in
+                    let names = UserDefaults.standard.dictionaryRepresentation().keys
+                    let keys = Set(names.compactMap { $0.hasPrefix("movie.") ? $0 : EditHistory.indexedKey($0) })
+                    return ReplicaPlan(scope: scope, local: local, photos: candidates, records: index, sets: sets,
+                                       choices: choices, known: known, pulled: pulled, changed: changed, keys: keys,
+                                       verified: verified)
+                }.value
+            }
+            // The wall is only a source of candidate IDs. Read dirty rows from
+            // the NAS before resolving preference keys or generating mutations.
+            var plan = await makePlan(photos)
+            try verify()
+            var missing = changed.union(plan.rows.map(\.id))
+            if let position, position.count == 2, let id = Int(position[1]) { missing.insert(id) }
+            missing.subtract(pulled.photos.keys)
+            if !missing.isEmpty {
+                for id in missing { photos[id] = nil }
+                var page = GalleryPage(ids: Array(missing), filter: [:])
+                var verified = Set(pulled.photos.keys)
+                while page.remaining > 0 {
+                    for photo in try await api.items(page) where photo.isMissing != true && photo.deletedAt == nil {
+                        verified.insert(photo.id)
+                        photos[photo.id] = photo
+                    }
+                    try verify()
+                    page.cursor += page.next.count
+                }
+                plan = await makePlan(photos, verified: verified)
                 try verify()
-                page.cursor += page.next.count
             }
             let revision = favoriteRevision
             let favorites = Set(try await api.selection(["favorite":"1"]).ids)
             try verify()
-            let plan = await Task.detached(priority: .utility) {
-                [local = store.local, index = store.insights.records, sets = store.insights.groups,
-                 choices = store.review.choices, known = state.known, photos] in
-                ReplicaPlan(scope: scope, local: local, photos: photos, records: index, sets: sets, choices: choices,
-                            known: known, pulled: pulled, changed: changed,
-                            keys: Set(UserDefaults.standard.dictionaryRepresentation().keys))
-            }.value
-            try verify()
-            let sends = try reconcile(store: store, pulled: pulled, plan: plan, photos: photos, state: &state)
-            let projected = (prefs.string(forKey: "gallery.pins." + scope.uuidString) ?? "")
-                .split(separator: "\n").map { ReplicaState.digest(String($0)) }
+            let prepared = try reconcile(store: store, pulled: pulled, plan: plan, photos: photos, state: &state)
+            var progress = plan.tracking
+            progress.completed.subtract(conflicts.map(\.local.item))
+            let sends = prepared.filter { entry in
+                guard entry.fitsPayloadLimit else { progress.skip(entry); return false }
+                return true
+            }
+            let projected = projectedPins(key: "gallery.pins." + scope.uuidString, links: visibleLinks(store))
             if revision == favoriteRevision {
                 if let old = favoriteIDs, old != favorites { store.remoteFavoritesChanged() }
                 favoriteIDs = favorites
@@ -346,40 +401,74 @@ final class PhotoSync {
             }
             var retry = false
             for offset in stride(from: 0, to: sends.count, by: 50) {
-                let batch = Array(sends.dropFirst(offset).prefix(50))
-                let result = try await api.pushReplica(batch)
-                try verify()
-                for (entry, response) in zip(batch, result) {
-                    if response.conflict { retry = true; continue }
-                    var accepted = entry
-                    accepted.revision = response.revision
-                    state.known[entry.key] = accepted
-                    sent += 1
-                    if entry.kind == "layout" { state.projectedPins = projected }
-                    if entry.kind == "wall", position == prefs.stringArray(forKey: pending) {
-                        prefs.removeObject(forKey: pending)
-                        resume = nil
+                var queue = [Array(sends.dropFirst(offset).prefix(50))]
+                var refreshed = false
+                while let batch = queue.popLast() {
+                    try verify()
+                    let result: [ReplicaState.Acknowledgment]
+                    do { result = try await api.pushReplica(batch) }
+                    catch where error.luminaStatusCode == 409 {
+                        try verify()
+                        if !refreshed {
+                            refreshed = true
+                            let ids = Set(batch.map(\.item).filter { $0 > 0 })
+                            let rows = try await api.items(GalleryPage(ids: Array(ids), filter: [:]))
+                            try verify()
+                            let latest = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                            let valid = batch.filter { entry in
+                                guard entry.stillApplies(to: latest[entry.item]) else { progress.skip(entry); return false }
+                                return true
+                            }
+                            if !valid.isEmpty { queue.append(valid) }
+                        } else if batch.count > 1 {
+                            let mid = batch.count / 2
+                            queue.append(Array(batch.dropFirst(mid)))
+                            queue.append(Array(batch.prefix(mid)))
+                        } else if let entry = batch.first { progress.skip(entry) }
+                        continue
+                    }
+                    try verify(acknowledging: true)
+                    let before = sent
+                    var clearWall = false
+                    for (entry, response) in zip(batch, result) {
+                        if response.conflict { retry = true; continue }
+                        var accepted = entry
+                        accepted.revision = response.revision
+                        state.known[entry.key] = accepted
+                        sent += 1
+                        if entry.kind == "layout" { state.projectedPins = projected }
+                        if entry.kind == "wall" { clearWall = true }
+                    }
+                    if sent > before {
+                        try await ReplicaDisk.shared.persist(state, scope: scope, acknowledged: true)
+                        try verify()
+                        if clearWall, position == prefs.stringArray(forKey: pending) {
+                            prefs.removeObject(forKey: pending)
+                            resume = nil
+                        }
                     }
                 }
             }
-            if sent > 0 {
-                try await ReplicaDisk.shared.persist(state, scope: scope)
-                try verify()
+            let skipped = progress.skipped
+            if !retry && initialTrigger == trigger && !progress.completed.isEmpty {
+                let dirty = Set(prefs.array(forKey: tracking) as? [Int] ?? [])
+                prefs.set(Array(dirty.subtracting(progress.completed)), forKey: tracking)
             }
-            let dirty = Set(prefs.array(forKey: tracking) as? [Int] ?? [])
-            if !retry { prefs.set(Array(dirty.subtracting(changed)), forKey: tracking) }
             if retry { message = "其他设备刚刚更新了记录，即将重新核对。"; trigger += 1 }
+            else if skipped > 0 { message = String(localized: "有 \(skipped) 条记录超出大小限制、原件变更或不可用，已跳过。其余记录已核对。") }
             else if !conflicts.isEmpty { message = "有 \(conflicts.count) 处不同的修改待选择。" }
-            else {
+            else if pulled.readonly && (!changed.isEmpty || prefs.object(forKey: pending) != nil) {
+                message = "当前账号只读，已接收 NAS 记录。"
+            } else if initialTrigger == trigger {
                 last = Date()
                 prefs.set(last, forKey: "sync.last." + scope.uuidString)
                 if pulled.readonly { message = "当前账号只读，已接收 NAS 记录。" }
             }
         } catch is CancellationError { return }
         catch {
-            guard token == cycle else { return }
-            if case GalleryError.unavailable(404) = error { message = "此 NAS 尚未安装跨设备同步接口。" }
-            else if case GalleryError.unavailable(409) = error { message = "部分照片已变化，请刷新图库后重试。" }
+            guard token == cycle, api.matchesAccess(store.api) else { return }
+            if error.luminaStatusCode == 404 { message = String(localized: "此 NAS 尚未安装跨设备同步接口。") }
+            else if error.luminaStatusCode == 409 { message = String(localized: "部分照片已变化，请刷新图库后重试。") }
             else { message = error.localizedDescription }
             await store.handle(error, scope: scope)
         }

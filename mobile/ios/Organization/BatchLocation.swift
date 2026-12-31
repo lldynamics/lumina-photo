@@ -18,12 +18,13 @@ struct BatchLocationSheet: View {
     @State private var issue: String?
     @State private var completedNAS = false
     @State private var owner: UUID?
+    @State private var access: UUID?
 
     private var point: LocationPoint? { LocationPoint(latitude, longitude) }
     private var name: String { place.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var locals: [LocalPhoto] { items.compactMap(\.local) }
     private var remotes: [RemotePhoto] { items.compactMap(\.remote) }
-    private var online: Bool { store.api != nil && !store.offline && store.api?.session.role != "viewer" }
+    private var online: Bool { store.api?.session.isReadOnly == false && store.api?.session.isLocked == false && !store.offline }
     private var valid: Bool {
         guard !busy && !completedNAS && (nas || device) else { return false }
         if nas && (!online || remotes.isEmpty || (!clear && (name.isEmpty || name.utf16.count > 256))) { return false }
@@ -89,16 +90,18 @@ struct BatchLocationSheet: View {
             }
             .onAppear {
                 owner = store.visibleScope
+                access = store.api?.unlockEpoch
                 nas = !remotes.isEmpty && online
                 device = !nas && !locals.isEmpty && store.canRead
             }
             .onChange(of: store.visibleScope) { _, _ in dismiss() }
+            .onChange(of: store.api?.unlockEpoch) { dismiss() }
             .interactiveDismissDisabled(busy)
         }
     }
 
     private func save() async {
-        guard valid, owner == store.visibleScope else { return }
+        guard valid, owner == store.visibleScope, access == store.api?.unlockEpoch else { return }
         busy = true; issue = nil
         defer { busy = false }
         let api = store.api
@@ -106,29 +109,34 @@ struct BatchLocationSheet: View {
         let position = clear ? nil : point
         let location = clear ? nil : name
         do {
-            let assets = try local.isEmpty ? nil : BatchAssets.checked(local)
             if !remote.isEmpty {
-                guard let api, owner == api.session.scope else { throw GalleryError.expired }
+                if !local.isEmpty { _ = try BatchAssets.checked(local) }
+                guard let api, owner == api.session.scope, online else { throw GalleryError.expired }
                 let pages = try await api.checkMetadataTargets(remote)
-                guard api.session == store.api?.session else { throw GalleryError.expired }
+                guard api.matchesAccess(store.api), online else { throw GalleryError.expired }
                 try await api.batchDate(BatchDatePayload(mediaIds: remote.map(\.id), mode: "keep", locationName: .some(location),
                                                         expectedEditPages: pages))
                 completedNAS = true
             }
-            if let assets {
-                guard owner == store.visibleScope else { throw GalleryError.expired }
+            if !local.isEmpty {
+                guard owner == store.visibleScope, api?.matchesAccess(store.api) != false,
+                      !completedNAS || online else { throw GalleryError.expired }
+                try Task.checkCancellation()
+                let assets = try BatchAssets.checked(local)
                 try await PHPhotoLibrary.shared().performChanges {
                     let target = position.map { CLLocation(latitude: $0.latitude, longitude: $0.longitude) }
                     assets.enumerateObjects { asset, _, _ in PHAssetChangeRequest(for: asset).location = target }
                 }
                 store.scheduleRefresh(work: TransferAutomation.shared.work)
             }
+            guard owner == store.visibleScope, api?.matchesAccess(store.api) != false else { return }
             if completedNAS { await store.refreshRemote() }
+            guard owner == store.visibleScope, api?.matchesAccess(store.api) != false else { return }
             done("已更新地点 · 本机 \(local.count) 项，NAS \(remote.count) 项")
             dismiss()
         } catch {
             issue = (completedNAS ? "NAS 地点已保存，本机未更新。请关闭后只选择本机重试。" : "") + error.localizedDescription
-            if completedNAS { await store.refreshRemote() }
+            if completedNAS, api?.matchesAccess(store.api) == true { await store.refreshRemote() }
             if let api { await store.handle(error, scope: api.session.scope) }
         }
     }
@@ -143,8 +151,9 @@ enum BatchAssets {
         let lookup = Dictionary(uniqueKeysWithValues: photos.map { ($0.id,$0) })
         for index in 0..<fetched.count {
             let asset = fetched.object(at: index)
-            guard let photo = lookup[asset.localIdentifier], asset.canPerform(.properties), !asset.isHidden,
-                  asset.modificationDate?.timeIntervalSince1970 == photo.modified else { throw GalleryError.mismatch }
+            guard let photo = lookup[asset.localIdentifier], let stamp = photo.modified,
+                  asset.canPerform(.properties), !asset.isHidden,
+                  asset.modificationDate?.timeIntervalSince1970 == stamp else { throw GalleryError.mismatch }
         }
         return fetched
     }

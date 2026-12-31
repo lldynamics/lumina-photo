@@ -67,6 +67,8 @@ export interface MediaMetadataPatch extends HistoricalDatePatch {
   rating?: number;
   notes?: string | null;
   takenAt?: string;
+  /** Editor's time zone for the calendar date of this instant. */
+  timeZone?: string;
 }
 
 export interface MediaItem {
@@ -153,6 +155,7 @@ export interface PhotoCropRect {
 }
 
 export interface PhotoTransformRequest {
+  expectedSourceVersion?: string;
   rotate?: 0 | 90 | 180 | 270;
   flipH?: boolean;
   flipV?: boolean;
@@ -809,6 +812,8 @@ export interface BatchDateRequest extends HistoricalDatePatch {
   mode: 'offset' | 'set' | 'keep';
   offsetMinutes?: number;
   takenAt?: string;
+  /** Evaluate each resulting instant in this zone, including DST changes. */
+  timeZone?: string;
   incrementSeconds?: number;
   locationName?: string | null;
 }

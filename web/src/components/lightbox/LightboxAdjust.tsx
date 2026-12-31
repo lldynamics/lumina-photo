@@ -9,8 +9,8 @@ export { usePhotoAdjustments };
 type EditActions = { busy: boolean; setBusy: (saving: boolean) => void; cancel: () => void; saved: () => void };
 
 export function LightboxAdjust({ resource, ...actions }: EditActions & { resource: ReturnType<typeof usePhotoAdjustments> }) {
-  const { data, error, reload } = resource;
-  if (!data) return <div className="p-5 text-sm text-white">
+  const { data, error, reload, loading } = resource;
+  if (loading || !data) return <div className="p-5 text-sm text-white">
     <p>{error || '正在核对原件与同步记录…'}</p>
     {error && <button type="button" className="p-3" onClick={reload}>重试</button>}
     <button type="button" className="p-3" onClick={actions.cancel} disabled={actions.busy}>取消</button>

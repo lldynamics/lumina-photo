@@ -29,6 +29,10 @@ struct FamilyProjectEditor: View {
         NavigationStack {
             List {
                 if let issue { Text(issue).foregroundStyle(.secondary) }
+                if project.rebuildStamp != nil {
+                    Text("原作品含不可用的项目。保存后将用当前选片重建作品，原有编排会被替换。")
+                        .foregroundStyle(.secondary)
+                }
                 Section {
                     TextField("作品名称", text: $project.title).disabled(!ballot.edit)
                     if project.version > 0 {
@@ -103,7 +107,11 @@ struct FamilyProjectEditor: View {
             .interactiveDismissDisabled(changed || saving)
             .onChange(of: store.visibleScope) { _, new in if new != scope { dismiss() } }
             .confirmationDialog("共享这份\(project.kind.title)？", isPresented: $confirm, titleVisibility: .visible) {
-                Button("确认保存") { Task { await save() } }
+                if project.rebuildStamp != nil {
+                    Button("确认重建并替换", role: .destructive) { Task { await save() } }
+                } else {
+                    Button("确认保存") { Task { await save() } }
+                }
             } message: { Text("这会更新家庭成员看到的作品，保留家庭相册中的原件。") }
             .confirmationDialog("关闭后将放弃本次未保存的编排", isPresented: $discard, titleVisibility: .visible) {
                 Button("放弃本次编排", role: .destructive) { dismiss() }
@@ -136,9 +144,10 @@ struct FamilyProjectEditor: View {
         defer { saving = false }
         do {
             _ = try await api.mutate("family/\(albumID)/picks/project", project)
-            if scope == store.visibleScope { dismiss() }
+            if api.matchesAccess(store.api) { dismiss() }
         } catch {
-            if case GalleryError.unavailable(409) = error { conflict = true }
+            guard api.matchesAccess(store.api) else { return }
+            if error.luminaStatusCode == 409 { conflict = true }
             else { issue = error.localizedDescription }
             await store.handle(error, scope: scope)
         }

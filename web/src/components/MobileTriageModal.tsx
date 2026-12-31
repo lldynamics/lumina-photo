@@ -46,7 +46,7 @@ interface MobileTriageModalProps {
 }
 
 type UndoEntry =
-  | { kind: 'organize'; item: MediaItem }
+  | { kind: 'organize'; item: MediaItem; prevOrganized: boolean }
   | { kind: 'favorite'; item: MediaItem; prevFavorite: boolean }
   | { kind: 'pending'; item: MediaItem }
   | { kind: 'rate'; item: MediaItem; prevRating: number }
@@ -218,8 +218,12 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
     setBusy(true);
     if (action === 'rate') setRatingOpen(false);
     try {
-      await api.batchMedia({ ...cardSelection(currentItem), action, rating: extra?.rating });
-      mutatedRef.current = true;
+      // isOrganized can come from a favorite, rating or album. Setting the
+      // manual flag here would keep it organized even after undoing the swipe.
+      if (undoEntry.kind !== 'organize' || !undoEntry.prevOrganized) {
+        await api.batchMedia({ ...cardSelection(currentItem), action, rating: extra?.rating });
+        mutatedRef.current = true;
+      }
       pushUndo(undoEntry);
       cancelSwipe();
       mark(currentItem,'k');
@@ -231,7 +235,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
   }, [currentItem, busy, onNotify, cancelSwipe, mark]);
 
   const handleOrganizeKeep = useCallback(() =>
-    currentItem ? applyCardAction('markOrganized', { kind: 'organize', item: currentItem }, '标记已整理失败') : Promise.resolve(),
+    currentItem ? applyCardAction('markOrganized', { kind: 'organize', item: currentItem, prevOrganized: currentItem.isOrganized }, '标记已整理失败') : Promise.resolve(),
     [currentItem, applyCardAction],
   );
   const handleFavoriteKeep = useCallback(() =>
@@ -267,7 +271,7 @@ export const MobileTriageModal: React.FC<MobileTriageModalProps> = ({
         favorite: () => api.batchMedia({ ...cardSelection(last.item), action: (last as Extract<UndoEntry, { kind: 'favorite' }>).prevFavorite ? 'favorite' : 'unfavorite' }),
         rate: () => api.batchMedia({ ...cardSelection(last.item), action: 'rate', rating: (last as Extract<UndoEntry, { kind: 'rate' }>).prevRating }),
       };
-      if (last.kind !== 'skip' && last.kind !== 'pending') {
+      if (last.kind !== 'skip' && last.kind !== 'pending' && !(last.kind === 'organize' && last.prevOrganized)) {
         await undoMap[last.kind]();
         mutatedRef.current = true;
       }

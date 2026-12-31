@@ -1,7 +1,49 @@
 import {createHmac, timingSafeEqual} from 'node:crypto';
 import {join} from 'node:path';
 import {lstat,open} from 'node:fs/promises';
-import {constants} from 'node:fs';
+import {constants,lstatSync,realpathSync} from 'node:fs';
+import {debuglog} from 'node:util';
+
+const debugFallback = debuglog('lumina');
+const DAY = 86_400_000;
+
+export function pairingLifetime(days = 365) {
+  if (!/^\d{1,4}$/.test(String(days)) || +days < 1 || +days > 3650)
+    throw new Error('Invalid LUMINA_TRANSFER_PAIRING_TTL_DAYS');
+  return Number(days) * DAY;
+}
+
+// A shared SQLite lock lives until the last request finishes. Only the first
+// receiver may reap staging files, including after a crash or a container restart.
+// No PID or wall-clock assumptions are needed across container namespaces.
+export async function stagingLease(root,dev,sweep) {
+  const {DatabaseSync}=await import('node:sqlite');
+  const file=join(root,'.lumina-staging.sqlite');
+  // Never open/close a second file descriptor for an existing SQLite lock.
+  // A plain close(2) could release another receiver's POSIX locks in-process.
+  const handle=await open(file,constants.O_RDWR|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600)
+    .catch(err=>{if (err.code!=='EEXIST') throw err;});
+  await handle?.close();
+  let db;
+  try {
+    const stat=await lstat(file);
+    if (!stat.isFile() || stat.nlink!==1 || stat.dev!==dev || realpathSync(file)!==file)
+      throw new Error('Unexpected staging lock');
+    db=new DatabaseSync(file);
+    const current=lstatSync(file);
+    if (current.ino!==stat.ino || current.dev!==stat.dev || current.nlink!==1)
+      throw new Error('Staging lock changed');
+    let exclusive=false;
+    try { db.exec('BEGIN EXCLUSIVE'); exclusive=true; }
+    catch (err) { if (err.errcode!==5) throw err; }
+    if (exclusive) { await sweep(); db.exec('ROLLBACK'); }
+    db.exec('BEGIN; SELECT * FROM sqlite_schema');
+    return db;
+  } catch (err) {
+    db?.close();
+    throw err;
+  }
+}
 
 // Keep the key outside the release and off the command line.
 export async function pairingKeyFromFile(root) {
@@ -20,9 +62,11 @@ export async function pairingKeyFromFile(root) {
 }
 
 // Only global administrators can enroll. Store public IDs, never credentials.
-export async function openDevices(root, secret) {
+export async function openDevices(root, secret, ttlDays) {
   if (!secret) return null;
+  const lifetime = pairingLifetime(ttlDays);
   if (!/^[!-~]{32,256}$/.test(secret)) throw new Error('Invalid receiver pairing key');
+  const parent=await lstat(root);
   const file=join(root,'.lumina-devices.sqlite');
   const info=await lstat(file).catch(e=>{if (e.code!=='ENOENT') throw e;});
   if (info && (!info.isFile() || info.nlink!==1)) throw new Error('Invalid device registry');
@@ -33,38 +77,73 @@ export async function openDevices(root, secret) {
     const stat=await handle.stat();
     if (!stat.isFile() || stat.nlink!==1) throw new Error('Invalid device registry');
     await handle.chmod(0o600);
-    const checkRegistry=async()=>{
-      const current=await lstat(file);
-      if (!current.isFile() || current.nlink!==1 || current.dev!==stat.dev || current.ino!==stat.ino) {
-        throw new Error('Device registry changed during open');
+    const checkRegistry=()=>{
+      const dir=lstatSync(root);
+      const current=lstatSync(file);
+      if (!dir.isDirectory() || dir.dev!==parent.dev || dir.ino!==parent.ino || realpathSync(file)!==file ||
+          !current.isFile() || current.nlink!==1 || current.dev!==stat.dev || current.ino!==stat.ino) {
+        throw new Error('Device registry changed');
       }
     };
-    await checkRegistry();
+    checkRegistry();
     db=new DatabaseSync(file);
-    await checkRegistry();
+    checkRegistry();
+    return registry(db,secret,lifetime,checkRegistry);
   } catch (error) {
     db?.close();
     throw error;
   } finally { await handle.close(); }
-  db.exec('PRAGMA busy_timeout=5000');
+}
+
+function registry(db,secret,lifetime,checkRegistry) {
+  db.exec('PRAGMA busy_timeout=100');
   db.exec('CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, model TEXT NOT NULL, seen INTEGER NOT NULL, commits INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0)');
+  db.exec('CREATE TABLE IF NOT EXISTS uploaded(device TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(device,sha256,bytes)) WITHOUT ROWID');
+  // lb1 tokens lack an issue date. Give all of them a single, persistent upgrade
+  // window, never extended by a restart or by presenting a previously unused ID.
+  db.exec('CREATE TABLE IF NOT EXISTS pairing_epoch(id INTEGER PRIMARY KEY, started INTEGER NOT NULL)');
+  const epoch=db.prepare('SELECT started FROM pairing_epoch WHERE id=1');
+  if (!epoch.get()) db.prepare('INSERT OR IGNORE INTO pairing_epoch VALUES(1,?)').run(Date.now());
+  const legacyStart=epoch.get().started;
   const lookup=db.prepare('SELECT revoked,seen FROM devices WHERE id=?');
-  const add=db.prepare('INSERT INTO devices(id,model,seen) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET seen=excluded.seen');
-  const commit=db.prepare('UPDATE devices SET commits=commits+1, seen=? WHERE id=?');
-  const revoke=db.prepare('UPDATE devices SET revoked=1 WHERE id=? AND revoked=0');
+  const add=db.prepare('INSERT OR IGNORE INTO devices(id,model,seen) VALUES(?,?,?)');
+  const touch=db.prepare('UPDATE devices SET seen=? WHERE id=? AND revoked=0');
+  const commit=db.prepare('UPDATE devices SET commits=commits+1, seen=? WHERE id=? AND revoked=0');
+  const revoke=db.prepare("INSERT INTO devices(id,model,seen,revoked) VALUES(?,'',0,1) ON CONFLICT(id) DO UPDATE SET revoked=1");
   const list=db.prepare('SELECT id,model,seen,commits FROM devices WHERE revoked=0 ORDER BY seen DESC');
+  const has=db.prepare('SELECT 1 FROM uploaded JOIN devices ON id=device WHERE device=? AND sha256=? AND bytes=? AND revoked=0');
+  const record=db.prepare('INSERT OR IGNORE INTO uploaded SELECT id,?,? FROM devices WHERE id=? AND revoked=0');
+  const informational=(statement,id)=>{
+    try { checkRegistry(); statement.run(Date.now(),id); }
+    catch { debugFallback('devices.updateStatistics'); }
+  };
   return {
     authenticate(header) {
-      const m=/^Bearer (lb1\.([a-f0-9]{32})\.(iPhone|iPad))\.([a-f0-9]{64})$/.exec(header);
-      if (!m || !timingSafeEqual(createHmac('sha256',secret).update(m[1]).digest(),Buffer.from(m[4],'hex'))) return null;
-      const row=lookup.get(m[2]);
+      const m=/^Bearer ((lb[12])\.([a-f0-9]{32})\.(iPhone|iPad)(?:\.(\d{13}))?)\.([a-f0-9]{64})$/.exec(header);
+      if (!m || (m[2]==='lb2')!==Boolean(m[5]) ||
+          !timingSafeEqual(createHmac('sha256',secret).update(m[1]).digest(),Buffer.from(m[6],'hex'))) return null;
+      const now=Date.now(), issued=m[5] ? Number(m[5]) : legacyStart;
+      if (issued>now+60_000 || now-issued>=lifetime) return null;
+      checkRegistry();
+      const id=m[3],row=lookup.get(id);
       if (row?.revoked) return null;
-      if (!row || Date.now()-row.seen>60000) add.run(m[2],m[3],Date.now());
-      return m[2];
+      if (!row) {
+        add.run(id,m[4],now);
+        if (lookup.get(id)?.revoked!==0) return null;
+      } else if (now-row.seen>60000) informational(touch,id);
+      return id;
     },
-    list:()=>list.all(),
-    revoke:id=>revoke.run(id).changes===1,
-    committed:id=>commit.run(Date.now(),id),
+    active(id) { checkRegistry(); return lookup.get(id)?.revoked===0; },
+    revoked(id) { checkRegistry(); return lookup.get(id)?.revoked===1; },
+    owns(id,hash,bytes) { return Boolean(has.get(id,hash,bytes)); },
+    uploaded(id,hash,bytes) {
+      checkRegistry();
+      record.run(hash,bytes,id);
+      if (!this.active(id)) throw Object.assign(new Error('Pairing revoked'),{status:401});
+    },
+    list() { checkRegistry(); return list.all(); },
+    revoke(id) { checkRegistry(); revoke.run(id); },
+    committed:id=>informational(commit,id),
     close:()=>db.close(),
   };
 }

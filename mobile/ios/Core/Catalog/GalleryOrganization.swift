@@ -20,6 +20,12 @@ enum PhotoSource: String, CaseIterable, Sendable {
 }
 
 extension AlbumLink {
+    func allowsMemberRemoval(writableNAS: Bool) -> Bool {
+        guard !locked, members == nil else { return false }
+        if filter["albumId"] != nil { return writableNAS }
+        return localID != nil && editable
+    }
+
     var folderDestination: Bool {
         localID == nil && filter["albumId"] == nil && filter["folderPath"] != nil &&
             (Int(filter["libraryId"] ?? "") ?? 0) > 0

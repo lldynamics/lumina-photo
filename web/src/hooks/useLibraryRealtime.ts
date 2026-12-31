@@ -23,6 +23,8 @@ import type {
   TagItem,
 } from '../lib/types';
 
+const PRIVACY_CHANGE_KEY = 'lumina.folder-access.changed.v1';
+
 export const IDLE_SCAN: ScanProgressEvent = {
   status: 'idle',
   libraryId: null,
@@ -58,7 +60,36 @@ function authScope(status: AuthStatusResponse | null): string {
 }
 
 export function useLibraryRealtime(onDataReload: () => void) {
-  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authStatus, commitAuthStatus] = useState<AuthStatusResponse | null>(null);
+  // Invalidate captured callbacks immediately, including those from providers
+  // that have already unmounted or a previous login of the same user.
+  const epoch = useRef(0);
+  const [privacyRefreshNonce, setPrivacyRefreshNonce] = useState(0);
+  const [remoteAccessRevision, setRemoteAccessRevision] = useState(0);
+  const [confirmedAccessRevision, setConfirmedAccessRevision] = useState(0);
+  const isCurrent = useCallback(() => epoch.current === privacyRefreshNonce, [privacyRefreshNonce]);
+  const bumpPrivacyRefresh = useCallback((notifyOtherTabs = false) => {
+    setPrivacyRefreshNonce(++epoch.current);
+    if (notifyOtherTabs) {
+      // Folder cookies are shared between tabs, while the SSE account identity
+      // can stay unchanged. Publish an invalidation only, never the target path.
+      try { localStorage.setItem(PRIVACY_CHANGE_KEY, Date.now() + '-' + performance.now()); }
+      catch { debugFallback('useLibraryRealtime.notifyFolderAccess'); }
+    }
+  }, []);
+  const account = useRef<AuthStatusResponse | null>(null);
+  const setAuthStatus = useCallback((next: AuthStatusResponse | null) => {
+    const prev = account.current;
+    const wasSignedIn = prev && (!prev.authRequired || prev.authenticated);
+    if (wasSignedIn && (!next || (next.authRequired && !next.authenticated) || authScope(prev) !== authScope(next))) {
+      bumpPrivacyRefresh();
+      window.history.replaceState(null, '', '/');
+    } else if (prev && !wasSignedIn && next?.authenticated) {
+      bumpPrivacyRefresh();
+    }
+    account.current = next;
+    commitAuthStatus(next);
+  }, [bumpPrivacyRefresh]);
   const [authChecked, setAuthChecked] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -68,6 +99,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
   const [folderScope, setFolderScope] = useState<string | null>(null);
   const [stats, setStats] = useState<LibraryStats | null>(null);
   const [albums, setAlbums] = useState<AlbumNode[]>([]);
+  const [albumScope, setAlbumScope] = useState<string | null>(null);
   const [smartAlbums, setSmartAlbums] = useState<SmartAlbum[]>([]);
   const [tags, setTags] = useState<TagItem[]>([]);
   const [memories, setMemories] = useState<MemoryYearGroup[]>([]);
@@ -85,6 +117,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
   const scanEvent = useRef(0);
   const aiEvent = useRef(0);
   const checked = authChecked && authStatus !== null && (!authStatus.authRequired || authStatus.authenticated);
+  const confirmingFolders = remoteAccessRevision !== confirmedAccessRevision;
   const scope = authScope(authStatus);
   const previousScope = useRef<string | null>(null);
   const changingAccess = useRef(false);
@@ -95,9 +128,11 @@ export function useLibraryRealtime(onDataReload: () => void) {
   onDataReloadRef.current = onDataReload;
 
   const checkAuthStatus = useCallback(async () => {
+    const started = epoch.current;
     const proof = sessionProof();
     try {
       const st = await api.getAuthStatus();
+      if (started !== epoch.current) return null;
       if (st.authRequired && !st.authenticated && proof === sessionProof()) {
         clearSessionProof();
       }
@@ -106,16 +141,30 @@ export function useLibraryRealtime(onDataReload: () => void) {
       setAuthChecked(true);
       return st;
     } catch (err) {
+      if (started !== epoch.current) return null;
       setAuthError((err as Error).message || '无法连接到相册服务');
       setAuthChecked(true);
       return null;
     }
-  }, []);
+  }, [setAuthStatus]);
 
-  // Initial auth handshake
+  // The navigation provider is absent during a remote recheck or logout.
+  // Back must not seed the replacement gallery with an old account entry.
+  useEffect(() => {
+    if (!confirmingFolders && (!authChecked || checked)) return;
+    const clearAccountEntry = () => {
+      if (window.history.state?.luminaNav) window.history.replaceState(null, '', '/');
+    };
+    clearAccountEntry();
+    window.addEventListener('popstate', clearAccountEntry);
+    return () => window.removeEventListener('popstate', clearAccountEntry);
+  }, [authChecked, checked, confirmingFolders]);
+
+  // Start each handshake after the previous gallery has unmounted, even if
+  // the server immediately confirms the same account.
   useEffect(() => {
     void checkAuthStatus();
-  }, [checkAuthStatus]);
+  }, [checkAuthStatus, remoteAccessRevision]);
 
   // Retry auth handshake automatically when PWA wakes up or regains network while offline.
   useEffect(() => {
@@ -141,6 +190,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
     sharedSmallThumbCache.setPersistenceAllowed(false);
     setStats(null);
     setAlbums([]);
+    setAlbumScope(null);
     setSmartAlbums([]);
     setTags([]);
     setMemories([]);
@@ -159,11 +209,12 @@ export function useLibraryRealtime(onDataReload: () => void) {
     void sharedSmallThumbCache.clearAll();
     clearAllUploadReceipts();
     resetRealtimeState();
-    setAuthStatus(prev => status ?? (prev ? { ...prev, authenticated: false, authRequired: true, currentUser: null } : {
+    const prev = account.current;
+    setAuthStatus(status ?? (prev ? { ...prev, authenticated: false, authRequired: true, currentUser: null } : {
       authRequired: true, authenticated: false, hasPasscode: true, isLoopback: false,
       requireOnLoopback: false, envManaged: false,
     }));
-  }, [resetRealtimeState]);
+  }, [resetRealtimeState, setAuthStatus]);
 
   const makeRefreshErrorHandler = useCallback(
     (proofAtStart: string | null) => (error: unknown) => {
@@ -181,37 +232,32 @@ export function useLibraryRealtime(onDataReload: () => void) {
     void clearSharedTargetCache();
     sharedSmallThumbCache.setScope(authScope(status));
     setAuthStatus(status);
-  }, [resetRealtimeState]);
+  }, [resetRealtimeState, setAuthStatus]);
 
-  const handleSseAccessChanged = useCallback(
-    (isClosed: () => boolean, reconnect: () => void) => {
-      if (isClosed() || changingAccess.current) return;
-      const proof = sessionProof();
-      void api
-        .getAuthStatus()
-        .then((status) => {
-          if (isClosed() || changingAccess.current || proof !== sessionProof()) return;
-          if (!status.authenticated) {
-            loseAccess(status, proof);
-            return;
-          }
-          if (authScope(status) === scope) {
-            setAuthStatus(status);
-            reconnect();
-            return;
-          }
-          transitionToAuthenticatedScope(status);
-        })
-        .catch(() => {
-          if (!isClosed() && !changingAccess.current) reconnect();
-        });
-    },
-    [loseAccess, scope, transitionToAuthenticatedScope],
-  );
+  const handleAccessChanged = useCallback(() => {
+    // A shared cookie or proof can change without changing the account ID.
+    // Never keep a mounted timeline, lightbox or folder route during recheck.
+    changingAccess.current = true;
+    bumpPrivacyRefresh();
+    setAuthChecked(false);
+    commitAuthStatus(null);
+    setAuthError(null);
+    resetRealtimeState();
+    sharedSmallThumbCache.setScope(null);
+    clearRecentFolders();
+    clearAllUploadReceipts();
+    void clearSharedTargetCache();
+    window.history.replaceState(null, '', '/');
+    setRemoteAccessRevision(revision => revision + 1);
+  }, [resetRealtimeState, bumpPrivacyRefresh]);
 
   const verifyAuthAndMaybeRetry = useCallback(
     (isClosed: () => boolean, scheduleRetry: () => void) => {
       if (isClosed()) return;
+      if (changingAccess.current) {
+        scheduleRetry();
+        return;
+      }
       const proof = sessionProof();
       void api
         .getAuthStatus()
@@ -235,17 +281,19 @@ export function useLibraryRealtime(onDataReload: () => void) {
   );
 
   useEffect(() => {
-    if (!checked) return;
-    let disposed = false;
     const reconnect = () => {
       systemReconnectRef.current?.(true);
       aiReconnectRef.current?.(true);
     };
-    const stop = watchSessionProof(reconnect, () => {
-      verifyAuthAndMaybeRetry(() => disposed, reconnect);
-    });
-    return () => { disposed = true; stop(); };
-  }, [checked, loseAccess, verifyAuthAndMaybeRetry]);
+    // Keep listening while a handshake is pending. A newer event invalidates
+    // any outstanding status response via the epoch in checkAuthStatus.
+    const stop = watchSessionProof(reconnect, handleAccessChanged);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === PRIVACY_CHANGE_KEY) handleAccessChanged();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => { stop(); window.removeEventListener('storage', onStorage); };
+  }, [handleAccessChanged]);
 
   const refreshResource = useCallback((resource: CatalogResource) => {
     const onRefreshError = makeRefreshErrorHandler(sessionProof());
@@ -268,9 +316,21 @@ export function useLibraryRealtime(onDataReload: () => void) {
         return requests.load(resource, api.getFolderAlbumTree, value => {
           setFolderTrees(value.libraries);
           setFolderScope(scope);
-        }, onRefreshError);
+          changingAccess.current = false;
+          setConfirmedAccessRevision(remoteAccessRevision);
+        }, error => {
+          onRefreshError(error);
+          if (changingAccess.current && !(error instanceof ApiHttpError && error.status === 401)) {
+            // Reuse the disconnected screen and its manual and online retries.
+            setAuthError((error as Error).message || '无法核对文件夹访问权限');
+            commitAuthStatus(null);
+          }
+        });
       case 'albums':
-        return requests.load(resource, api.getAlbums, value => setAlbums(value.albums), onRefreshError);
+        return requests.load(resource, api.getAlbums, value => {
+          setAlbums(value.albums);
+          setAlbumScope(scope);
+        }, onRefreshError);
       case 'smartAlbums':
         return requests.load(resource, api.getSmartAlbums, value => setSmartAlbums(value.smartAlbums), onRefreshError);
       case 'tags':
@@ -290,7 +350,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
         onDataReloadRef.current();
         return undefined;
     }
-  }, [requests, makeRefreshErrorHandler, scope, setScan, setAiStatus]);
+  }, [requests, makeRefreshErrorHandler, scope, setScan, setAiStatus, remoteAccessRevision]);
 
   const refreshCatalog = useCallback((change: CatalogChange, options?: CatalogRefreshOptions) => {
     if (options?.invalidatePending) requests.cancelAll();
@@ -300,7 +360,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
 
   useEffect(() => {
     if (!checked) {
-      if (!changingAccess.current) sharedSmallThumbCache.setScope(null);
+      sharedSmallThumbCache.setScope(null);
       return;
     }
     if (!checkedInitialUploadScope.current || previousScope.current !== scope) {
@@ -413,7 +473,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
       };
       nextEs.addEventListener('access-changed', () => {
         if (closedByCleanup || es !== nextEs) return;
-        handleSseAccessChanged(() => closedByCleanup || es !== nextEs, connect);
+        handleAccessChanged();
       });
       nextEs.addEventListener('disk', (ev) => {
         if (closedByCleanup || es !== nextEs) return;
@@ -471,7 +531,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
         es = null;
       }
     };
-  }, [checked, scope, refreshCatalog, handleSseAccessChanged, verifyAuthAndMaybeRetry, setScan]);
+  }, [checked, scope, refreshCatalog, handleAccessChanged, verifyAuthAndMaybeRetry, setScan]);
 
   useEffect(() => {
     if (!checked) return;
@@ -526,7 +586,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
       };
       nextEs.addEventListener('access-changed', () => {
         if (closedByCleanup || es !== nextEs) return;
-        handleSseAccessChanged(() => closedByCleanup || es !== nextEs, connect);
+        handleAccessChanged();
       });
       nextEs.addEventListener('status', (ev) => {
         if (closedByCleanup || es !== nextEs) return;
@@ -567,38 +627,48 @@ export function useLibraryRealtime(onDataReload: () => void) {
         es = null;
       }
     };
-  }, [checked, scope, refreshCatalog, refreshResource, handleSseAccessChanged, verifyAuthAndMaybeRetry, setAiStatus]);
+  }, [checked, scope, refreshCatalog, refreshResource, handleAccessChanged, verifyAuthAndMaybeRetry, setAiStatus]);
+
+  const guarded = useMemo(() => {
+    const forScope = <Args extends unknown[]>(commit: (...args: Args) => void) =>
+      (...args: Args) => { if (isCurrent()) commit(...args); };
+    return {
+      isCurrent, bumpPrivacyRefresh: forScope(bumpPrivacyRefresh),
+      refreshCatalog: forScope(refreshCatalog), resetRealtimeState: forScope(resetRealtimeState),
+      setAuthStatus: forScope((status: AuthStatusResponse | null) => {
+        if (authScope(status) !== authScope(account.current)) resetRealtimeState();
+        setAuthStatus(status);
+      }),
+      setFolderTrees: forScope(setFolderTrees),
+      setStats: forScope(setStats), setAlbums: forScope(setAlbums), setSmartAlbums: forScope(setSmartAlbums),
+      setTags: forScope(setTags), setAiStatus: forScope(setAiStatus),
+    };
+  }, [isCurrent, bumpPrivacyRefresh, refreshCatalog, resetRealtimeState, setAuthStatus, setAiStatus]);
 
   return useMemo(() => ({
+    ...guarded, privacyRefreshNonce, remoteAccessRevision,
     authScope: scope,
     authStatus,
-    setAuthStatus,
-    authChecked,
+    authChecked: authChecked && (!checked || !confirmingFolders),
     authError,
     retryAuth: checkAuthStatus,
     libraries,
     librariesLoaded,
     folderTrees,
-    setFolderTrees,
+    folderScope,
     stats,
-    setStats,
     albums,
-    setAlbums,
+    albumScope,
     smartAlbums,
-    setSmartAlbums,
     tags,
-    setTags,
     memories,
     memoriesFallback,
     diskLevel,
     scanStore,
     aiStore,
-    setAiStatus,
-    refreshCatalog,
-    resetRealtimeState,
   }), [
     scope, authStatus, authChecked, authError, checkAuthStatus, libraries, librariesLoaded, folderTrees, stats,
-    albums, smartAlbums, tags, memories, memoriesFallback, diskLevel, scanStore, aiStore, setAiStatus,
-    refreshCatalog, resetRealtimeState,
+    folderScope, albums, albumScope, smartAlbums, tags, memories, memoriesFallback, diskLevel, scanStore, aiStore,
+    guarded, privacyRefreshNonce, remoteAccessRevision, confirmingFolders, checked,
   ]);
 }

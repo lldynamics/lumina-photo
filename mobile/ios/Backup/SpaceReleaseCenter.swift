@@ -3,59 +3,33 @@ import UIKit
 
 // MARK: - Background Grace & Pause Control
 
-// lock protects both pause flags and the background task ID. Expiry and manual completion
-// each take the ID under lock, so only one of them ends the task on the main actor.
-private final class VerifySessionControl: @unchecked Sendable {
-    private let lock = NSLock()
+// Verification, manual pause, and UIKit expiration all run on the main actor.
+@MainActor
+private final class VerifySessionControl {
     private var pauseRequested = false
     private var pausedByBackground = false
-    private var bgTask: UIBackgroundTaskIdentifier = .invalid
+    private var activity: ChunkUploadActivity?
 
     func reset() {
-        lock.withLock {
-            pauseRequested = false
-            pausedByBackground = false
-        }
+        pauseRequested = false
+        pausedByBackground = false
     }
 
-    func requestStop() {
-        lock.withLock { pauseRequested = true }
-    }
+    func requestStop() { pauseRequested = true }
 
-    func state() -> (pause: Bool, background: Bool) {
-        lock.withLock { (pauseRequested, pausedByBackground) }
-    }
+    func state() -> (pause: Bool, background: Bool) { (pauseRequested, pausedByBackground) }
 
-    @MainActor
     func startBackgroundGrace() {
         endBackgroundGrace()
-        guard UIApplication.shared.applicationState != .background else { return }
-        let id = UIApplication.shared.beginBackgroundTask(withName: "空间释放核验") { [weak self] in
-            guard let self else { return }
-            let active: UIBackgroundTaskIdentifier = self.lock.withLock {
-                self.pauseRequested = true
-                self.pausedByBackground = true
-                let current = self.bgTask
-                self.bgTask = .invalid
-                return current
-            }
-            if active != .invalid {
-                Task { @MainActor in UIApplication.shared.endBackgroundTask(active) }
-            }
+        activity = ChunkUploadActivity(name: "空间释放核验") { [weak self] in
+            self?.pauseRequested = true
+            self?.pausedByBackground = true
         }
-        lock.withLock { bgTask = id }
     }
 
-    @MainActor
     func endBackgroundGrace() {
-        let active: UIBackgroundTaskIdentifier = lock.withLock {
-            let current = bgTask
-            bgTask = .invalid
-            return current
-        }
-        if active != .invalid {
-            UIApplication.shared.endBackgroundTask(active)
-        }
+        activity?.end()
+        activity = nil
     }
 }
 

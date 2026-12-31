@@ -1,5 +1,5 @@
 import { debugFallback } from '../lib/debug';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useSignalStore, useSnapshot } from '../hooks/useSignalStore';
 import { mergeViewerPage, updateViewerTrash, type ViewerTrash } from '../components/lightbox/mediaEdits';
 import { timelineGroupKey } from '../lib/timelineLayoutEngine';
@@ -15,14 +15,14 @@ import {
   type AppFolderPickerState,
   type AppShareTarget,
 } from '../lib/buildContextMenu';
-import { findFolderNode, flattenFolderTrees } from '../lib/folderTree';
+import { findFolderNode, flattenFolderTrees, unlockedRulePath } from '../lib/folderTree';
 import type { FileDrop } from '../lib/fileDrop';
 import { formatBytes } from '../lib/format';
 import { clearRecentFolders, clearSharedTargetCache, consumeSharedTargetFiles, parsePwaLaunchAction, transferLaunchFolder } from '../lib/mobileOrganize';
 import { sharedSmallThumbCache } from '../lib/thumbCache';
 import { clearAllUploadReceipts } from '../lib/uploadReceipts';
 import type {
-  ActiveFolderSelection, LibraryFolderTree, MediaFilterParams, MediaItem, SmartAlbum,
+  ActiveFolderSelection, FolderPrivacyRuleItem, LibraryFolderTree, MediaFilterParams, MediaItem, SmartAlbum,
 } from '../lib/types';
 import { useCatalog } from './CatalogContext';
 import { createAppContext } from './createAppContext';
@@ -86,6 +86,7 @@ function useOverlayController() {
   const latestRef = useRef({ catalog, nav, sel, viewerTrash });
   latestRef.current = { catalog, nav, sel, viewerTrash };
 
+  const { isCurrent } = catalog;
   const actions = useMemo(() => {
     const triggerRevealFromLightbox = (closingId: number | null) => {
       if (closingId === null) return;
@@ -107,11 +108,18 @@ function useOverlayController() {
       for (const id of ids.slice(0, 4)) {
         let it = s.loadedItemMapRef.current.get(id);
         if (!it) {
-          try { it = await api.getMediaDetail(id); s.loadedItemMapRef.current.set(id, it); }
-          catch { /* ignore missing or locked item */ debugFallback('OverlayContext.loadCompare'); }
+          try {
+            it = await api.getMediaDetail(id);
+            if (!isCurrent()) return;
+            s.loadedItemMapRef.current.set(id, it);
+          } catch {
+            if (!isCurrent()) return;
+            debugFallback('OverlayContext.loadCompare');
+          }
         }
         if (it?.mediaType === 'photo') list.push(it);
       }
+      if (!isCurrent()) return;
       if (list.length < 2) return cat.showToast('请至少选择 2 张照片进行并排对比');
       setCompareItems(list);
     };
@@ -122,12 +130,12 @@ function useOverlayController() {
       setBatchDateState({ mediaIds: ids, sampleItem: sample });
     };
 
-    const openFolderPrivacy = (libraryId: number, folderPath: string) => {
+    const openFolderPrivacy = (libraryId: number, folderPath: string, rule?: FolderPrivacyRuleItem) => {
       const trees = latestRef.current.catalog.folderTrees;
       const lib = trees.find((t) => t.libraryId === libraryId);
-      const libraryName = lib?.libraryName ?? `图库 #${libraryId}`;
+      const libraryName = rule?.libraryName ?? lib?.libraryName ?? `图库 #${libraryId}`;
       const found = folderPath ? findFolderNode(trees, libraryId, folderPath) : null;
-      const folder = folderPath ? found?.node : lib;
+      const folder = rule ?? (folderPath ? found?.node : lib);
       setFolderPrivacyTarget({
         libraryId, libraryName, folderPath,
         folderName: !folderPath ? libraryName : (found?.node?.name ?? folderPath.split('/').pop() ?? libraryName),
@@ -164,20 +172,23 @@ function useOverlayController() {
       n.resetNavigation(fullReset);
     };
 
-    const refreshAfterPrivacyChange = (nextLibraries: LibraryFolderTree[], displayOnly = false) => {
+    const refreshAfterPrivacyChange = (nextLibraries: LibraryFolderTree[], displayOnly = false, notice = '已更新文件夹隐私设置') => {
+      if (!isCurrent()) return;
       const { catalog: cat, nav: n, sel: s } = latestRef.current;
       if (displayOnly) {
         // Changing only All Photos visibility should not discard pending upload receipts or reset search.
         if (n.baseFilter.allPhotosView) s.clearSelectionAndCaches();
         cat.setFolderTrees(nextLibraries);
         cat.refreshCatalog('allPhotosVisibility', { updated: ['folders'], timeline: n.baseFilter.allPhotosView === true });
+        cat.completePrivacyRefresh(notice, false);
         return;
       }
       clearSensitiveClientState(false);
       cat.setFolderTrees(nextLibraries);
       cat.refreshCatalog('all', { updated: ['folders'], invalidatePending: true });
-      if (n.section === 'semantic' && n.semanticQuery) void n.runSemanticSearch({ query: n.semanticQuery });
-      else if (n.section === 'semantic') n.setTotalCount(0);
+      n.clearFilters();
+      if (n.section === 'semantic') n.selectSection('all');
+      cat.completePrivacyRefresh(notice);
     };
 
     return {
@@ -207,12 +218,13 @@ function useOverlayController() {
           let page = await api.getBucketMedia(edgeBucketKey, filter, undefined, {
             direction, cursor: `${edgeItem.takenAtTs}:${edgeItem.id}`,
           });
+          if (!isCurrent()) return;
           if (!page.items.length) {
             const adj = buckets[curBucketIdx + (direction === 'prev' ? -1 : 1)];
             if (!adj) return;
             page = await api.getBucketMedia(adj.bucket, filter, undefined, { direction });
           }
-          if (latestRef.current.nav.timelineBucketsRef.current !== context || !page.items.length) return;
+          if (!isCurrent() || latestRef.current.nav.timelineBucketsRef.current !== context || !page.items.length) return;
           const { viewerTrash: current } = latestRef.current;
           if (current.session !== session || lightboxIdRef.current === null) return;
           setLightboxItems(prev => mergeViewerPage(prev, page.items, direction, edgeItem.id, current.ids));
@@ -276,6 +288,7 @@ function useOverlayController() {
         // Refresh the grid and counters even when the server rejects this action.
         const res = await api.purgeMedia({ mediaIds: target, confirm: true, planId })
           .finally(() => cat.refreshCatalog('all'));
+        if (!isCurrent()) return;
         setPurgeTarget(null);
         s.handleClearSelection();
         const retained = res.retainedBytes ?? 0;
@@ -308,17 +321,21 @@ function useOverlayController() {
       clearSensitiveClientState,
       refreshAfterPrivacyChange,
       handleLockFolder: async (libraryId: number, folderPath: string) => {
+        if (!isCurrent()) return;
         const { catalog: cat } = latestRef.current;
         try {
-          refreshAfterPrivacyChange((await api.lockFolder({ libraryId, folderPath })).libraries);
-          cat.bumpPrivacyRefresh();
-          cat.showToast('已立即重新上锁该隐私文件夹');
+          const tree = cat.folderTrees.find(lib => lib.libraryId === libraryId);
+          await cat.privacyWrite(
+            () => api.lockFolder({ libraryId, folderPath: unlockedRulePath(tree, folderPath) }),
+            result => refreshAfterPrivacyChange(result.libraries, false, '已立即重新上锁该隐私文件夹'),
+          );
         } catch (err) { cat.showToast((err as Error).message || '上锁失败'); }
       },
       handleLogout: async () => {
         const { catalog: cat } = latestRef.current;
         try {
           const res = await api.logoutAdmin();
+          if (!isCurrent()) return;
           clearSensitiveClientState(true);
           void clearSharedTargetCache();
           cat.resetRealtimeState();
@@ -330,7 +347,16 @@ function useOverlayController() {
         }
       },
     };
-  }, []);
+  }, [isCurrent]);
+
+  const seenRemoteRevision = useRef(catalog.remoteAccessRevision);
+  useLayoutEffect(() => {
+    if (seenRemoteRevision.current !== catalog.remoteAccessRevision) {
+      seenRemoteRevision.current = catalog.remoteAccessRevision;
+      actions.clearSensitiveClientState();
+      nav.clearFilters();
+    }
+  }, [catalog.remoteAccessRevision, actions, nav]);
 
   const anyOverlayOpen =
     lightboxId !== null || triageOpen || settingsTab !== null || folderPrivacyTarget !== null ||
@@ -410,7 +436,7 @@ function useOverlayController() {
       // Always consume and clear the Web Share Target cache even for read-only accounts so shared files do not linger.
       const handoff = new URLSearchParams(search).get('handoff');
       void consumeSharedTargetFiles(handoff).then((files) => {
-        if (catalog.authScope !== latestRef.current.catalog.authScope) return;
+        if (!catalog.isCurrent()) return;
         if (!catalog.canEdit || !latestRef.current.catalog.canEdit) {
           catalog.showToast('当前账号为只读权限，无法导入系统分享的文件');
           return;
@@ -424,10 +450,10 @@ function useOverlayController() {
     }
   }, [catalog, nav, actions]);
 
-  const activeFolderNode = nav.activeFolder
-    ? findFolderNode(catalog.folderTrees, nav.activeFolder.libraryId, nav.activeFolder.folderPath)?.node
-    : null;
+  const activeFolderNode = nav.currentFolderInfo?.node;
   const redactFolderUrl = Boolean(
+    (nav.activeFolder && (!nav.currentFolderInfo || (nav.activeFolder.folderPath && !activeFolderNode))) ||
+    nav.isViewingLockedFolder ||
     nav.activeFolderLockState ||
     activeFolderNode?.isLocked ||
     activeFolderNode?.effectiveLocked ||

@@ -356,7 +356,7 @@ private struct NASDevice: View {
                     } header: {
                         Text("内网 / 外网双地址自动切换")
                     } footer: {
-                        Text("配置同一台 NAS 的备用 HTTPS 地址后，回家自动优先走局域网直连，外出自动切换外网；离线相册、缓存与草稿保持同一账号范围不分裂。留空保存即可清除备用地址。")
+                        Text("请先在主相册授权同一台 NAS 的备用 HTTPS 地址。保存时需连通主地址，旧版备用地址需重新保存。连接后优先走局域网，留空保存可清除备用地址。")
                     }
                     if let alternateError {
                         Text(alternateError).font(.footnote).foregroundStyle(.red)

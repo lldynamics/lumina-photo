@@ -75,7 +75,8 @@ struct RemoteRules: Decodable, Sendable {
             let supported: Set<String> = ["matchNone", "mediaType", "favoriteOnly", "inboxOnly", "minRating", "albumId",
                 "includeSubAlbums", "tagPath", "libraryId", "folderPath", "includeSubfolders", "search", "trashedOnly",
                 "screenshotsOnly", "minFileSizeBytes", "maxFileSizeBytes", "rawOnly", "hasLivePhotoOnly", "location",
-                "dateFrom", "dateTo", "recentDays", "personId", "groupPhotosOnly", "outsideAlbumsOnly", "city"]
+                "dateFrom", "dateTo", "recentDays", "personId", "groupPhotosOnly", "outsideAlbumsOnly", "city",
+                "namedLocationOnly", "overviewBucket"]
             var result = [String: String]()
             for (key, value) in filter {
                 guard supported.contains(key) else { return ["matchNone": "1"] }
@@ -164,6 +165,17 @@ struct StoryDraft: Sendable {
 }
 
 struct LibraryReport: Decodable, Sendable {
+    // Overview aggregates estimates separately. Date ranges overlap every year
+    // covered by an estimate, whereas an exact bucket must never include one.
+    private static func years(of key: String) -> ClosedRange<Int>? {
+        let fields = key.split(separator: "~", omittingEmptySubsequences: false)
+        guard let start = Int(key.prefix(4)), (1...9999).contains(start) else { return nil }
+        if fields.count == 1 { return start...start }
+        guard fields.count == 3, fields[0].count == 4, fields[1].count == 4,
+              let end = Int(fields[1]), (start...9999).contains(end) else { return nil }
+        return start...end
+    }
+
     struct Month: Decodable, Identifiable, Sendable {
         let month: String, type: String
         var count: Int
@@ -182,6 +194,10 @@ struct LibraryReport: Decodable, Sendable {
         var taken: Double
         var members: Set<String>?
         var id: String { day + ":" + city }
+        func includes(year: String) -> Bool {
+            guard let value = Int(year) else { return false }
+            return LibraryReport.years(of: day)?.contains(value) == true
+        }
         var named: Bool { !city.hasPrefix("坐标 ") }
         var region: String {
             guard named else { return "未命名地区" }
@@ -190,7 +206,7 @@ struct LibraryReport: Decodable, Sendable {
         }
         func link(year: String? = nil, exactDay: Bool = false) -> AlbumLink {
             var query = ["location": city]
-            if exactDay { query["dateFrom"] = day; query["dateTo"] = day }
+            if exactDay { query["overviewBucket"] = day }
             else if let year { query["dateFrom"] = year + "-01-01"; query["dateTo"] = year + "-12-31" }
             return AlbumLink(id: "visit." + (exactDay ? id : city) + (year ?? ""), title: city,
                              count: count, symbol: "map", filter: members == nil ? query : [:], members: members)
@@ -203,11 +219,29 @@ struct LibraryReport: Decodable, Sendable {
     var measured: Int { months.reduce(0) { $0 + ($1.measured ?? $1.count) } }
     var photos: Int { months.filter { $0.type == "photo" }.reduce(0) { $0 + $1.count } }
     var videos: Int { months.filter { $0.type == "video" }.reduce(0) { $0 + $1.count } }
-    var years: [String] { Set(months.map { String($0.month.prefix(4)) }.filter { Int($0) != nil && $0 != "0000" }).sorted(by: >) }
+    var years: [String] {
+        var covered = IndexSet()
+        for month in months {
+            if let range = Self.years(of: month.month) { covered.insert(integersIn: range) }
+        }
+        return covered.reversed().map { String(format: "%04d", $0) }
+    }
+
+    var topMonth: (String, Int)? {
+        var counts = [String: Int]()
+        for item in months {
+            let key = item.month
+            guard key.count == 7, key.dropFirst(4).first == "-", let year = Int(key.prefix(4)), year > 0,
+                  let month = Int(key.suffix(2)), (1...12).contains(month) else { continue }
+            counts[key, default: 0] += item.count
+        }
+        guard let peak = counts.keys.sorted().max(by: { counts[$0, default: 0] < counts[$1, default: 0] }) else { return nil }
+        return (String(peak.suffix(2)), counts[peak, default: 0])
+    }
 
     func cities(in year: String? = nil) -> [Visit] {
         var totals = [String: Visit]()
-        for visit in visits where year == nil || visit.day.hasPrefix(year! + "-") {
+        for visit in visits where year.map(visit.includes(year:)) != false {
             if totals[visit.city] == nil { totals[visit.city] = visit }
             else {
                 totals[visit.city]?.count += visit.count
@@ -262,6 +296,17 @@ struct WidgetFilter: Sendable {
     let source: String
     let skipScreenshots: Bool
     var excluded: Set<String>
+    var cachePolicy: String {
+        ReplicaState.digest(([source, String(skipScreenshots)] + excluded.sorted()).joined(separator: "\u{0}"))
+    }
+    func mayReuse(_ routes: [Route], policy: String?, session: GallerySession?, now: Date = Date()) -> Bool {
+        guard let scope, let session, session.scope == scope, !session.cookie.isEmpty,
+              session.expires > now, policy == cachePolicy else { return false }
+        let active = routes.filter { $0.expires > now }
+        return !active.isEmpty && active.allSatisfy {
+            $0.scope == scope && $0.source == source && $0.expires <= session.expires
+        }
+    }
     private var components: [Substring] { source.split(separator: ":", omittingEmptySubsequences: false) }
     var person: Int? { resource("person") }
     var album: Int? { resource("nasAlbum") }

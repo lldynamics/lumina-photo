@@ -726,6 +726,10 @@ enum GalleryFixtures {
         """
         let purge = try JSONDecoder().decode(NASPurgeResult.self, from: Data(purgeJSON.utf8))
         precondition(purge.purgedCount == 3 && purge.freedBytes == 15728640 && purge.errors.count == 1)
+        precondition(purge.retainedBytes == nil)
+        let retained = try JSONDecoder().decode(NASPurgeResult.self, from: Data(
+            #"{"purgedCount":1,"freedBytes":0,"retainedBytes":3048,"errors":[]}"#.utf8))
+        precondition(retained.freedBytes == 0 && retained.retainedBytes == 3048)
 
         let ruleJSON = """
         {"libraryId":1,"libraryName":"主库","folderPath":"私密","exclusionScope":"allPhotos","isExcluded":false,"isLocked":true,"isUnlocked":false,"lockUpdatedAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}

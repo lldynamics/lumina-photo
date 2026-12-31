@@ -7,6 +7,17 @@ export function browserAddressForListener(address) {
   return isIP(address) && !address.includes('%') ? address : null;
 }
 
+export function galleryOrigin(raw, variable) {
+  // An alias can receive live credentials. Never infer it from CORS or request headers.
+  const parsed = URL.parse(raw);
+  if (!parsed || !/^https:\/\/[^\s@/?#\\]+\/?$/i.test(raw) || parsed.protocol !== 'https:' ||
+      parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash ||
+      parsed.hostname.includes('*') || parsed.port === '0') {
+    throw new Error(`${variable} 必须是仅包含主机和端口的 HTTPS 地址`);
+  }
+  return parsed.origin;
+}
+
 function parseOrigin(value) {
   if (typeof value !== 'string') return null;
   try {

@@ -153,14 +153,17 @@ final class LargePreviewPool {
         order.removeAll()
     }
 
-    func cachedLocal(id: String) -> UIImage? {
-        images.object(forKey: ("local:" + id) as NSString)
+    private func localKey(_ photo: LocalPhoto) -> NSString {
+        "local:\(photo.id):\(photo.modified ?? 0)" as NSString
     }
 
-    func storeLocal(_ image: UIImage, id: String) {
-        let key = "local:" + id
+    func cachedLocal(_ photo: LocalPhoto) -> UIImage? {
+        images.object(forKey: localKey(photo))
+    }
+
+    func storeLocal(_ image: UIImage, photo: LocalPhoto) {
         let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
-        images.setObject(image, forKey: key as NSString, cost: max(1, cost))
+        images.setObject(image, forKey: localKey(photo), cost: max(1, cost))
     }
 
     func cached(_ photo: RemotePhoto, api: GalleryAPI) -> UIImage? {

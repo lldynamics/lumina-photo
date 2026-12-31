@@ -5,6 +5,51 @@ import { createTimelineMetadataLoader } from '../src/components/timeline/timelin
 import { api } from '../src/lib/api';
 import type { MediaItem } from '../src/lib/types';
 import { photo } from './fixtures/media';
+import { evictFurthestMetadata } from '../src/lib/timelineScheduler';
+
+test('eviction leaves headroom for subsequent batches while protecting the viewport', () => {
+  const ordered = Array.from({ length: 101 }, (_, i) => i);
+  const cache = new Map(ordered.map(id => [id, photo(id)]));
+  const index = new Map(ordered.map(id => [id, id]));
+  assert.ok(evictFurthestMetadata(cache, index, 0, 100, new Set([100])));
+  assert.equal(cache.size, 85);
+  assert.ok(cache.has(100) && cache.has(83) && !cache.has(84));
+  cache.set(84, photo(84));
+  assert.equal(evictFurthestMetadata(cache, index, 0, 100), false);
+});
+
+test('an older page cannot roll back an inline edit, resurrect a removed item or prefetch its thumbnail', async t => {
+  const { sharedSmallThumbCache } = await import('../src/lib/thumbCache');
+  const prefetched: number[] = [];
+  t.mock.method(sharedSmallThumbCache, 'requestBatch', (items: MediaItem[]) => {
+    prefetched.push(...items.map(item => item.id));
+  });
+  let finish!: () => void;
+  t.mock.method(api, 'getTimelineItemsByIds', () => new Promise(resolve => {
+    finish = () => resolve({ items: [photo(1), photo(2), photo(3)] });
+  }));
+  const loader = createTimelineMetadataLoader();
+  let currentItems = new Map([[1, photo(1)], [2, photo(2)]]);
+  loader.markStale([1, 2]);
+  loader.load({
+    ids: new Uint32Array([1, 2, 3]),
+    viewport: { visibleStartIdx: 0, visibleEndIdx: 3, overscanStartIdx: 0, overscanEndIdx: 3 },
+    idToIndex: new Map([[1, 0], [2, 1], [3, 2]]),
+    direction: 1, isScrubbing: false, isFastScrolling: false, activeFilter: {},
+    currentItems, useBatchThumbCache: true, isCurrent: () => true,
+    handleLocked: () => assert.fail(), setPageError: () => assert.fail(),
+    setItemsById: updater => { currentItems = typeof updater === 'function' ? updater(currentItems) : updater; },
+  });
+  prefetched.length = 0;
+  loader.supersede(1);
+  loader.supersede(2);
+  currentItems = new Map([[1, photo(1, { isFavorite: true })]]);
+  finish();
+  await setImmediate();
+  assert.equal(currentItems.get(1)?.isFavorite, true);
+  assert.ok(!currentItems.has(2) && currentItems.has(3));
+  assert.deepEqual(prefetched, [3]);
+});
 
 test('visible metadata takes priority and late completions cannot release or replace a new reservation', async (t) => {
   const requests: { ids: number[]; signal: AbortSignal; finish: (items: MediaItem[]) => void }[] =

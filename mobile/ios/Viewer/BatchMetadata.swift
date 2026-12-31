@@ -28,7 +28,7 @@ struct BatchDateSheet: View {
     private var remoteIDs: [Int] { items.compactMap { $0.remote?.id } }
     private var localIDs: [String] { items.compactMap { $0.local?.id } }
 
-    private var online: Bool { store.api != nil && !store.offline && store.api?.session.role != "viewer" }
+    private var online: Bool { store.api?.session.isReadOnly == false && !store.offline }
     private var device: Bool { editDevice && mode != 2 }
     private var nas: Bool { editNAS || mode == 2 }
     private var valid: Bool {
@@ -246,7 +246,7 @@ struct BatchTagAndRateSheet: View {
                             TextField("输入标签，如 家庭/出游", text: $newTag)
                                 .textInputAutocapitalization(.never)
                             Button("打标签") { Task { await mutateTag(newTag, remove: false) } }
-                                .disabled(newTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+                                .disabled(MediaTag.normalizedPath(newTag).isEmpty || busy)
                         }
                     }
                     if let issue { Text(issue).foregroundStyle(.red).font(.footnote) }
@@ -304,7 +304,7 @@ struct BatchTagAndRateSheet: View {
     }
 
     private func mutateTag(_ raw: String, remove: Bool) async {
-        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = MediaTag.normalizedPath(raw)
         guard !clean.isEmpty, !busy, let api = store.api, !store.offline, owner == store.visibleScope, !remoteIDs.isEmpty else { return }
         busy = true; issue = nil
         defer { busy = false }
@@ -342,7 +342,7 @@ struct TagsManagerView: View {
                         TextField("多级标签，例如 风景/海边", text: $newPath)
                             .textInputAutocapitalization(.never)
                         Button("创建") { Task { await create() } }
-                            .disabled(newPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy || store.offline)
+                            .disabled(MediaTag.normalizedPath(newPath).isEmpty || busy || store.offline)
                     }
                 }
             }
@@ -421,7 +421,7 @@ struct TagsManagerView: View {
     }
 
     private func create() async {
-        let clean = newPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = MediaTag.normalizedPath(newPath)
         guard !clean.isEmpty, let api = store.api else { return }
         busy = true; issue = nil
         defer { busy = false }
@@ -437,7 +437,7 @@ struct TagsManagerView: View {
     }
 
     private func rename(_ tag: MediaTag) async {
-        let clean = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = MediaTag.normalizedPath(renameText)
         guard !clean.isEmpty, let api = store.api else { return }
         busy = true; issue = nil
         defer { busy = false; renaming = nil }

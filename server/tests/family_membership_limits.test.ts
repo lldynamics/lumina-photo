@@ -103,6 +103,22 @@ test('album summaries and item cursors preserve ordering, cover and privacy with
   assert.equal((await app.inject('/api/family/1/items')).statusCode, 403);
 });
 
+test('membership attempts have an actor budget and uniform responses for ineligible accounts', async t => {
+  const { post, db } = fixture(t);
+  assert.equal((await post('', {name:'Album'})).statusCode, 200);
+  db.exec("UPDATE users SET role='viewer' WHERE id=2");
+  const add = (username: string) => post('/1/member', {username, role:'add'});
+  const denied = await add('eli');
+  assert.equal(denied.statusCode, 403);
+  for (let i = 1; i < 30; i++) {
+    const missing = await add('missing');
+    assert.equal(missing.statusCode, denied.statusCode);
+    assert.deepEqual(missing.json(), denied.json());
+  }
+  assert.equal((await add('eli')).statusCode, 429);
+  assert.equal((await post('/1/member', {username:'missing', role:'remove'})).statusCode, 429);
+});
+
 test('family write bursts are limited independently by actor and action', async t => {
   const { post, login } = fixture(t);
   for (let i=0; i<30; i++) assert.equal((await post('', {name:'album'+i})).statusCode, 200);

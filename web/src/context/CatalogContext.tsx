@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useOptionalSnapshot, useSignalStore, useSnapshot } from '../hooks/useSignalStore';
 import { useLibraryRealtime } from '../hooks/useLibraryRealtime';
 import { api } from '../lib/api';
+import { hasUnlockedFolders } from '../lib/folderTree';
 import { getUserPermissions } from '../lib/permissions';
 import {
   loadMapPreferences, loadUserPreferences, normalizeUserPreferences,
@@ -39,7 +40,12 @@ function useCatalogController() {
   const [reloadToken, setReloadToken] = useState(0);
   const triggerReload = useCallback(() => setReloadToken((t) => t + 1), []);
   const realtime = useLibraryRealtime(triggerReload);
-  const { authStatus, setFolderTrees, setAlbums, setTags } = realtime;
+  const { authStatus, setFolderTrees, setAlbums, setTags, privacyRefreshNonce, isCurrent } = realtime;
+
+  const privateSession = useMemo(
+    () => realtime.folderScope !== realtime.authScope || hasUnlockedFolders(realtime.folderTrees),
+    [realtime.folderScope, realtime.authScope, realtime.folderTrees],
+  );
 
   const mapUser = authStatus?.authenticated ? authStatus.currentUser : null;
   const mapOwner = mapUser ? JSON.stringify([mapUser.id, mapUser.username]) : null;
@@ -56,11 +62,40 @@ function useCatalogController() {
     [sharedPreferences, mapOverride, mapOwner, savedMapPreferences],
   );
 
-  const [privacyRefreshNonce, setPrivacyRefreshNonce] = useState(0);
   const toastStore = useSignalStore<ToastState[]>([]);
   const setToasts = toastStore.set;
   const toastSeqRef = useRef(0);
-  useEffect(() => { setToasts([]); }, [realtime.authScope, privacyRefreshNonce, setToasts]);
+  const privacyWriteStore = useSignalStore<number | null>(null);
+  // Each privacy mutation replaces the entire unlock state. Claim the current
+  // generation synchronously, including across different dialogs in this tab.
+  const privacyWrite = useCallback(async <T,>(request: () => Promise<T>, apply: (value: T) => void) => {
+    if (!isCurrent() || privacyWriteStore.getSnapshot() === privacyRefreshNonce) return;
+    privacyWriteStore.set(privacyRefreshNonce);
+    try {
+      const value = await request();
+      if (isCurrent()) apply(value);
+    } catch (error) {
+      if (isCurrent()) throw error;
+    } finally {
+      if (privacyWriteStore.getSnapshot() === privacyRefreshNonce) privacyWriteStore.set(null);
+    }
+  }, [isCurrent, privacyRefreshNonce, privacyWriteStore]);
+  const nextNotice = useRef<{ scope: string; generation: number; message: string } | null>(null);
+  const { authScope, bumpPrivacyRefresh } = realtime;
+  const completePrivacyRefresh = useCallback((message: string, notifyOtherTabs = true) => {
+    if (!isCurrent()) return;
+    nextNotice.current = { scope: authScope, generation: privacyRefreshNonce + 1, message };
+    bumpPrivacyRefresh(notifyOtherTabs);
+  }, [isCurrent, authScope, privacyRefreshNonce, bumpPrivacyRefresh]);
+  React.useLayoutEffect(() => {
+    // Clear previous items and actions. Only a generic confirmation for the
+    // immediately following generation of this same account may survive.
+    const notice = nextNotice.current;
+    nextNotice.current = null;
+    setToasts(notice && notice.scope === authScope && notice.generation === privacyRefreshNonce && isCurrent()
+      ? [{ id: ++toastSeqRef.current, message: notice.message, expiresAt: performance.now() + 3500 }]
+      : []);
+  }, [authScope, privacyRefreshNonce, isCurrent, setToasts]);
   // Expiration continues while the stack is hidden behind an overlay.
   useEffect(() => {
     let timer: number | undefined;
@@ -84,6 +119,7 @@ function useCatalogController() {
 
   const actions = useMemo(() => {
     const showToast = (msg: string, options?: { action?: ToastAction; durationMs?: number }) => {
+      if (!isCurrent()) return;
       const duration = options?.durationMs ?? (options?.action ? 5500 : 3500);
       const next = { id: ++toastSeqRef.current, message: msg, action: options?.action, expiresAt: performance.now() + duration };
       setToasts(queue => enqueueToast(queue, next));
@@ -130,7 +166,6 @@ function useCatalogController() {
         const now = performance.now();
         setToasts(queue => pauseToast(queue, id, pause, now));
       },
-      bumpPrivacyRefresh: () => setPrivacyRefreshNonce((n) => n + 1),
       showToast,
       updatePreferences: (patch: Partial<UserPreferences>) => {
         if (patch.themeMode) rememberVariant(patch.themeMode);
@@ -144,6 +179,7 @@ function useCatalogController() {
       createFolderAlbum: async (libraryId: number, parentPath: string, name: string) => {
         try {
           const res = await api.createFolderAlbum(libraryId, parentPath, name);
+          if (!isCurrent()) return null;
           setFolderTrees(res.libraries);
           showToast(`已创建相册文件夹「${res.folderPath}」`);
           return res.folderPath;
@@ -176,17 +212,22 @@ function useCatalogController() {
         }
       },
     };
-  }, [triggerReload, setFolderTrees, setAlbums, setTags, setToasts]);
+  }, [triggerReload, setFolderTrees, setAlbums, setTags, setToasts, isCurrent]);
 
   return useMemo(() => ({
-    ...realtime, ...actions,
+    ...realtime, ...actions, privateSession, privacyWrite, privacyWriteStore, completePrivacyRefresh,
     reloadToken, privacyRefreshNonce, preferences, darkMode, toastStore,
     userRole: perms.userRole, canEdit: perms.canEdit, isAdmin: perms.isGlobalAdmin, canShareAlbum: perms.canShareAlbum,
-  }), [realtime, actions, reloadToken, privacyRefreshNonce, preferences, darkMode, toastStore, perms.userRole, perms.canEdit, perms.isGlobalAdmin, perms.canShareAlbum]);
+  }), [realtime, actions, privateSession, privacyWrite, privacyWriteStore, completePrivacyRefresh, reloadToken, privacyRefreshNonce, preferences, darkMode, toastStore, perms.userRole, perms.canEdit, perms.isGlobalAdmin, perms.canShareAlbum]);
 }
 
 const [CatalogCtx, useCatalog] = createAppContext<ReturnType<typeof useCatalogController>>('useCatalog');
 export { useCatalog };
+
+export function useFolderPrivacyWrite() {
+  const { privacyWrite, privacyWriteStore, privacyRefreshNonce } = useCatalog();
+  return { run: privacyWrite, busy: useSnapshot(privacyWriteStore) === privacyRefreshNonce };
+}
 
 export function useScanProgress() {
   return useSnapshot(useCatalog().scanStore);

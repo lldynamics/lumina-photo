@@ -1,9 +1,10 @@
+import { useSessionProofVersion } from '../hooks/useSessionProofVersion';
 import { debugFallback } from '../lib/debug';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronRight, Download, EyeOff, Folder, FolderPlus, Layers, Lock, Share2, ShieldCheck, Unlock,
 } from 'lucide-react';
-import { useCatalog } from '../context/CatalogContext';
+import { useCatalog, useFolderPrivacyWrite } from '../context/CatalogContext';
 import { useNavigationWithCount } from '../context/NavigationContext';
 import { useOverlayActions } from '../context/OverlayContext';
 import { useSelectionActions } from '../context/SelectionContext';
@@ -14,7 +15,9 @@ const HEADER_BTN =
   'px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1';
 
 export const FolderAlbumHeader: React.FC = () => {
+  useSessionProofVersion();
   const catalog = useCatalog();
+  const privacy = useFolderPrivacyWrite();
   const nav = useNavigationWithCount();
   const { setInboxHeaderHidden } = nav;
   const sel = useSelectionActions();
@@ -115,14 +118,14 @@ export const FolderAlbumHeader: React.FC = () => {
           </div>
           <div className="flex items-center gap-1.5">
             <button
-              type="button" onClick={() => void ov.handleLockFolder(af.libraryId, af.folderPath)}
+              type="button" disabled={privacy.busy} onClick={() => void ov.handleLockFolder(af.libraryId, af.folderPath)}
               className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium flex items-center gap-1"
             >
               <Lock className="w-3 h-3" />立即上锁
             </button>
             {catalog.isAdmin && (
               <button
-                type="button" onClick={() => ov.openFolderPrivacy(af.libraryId, af.folderPath)}
+                type="button" disabled={privacy.busy} onClick={() => ov.openFolderPrivacy(af.libraryId, af.folderPath)}
                 className="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-600/50 text-amber-800 dark:text-amber-200 hover:bg-amber-100/70 dark:hover:bg-amber-900/40 font-medium"
               >
                 访问锁设置

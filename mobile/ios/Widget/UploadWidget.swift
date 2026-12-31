@@ -37,6 +37,7 @@ struct RefreshUploadWidgetIntent: AppIntent {
 struct SnapshotEntry: TimelineEntry {
     var date = Date()
     let progress: TransferSnapshot
+    var stale: Bool { progress.isStale(at: date) || progress.isStale }
 }
 
 struct UploadTimeline: TimelineProvider {
@@ -49,10 +50,14 @@ struct UploadTimeline: TimelineProvider {
     func getTimeline(in context: Context, completion: @escaping (Timeline<SnapshotEntry>) -> Void) {
         let current = TransferSnapshot.read()
         // Only schedule periodic refreshes while an active upload is running; idle updates are pushed by the app.
-        let policy: TimelineReloadPolicy = (current.running && !current.isStale)
-            ? .after(Date(timeIntervalSinceNow: 900))
-            : .never
-        completion(Timeline(entries: [SnapshotEntry(progress: current)], policy: policy))
+        let now = Date()
+        var entries = [SnapshotEntry(date: now, progress: current)]
+        if let stale = current.staleDate, stale > now, !current.isStale(at: now) {
+            entries.append(SnapshotEntry(date: stale, progress: current))
+            completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(900))))
+        } else {
+            completion(Timeline(entries: entries, policy: .never))
+        }
     }
 }
 
@@ -270,7 +275,7 @@ private struct UploadWidgetEntryView: View {
                     fraction: p.fraction,
                     isComplete: isComplete,
                     hasError: p.errors > 0,
-                    isStale: p.isStale
+                    isStale: entry.stale
                 )
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
@@ -278,7 +283,7 @@ private struct UploadWidgetEntryView: View {
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                         Spacer(minLength: 4)
-                        StatusPill(value: p, stale: p.isStale)
+                        StatusPill(value: p, stale: entry.stale)
                         Button(intent: RefreshUploadWidgetIntent()) {
                             Image(systemName: "arrow.clockwise")
                                 .font(.caption2.weight(.semibold))
@@ -313,7 +318,7 @@ private struct UploadWidgetEntryView: View {
             .containerBackground(for: .widget) { ambientBackground }
         default:
             VStack(alignment: .leading, spacing: 5) {
-                UploadMeter(value: entry.progress, showRefresh: true)
+                UploadMeter(value: entry.progress, showRefresh: true, stale: entry.stale)
                 if let last = entry.progress.lastSuccess {
                     Text("上次成功 \(last.formatted(date: .numeric, time: .shortened))")
                         .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
@@ -426,20 +431,22 @@ struct DownloadMeter: View {
 struct DownloadLiveWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: DownloadActivity.self) { context in
-            DownloadMeter(value: context.state, darkSurface: true)
+            DownloadMeter(value: context.state.display(stale: context.isStale), darkSurface: true)
+                .privacySensitive()
                 .padding()
                 .activityBackgroundTint(WidgetPalette.twilightTop.opacity(0.92))
                 .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Label(context.state.title, systemImage: "arrow.down.circle.fill")
+                    Label(context.state.display(stale: context.isStale).title, systemImage: "arrow.down.circle.fill")
+                        .privacySensitive()
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(WidgetPalette.brightTeal)
                         .lineLimit(1)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    if context.state.running && !context.state.speed.isEmpty {
+                    if !context.isStale && context.state.running && !context.state.speed.isEmpty {
                         Text(context.state.speed).font(.caption.monospacedDigit()).foregroundStyle(WidgetPalette.brightTeal)
                     } else {
                         Text("\(context.state.done)/\(context.state.total)").font(.caption.monospacedDigit())

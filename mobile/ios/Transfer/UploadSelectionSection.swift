@@ -114,7 +114,10 @@ struct UploadSelectionSection: View {
                         Button("选择更多可访问照片") {
                             if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive }),
                                let root = scene.keyWindow?.rootViewController {
-                                PHPhotoLibrary.shared().presentLimitedLibraryPicker(from: root) { @Sendable [work] _ in
+                                var presenter = root
+                                while let presented = presenter.presentedViewController { presenter = presented }
+                                guard !presenter.isBeingDismissed else { return }
+                                PHPhotoLibrary.shared().presentLimitedLibraryPicker(from: presenter) { @Sendable [work] _ in
                                     Task { @MainActor in
                                         work.preflight = nil
                                         await work.refreshLibrary(requestAccess: false)

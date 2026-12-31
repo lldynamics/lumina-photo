@@ -1,3 +1,4 @@
+import { useSessionProofVersion } from '../../hooks/useSessionProofVersion';
 import { useEffect, useRef, useState } from 'react';
 import { Heart, Image, MessageCircle, Send } from 'lucide-react';
 import { useCatalog } from '../../context/CatalogContext';
@@ -12,6 +13,7 @@ import { ErrorBanner } from '../shared/ModalShell';
 const labels = { add: '添加了照片或视频', cover: '设置了相册封面', like: '赞了这一项', comment: '评论了这一项' };
 
 function Feed({ first, albumId, mediaId }: { first: Activity; albumId: number; mediaId?: number }) {
+  useSessionProofVersion();
   const { setToolDialog } = useOverlay();
   const [older, setOlder] = useState<FamilyEvent[]>([]);
   const [more, setMore] = useState(first.more);

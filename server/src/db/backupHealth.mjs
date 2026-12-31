@@ -16,10 +16,31 @@ export function aggregateHealth(db, cutoff) {
   return { originals, receipts };
 }
 
+/** @param {import('node:sqlite').DatabaseSync} db */
+export function aggregateBackupCounts(db) {
+  return db
+    .prepare(
+      `
+      SELECT
+        (SELECT COUNT(*) FROM media WHERE deleted_at IS NULL) AS total_media,
+        (SELECT COUNT(*) FROM media WHERE deleted_at IS NULL AND is_favorite = 1) AS favorites,
+        (SELECT COUNT(*) FROM media WHERE deleted_at IS NULL AND rating > 0) AS rated,
+        (SELECT COUNT(*) FROM albums) AS albums,
+        (SELECT COUNT(*) FROM smart_albums) AS smart_albums,
+        (SELECT COUNT(*) FROM tags) AS tags,
+        (SELECT COUNT(DISTINCT p.id) FROM people p
+         JOIN media_faces mf ON mf.person_id = p.id
+         JOIN media m ON m.id = mf.media_id WHERE m.deleted_at IS NULL) AS people,
+        (SELECT COUNT(*) FROM media_ai_state WHERE ocr_text IS NOT NULL AND TRIM(ocr_text) != '') AS ocr_text_cnt
+      `,
+    )
+    .get();
+}
+
 if (parentPort && workerData?.healthDatabase) {
   const db = new DatabaseSync(workerData.healthDatabase, { readOnly: true });
   try {
     db.exec('PRAGMA busy_timeout=5000; PRAGMA query_only=ON; BEGIN');
-    parentPort.postMessage(aggregateHealth(db, workerData.cutoff));
+    parentPort.postMessage(workerData.summary ? aggregateBackupCounts(db) : aggregateHealth(db, workerData.cutoff));
   } finally { db.close(); }
 }

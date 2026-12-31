@@ -68,6 +68,7 @@ extension GalleryViewer {
             actions.favorite([current], value: !liked, store: store, work: work, both: hasBoth)
         }
         .accessibilityValue(favorite.description)
+        .disabled(current.local == nil && store.api?.session.isReadOnly != false)
         .foregroundStyle(liked ? Color.pink : .white)
         .symbolEffect(.bounce, value: liked)
         .sensoryFeedback(.impact(weight: .light), trigger: liked)
@@ -88,15 +89,20 @@ extension GalleryViewer {
 
     func copyPicture() {
         guard !copying else { return }
+        if current.remote != nil && store.hasUnlockedFolders {
+            notice = String(localized: "请先锁定隐私文件夹，再复制图片。")
+            return
+        }
         copying = true
         let item = current, scope = store.visibleScope, access = store.api
         Task {
             defer { copying = false }
             do {
-                let input = try await PictureSource.read(item, store: store, original: false)
+                let input = try await PictureSource.read(item, store: store, original: false, preferHDR: false)
                 let edit = Adjustments.read(Adjustments.key(item, scope))
                 let output = try await PictureRenderer.shared.render(input, edit: edit)
-                guard store.visibleScope == scope, access?.matchesAccess(store.api) != false, item.id == current.id else { return }
+                guard store.visibleScope == scope, access?.matchesAccess(store.api) != false, item.id == current.id,
+                      item.remote == nil || (access?.session.isLocked == false && access?.unlockCookie == nil) else { return }
                 UIPasteboard.general.image = output
                 queued = GalleryToast("已复制当前图片")
             } catch { notice = error.localizedDescription }

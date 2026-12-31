@@ -68,6 +68,7 @@ export const AppOverlays: React.FC = () => {
             <Lightbox
               notifications={<ToastStack allowUndo viewer />}
               items={ov.lightboxItems}
+              trashFilter={nav.baseFilter}
               currentId={ov.lightboxId}
               onClose={ov.closeLightbox}
               onChangeId={ov.setLightboxId}
@@ -254,13 +255,19 @@ export const AppOverlays: React.FC = () => {
               onToggleFavorite={async (item) => {
                 try {
                   const updated = await api.updateMedia(item.id, { isFavorite: !item.isFavorite });
+                  if (!catalog.isCurrent()) return;
+                  sel.loadedItemMapRef.current.set(updated.id, updated);
                   ov.setCompareItems((prev) =>
                     prev ? prev.map((it) => (it.id === item.id ? { ...it, ...updated } : it)) : null,
                   );
                   sel.emitInlineMutation({ type: 'patch', id: updated.id, patch: { isFavorite: updated.isFavorite } });
                   nav.patchSemanticMedia(updated);
-                  // DuplicatesView applies the same patch and reranks immediately.
-                  catalog.refreshCatalog('marks', { timeline: false });
+                  // DuplicatesView applies the patch locally. Filtered views
+                  // may need to remove the item from their result set.
+                  catalog.refreshCatalog('marks', {
+                    timeline: nav.section !== 'duplicates' &&
+                      (STRUCTURAL_SECTIONS.has(nav.section) || nav.hasFilters || Boolean(nav.debouncedSearch)),
+                  });
                 } catch (err) {
                   catalog.showToast((err as Error).message || '更新收藏状态失败');
                 }
@@ -296,11 +303,9 @@ export const AppOverlays: React.FC = () => {
           <ErrorBoundary title="文件夹隐私设置加载失败" onReset={() => ov.setFolderPrivacyTarget(null)}>
             <FolderPrivacyModal
               open target={ov.folderPrivacyTarget} onClose={() => ov.setFolderPrivacyTarget(null)}
-              onUpdated={({ libraries: nextLibraries, displayOnly }) => {
-                ov.refreshAfterPrivacyChange(nextLibraries, displayOnly);
-                catalog.bumpPrivacyRefresh();
+              onUpdated={({ libraries: nextLibraries, displayOnly, notice }) => {
+                ov.refreshAfterPrivacyChange(nextLibraries, displayOnly, notice);
               }}
-              onNotify={catalog.showToast}
             />
           </ErrorBoundary>
         )}

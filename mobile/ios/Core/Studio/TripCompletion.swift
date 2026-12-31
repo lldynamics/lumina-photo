@@ -33,8 +33,8 @@ struct TripCriteria: Codable, Sendable, Equatable {
             criteria.end = WallDate.date(year + "-12-31")
         }
         guard !region.isEmpty else { return criteria }
-        let matches = visits.filter { $0.region == region && (year.isEmpty || $0.day.hasPrefix(year + "-")) }
-        let days = matches.map(\.day).filter { $0 != WallDate.unknown }
+        let matches = visits.filter { $0.region == region && (year.isEmpty || $0.includes(year: year)) }
+        let days = matches.map(\.day).filter { $0 != WallDate.unknown && !$0.contains("~") }
         if let first = days.min(), let last = days.max(),
            WallDate.date(first) != .distantPast, WallDate.date(last) != .distantPast {
             criteria.start = WallDate.date(first)
@@ -47,6 +47,17 @@ struct TripCriteria: Codable, Sendable, Equatable {
     }
 
     var span: SelectionSpan { SelectionSpan(.range, start: start, end: end) }
+
+    // The catalog reports the primary resource only. A receipt's total bytes
+    // also include Live Photo motion and any adjustment resources.
+    static func primarySizes(_ photos: [LocalPhoto], keys: [String: LocalFingerprint]) -> Set<Int64> {
+        Set(photos.compactMap { photo in
+            guard let fingerprint = keys[photo.id], fingerprint.modified == photo.modified,
+                  fingerprint.key == photo.identity else { return nil }
+            return fingerprint.primaryBytes
+        })
+    }
+
     var terms: [String] {
         places.components(separatedBy: CharacterSet(charactersIn: "、,，\n"))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }

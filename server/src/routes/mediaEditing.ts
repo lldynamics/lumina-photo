@@ -1,6 +1,6 @@
 import { debugFallback } from '../services/logger.js';
 import { historicalDateUpdate,
-  rememberEditedOriginal, manualDateBuckets, editSelectionChanged, editPages, assertEditSelection } from './mediaEdits.js';
+  rememberEditedOriginal, editDateFormatter, manualDateBuckets, editSelectionChanged, editPages, assertEditSelection } from './mediaEdits.js';
 import { validateHistoricalDate } from '../dateEstimate.js';
 import { retainedFileLookup } from '../media/libraryRoots.js';
 import fs from 'node:fs';
@@ -13,6 +13,7 @@ import { editPageVersion } from '../db/timelineQueries.js';
 import {
   cloneMediaRow,
   getMediaDetail,
+  getMediaItemsByIds,
   recomputeOrganizedFlag,
   resolveEditOriginal,
   syncMediaFts,
@@ -112,6 +113,7 @@ export function registerMediaEditing(app: FastifyInstance, context: MediaContext
     withTransaction(db, () => {
       assertEditSelection(db, body.mediaIds, mediaIds, body, getAllowedLibraryIds(req), readCurrentUnlocks(req));
       if (mode === 'offset' || (mode === 'set' && baseSetDate)) {
+        const formatter = editDateFormatter(body.timeZone);
         const rows = db
           .prepare('SELECT id, taken_at_ts FROM media WHERE id IN (SELECT value FROM json_each(?)) ORDER BY taken_at_ts ASC, id ASC')
           .all(mediaIdsJson) as Array<{ id: number | bigint; taken_at_ts: number | bigint }>;
@@ -121,7 +123,8 @@ export function registerMediaEditing(app: FastifyInstance, context: MediaContext
         const deltaMs = mode === 'offset' ? Math.round(Number(body.offsetMinutes) * 60_000) : 0;
         const baseTs = baseSetDate?.getTime() ?? 0;
         rows.forEach((r, idx) => {
-          const b = manualDateBuckets(new Date(mode === 'offset' ? toNumber(r.taken_at_ts) + deltaMs : baseTs + idx * incSec * 1000));
+          const instant = new Date(mode === 'offset' ? toNumber(r.taken_at_ts) + deltaMs : baseTs + idx * incSec * 1000);
+          const b = manualDateBuckets(instant, formatter);
           upd.run(b.takenAt, b.takenAtTs, b.monthBucket, b.dayBucket, nowIso, toNumber(r.id));
         });
       }
@@ -154,6 +157,24 @@ export function registerMediaEditing(app: FastifyInstance, context: MediaContext
   });
 
   const inFlightMediaTransforms = new Set<number>();
+
+  const editSource = (req: FastifyRequest, id: number) => getMediaItemsByIds(db, [id], {
+    allowedLibraryIds: getAllowedLibraryIds(req) ?? undefined, unlockedFolderKeys: [...readCurrentUnlocks(req)],
+    includeExcludedForVerify: true,
+  }, true)[0];
+  const checkEditVersion = (req: FastifyRequest, id: number) => {
+    const expected = (req.body as { expectedSourceVersion?: string } | undefined)?.expectedSourceVersion;
+    if (expected !== undefined && (!expected || editSource(req, id)?.sourceVersion !== expected)) {
+      throw Object.assign(new Error('原件已变化，请重新选择'), { statusCode: 409 });
+    }
+  };
+  const editedDetail = (req: FastifyRequest, id: number, allowed: number[] | null) => {
+    const source = editSource(req, id);
+    return {
+      ...getMediaDetail(db, id, allowed, readCurrentUnlocks(req))!,
+      sourceVersion: source?.sourceVersion, contentKey: source?.contentKey,
+    };
+  };
 
   const loadEditablePhoto = (
     req: FastifyRequest,
@@ -218,6 +239,7 @@ export function registerMediaEditing(app: FastifyInstance, context: MediaContext
     try {
       const result = await scanner.withWatchSuppressed([info.libraryId], async () => {
         assertCurrentAccess(req, id);
+        checkEditVersion(req, id);
         return await fn();
       });
       assertCurrentAccess(req, id);
@@ -284,29 +306,40 @@ export function registerMediaEditing(app: FastifyInstance, context: MediaContext
           { media: info, absPath, edit: { ...edited, orientation: 1, fullHash: edited.outputHash }, faceTransform: transformOpts },
           ai,
         );
-        return { ok: true, saveMode: 'replace' as const, originalBackup: edited.originalBackup, media: getMediaDetail(db, id, allowed, readCurrentUnlocks(req))! };
+        return { ok: true, saveMode: 'replace' as const, originalBackup: edited.originalBackup, media: editedDetail(req, id, allowed) };
       });
     }
 
+    const destDir = path.dirname(absPath);
+    const releaseStaging = acquireActiveStagingPath(destDir);
     inFlightMediaTransforms.add(id);
     try {
       const rowFull = db.prepare('SELECT * FROM media WHERE id = ?').get(id) as Record<string, unknown>;
       const folderPath = String(rowFull.folder_path ?? '');
-      if (getBlockingLockForFolder(db, info.libraryId, folderPath, getUnlockedFolderKeys(req))) {
-        return reply.code(403).send({ error: '所在文件夹已上锁，请先解锁后再另存副本', folderLocked: true });
-      }
+      const checkCopy = () => {
+        assertCurrentAccess(req, id);
+        checkEditVersion(req, id);
+        const current = db.prepare(`SELECT 1 FROM media m JOIN libraries l ON m.library_id=l.id
+          WHERE m.id=? AND m.library_id=? AND m.rel_path=? AND m.deleted_at IS NULL AND l.root_path=?
+            AND m.indexed_file_revision IS ? AND m.source_epoch IS ?`)
+          .get(id, info.libraryId, info.relPath, info.rootPath, rowFull.indexed_file_revision as string | null, rowFull.source_epoch as string | null);
+        if (!current) throw editSelectionChanged();
+        if (getBlockingLockForFolder(db, info.libraryId, folderPath, readCurrentUnlocks(req))) {
+          throw Object.assign(new Error('所在文件夹已上锁，请先解锁后再另存副本'), { statusCode: 403 });
+        }
+      };
+      checkCopy();
 
       const rendered = await renderTransformedPhotoCopyBuffer(cfg, absPath, info.ext, transformOpts, {
         libraryRoot: info.rootPath,
         expectedHash: await indexedEditHash(info),
-        checkAccess: () => assertCurrentAccess(req, id),
+        checkAccess: checkCopy,
       });
       const tmpStageDir = await fsPromises.mkdtemp(path.join(cfg.tmpDir, 'transform-copy-'));
       const desiredName = `${path.parse(info.filename).name}_edited.${rendered.outExt}`;
       const tmpSourceFile = path.join(tmpStageDir, desiredName);
       try {
         await fsPromises.writeFile(tmpSourceFile, rendered.buffer);
-        const destDir = path.dirname(absPath);
         const reserved = retainedFileLookup(db, new Set());
         const copyResult = await scanner.withWatchSuppressed([info.libraryId], async () =>
           transferMediaFiles(
@@ -325,7 +358,7 @@ export function registerMediaEditing(app: FastifyInstance, context: MediaContext
               ]);
               const nowIso = new Date().toISOString();
 
-              assertCurrentAccess(req, id);
+              checkCopy();
               let createdId = 0;
               withTransaction(db, () => {
                 createdId = cloneMediaRow(
@@ -367,19 +400,22 @@ export function registerMediaEditing(app: FastifyInstance, context: MediaContext
               return createdId;
             },
             reserved,
+            false,
+            checkCopy,
           ),
         );
 
         invalidateFolderTreeCache(info.rootPath);
         assertCurrentAccess(req, id);
         assertCurrentAccess(req, copyResult);
-        return { ok: true, saveMode: 'copy' as const, createdMediaId: copyResult, media: getMediaDetail(db, copyResult, allowed, readCurrentUnlocks(req))! };
+        return { ok: true, saveMode: 'copy' as const, createdMediaId: copyResult, media: editedDetail(req, copyResult, allowed) };
       } finally {
         await fsPromises.rm(tmpStageDir, { recursive: true, force: true }).catch(() => debugFallback('media.removeStage'));
       }
     } catch (err) {
       return sendRouteError(reply, err);
     } finally {
+      releaseStaging();
       inFlightMediaTransforms.delete(id);
     }
   });
@@ -435,7 +471,7 @@ export function registerMediaEditing(app: FastifyInstance, context: MediaContext
         markSuperseded(info.libraryId, info.rootPath, displacedFromRoot);
       }
       await refreshEditedPhotoIndex(db, cfg, { media: info, absPath, edit: { ...rev, fullHash: original.originalHash } }, ai);
-      return { ok: true, media: getMediaDetail(db, id, allowed, readCurrentUnlocks(req))! };
+      return { ok: true, media: editedDetail(req, id, allowed) };
     });
   });
 }

@@ -16,6 +16,15 @@ private actor RestoredDirectories {
         }
         let fm = FileManager.default
         let scratch = URL(fileURLWithPath: CommandLine.arguments[1])
+        let prior = scratch.appending(path: "LuminaSample-" + UUID().uuidString)
+        let unrelated = scratch.appending(path: "LuminaSample-personal")
+        let link = scratch.appending(path: "LuminaSample-" + UUID().uuidString)
+        try fm.createDirectory(at: prior, withIntermediateDirectories: false)
+        try fm.createDirectory(at: unrelated, withIntermediateDirectories: false)
+        try fm.createSymbolicLink(at: link, withDestinationURL: unrelated)
+        BackupSample.cleanInterruptedSamples(in: scratch)
+        precondition(!fm.fileExists(atPath: prior.path))
+        precondition(fm.fileExists(atPath: unrelated.path) && fm.fileExists(atPath: link.path))
         let picture = URL(fileURLWithPath: CommandLine.arguments[2])
         let clip = scratch.appending(path: "test.mov")
         let pairID = UUID().uuidString

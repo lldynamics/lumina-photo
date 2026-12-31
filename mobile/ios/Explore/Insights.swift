@@ -203,8 +203,8 @@ private actor PhotoReader {
     problem = nil
     do { try await reader.save([:]) } catch { problem = error.localizedDescription }
   }
-  func run(_ photos: [LocalPhoto], again: Bool = false, sceneLabels: Bool = true) async {
-    guard !running else { return }
+  func run(_ photos: [LocalPhoto], again: Bool = false, sceneLabels: Bool = true) async -> Bool {
+    guard !running else { return false }
     generation += 1
     let token = generation
     running = true
@@ -218,7 +218,7 @@ private actor PhotoReader {
     defer { if generation == token { running = false } }
     do {
       for (i, photo) in photos.enumerated() {
-        if token != generation { return }
+        if token != generation { return false }
         if Task.isCancelled { break }
         progress = i + 1
         if !again, let old = records[photo.id], old.modified == photo.modified, old.bytes > 0,
@@ -228,7 +228,7 @@ private actor PhotoReader {
         }
         do {
           let value = try await reader.inspect(photo, sceneLabels: sceneLabels)
-          guard generation == token else { return }
+          guard generation == token else { return false }
           if records[photo.id]?.ocrReady == true { ocrCount -= 1 }
           if value.ocrReady { ocrCount += 1 }
           records[photo.id] = value
@@ -241,7 +241,7 @@ private actor PhotoReader {
         }
         if changed >= checkpoint && Date() >= publishAt {
           await regroup(photos, token)
-          guard generation == token else { return }
+          guard generation == token else { return false }
           checkpoint = min(2048, checkpoint * 2)
           changed = 0
           publishAt = Date().addingTimeInterval(4)
@@ -249,11 +249,15 @@ private actor PhotoReader {
         // Grow checkpoint spacing as the index grows to avoid repeated full-library writes.
         if (i + 1).isMultiple(of: min(5000, 250 << min(5, i / 2000))) { try await reader.save(records) }
       }
-      guard generation == token else { return }
+      guard generation == token else { return false }
       try await reader.save(records)
       await regroup(photos, token)
       if (skipped > 0 || failed > 0) && generation == token { problem = "跳过 \(skipped) 项，失败 \(failed) 项。可先在系统相册下载原件再重试。" }
-    } catch { if generation == token { problem = error.localizedDescription } }
+      return generation == token && !Task.isCancelled
+    } catch {
+      if generation == token { problem = error.localizedDescription }
+      return false
+    }
   }
 }
 

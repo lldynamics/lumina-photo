@@ -133,18 +133,25 @@ export function classifyFile(filename: string): ClassifiedFile | null {
   };
 }
 
+export function liveMotionMime(filename: string): string {
+  return path.extname(filename).toLowerCase() === '.mp4' ? MIME_MAP.mp4 : MIME_MAP.mov;
+}
+
 /** Preserve an established pair when several formats share a stem; only infer unambiguous new pairs. */
 export function livePairCandidates<T extends { classified: ClassifiedFile; relPath: string }>(
-  files: T[], previous?: (photo: T) => string | null | undefined,
+  files: T[], previous?: (photo: T) => string | null | undefined, explicitPair = false,
 ) {
   const photos = files.filter(file => file.classified.mediaType === 'photo');
-  const movies = files.filter(file => file.classified.ext === 'mov');
-  if (photos.length === 1 && movies.length === 1) return { photo: photos[0], mov: movies[0] };
+  // MP4 is also a common unrelated clip. Only accept it via a phone manifest
+  // or when a previous import already established this exact pair.
+  const candidates = files.filter(file => file.classified.ext === 'mov' || file.classified.ext === 'mp4');
   if (previous) {
     for (const photo of photos) {
-      const mov = movies.find(file => file.relPath === previous(photo));
+      const mov = candidates.find(file => file.relPath === previous(photo));
       if (mov) return { photo, mov };
     }
   }
+  const movies = explicitPair ? candidates : candidates.filter(file => file.classified.ext === 'mov');
+  if (photos.length === 1 && movies.length === 1) return { photo: photos[0], mov: movies[0] };
   return null;
 }

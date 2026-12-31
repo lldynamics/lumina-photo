@@ -128,7 +128,7 @@ struct WallPhotoTile: View {
                     }
                 }
             }
-            if let album, AlbumMembershipActions.canRemoveFrom(album) {
+            if let album, album.allowsMemberRemoval(writableNAS: !store.offline && store.api?.session.isReadOnly == false) {
                 Button("从本相册移出", systemImage: "rectangle.stack.badge.minus") {
                     guard !actions.busy else { return }
                     actions.busy = true
@@ -140,7 +140,7 @@ struct WallPhotoTile: View {
                             actions.toast = GalleryToast(String(localized: "已从「\(album.title)」移出"))
                         } catch { actions.message = error.localizedDescription }
                     }
-                }.disabled(actions.busy || (album.filter["albumId"] != nil && (store.offline || store.api?.session.isReadOnly != false)))
+                }.disabled(actions.busy)
             }
             Divider()
             Button("删除", systemImage: "trash", role: .destructive) { commands.requestRemoval([item]) }

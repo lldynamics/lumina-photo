@@ -18,6 +18,7 @@ import {
 } from '../db/queries.js';
 import type { MediaAccessGuard } from '../media/accessGuard.js';
 import { rootAvailable } from '../media/libraryRoots.js';
+import { liveMotionMime } from '../media/formats.js';
 import { ShareStorage } from '../media/shareStorage.js';
 import { normalizeFolderPath } from '../media/folderPath.js';
 import {
@@ -298,8 +299,9 @@ function loadValidShare(db: DatabaseSync, token: string, reply: FastifyReply) {
   const row = readSharePolicy(db, token, reply);
   if (!row) return null;
   if (row.share_type === 'folder') {
-    const lib = db.prepare('SELECT root_path FROM libraries WHERE id=?').get(toNumber(row.library_id));
-    if (!lib || !row.folder_identity || sharedFolderIdentity(String(lib.root_path), String(row.folder_path ?? '')) !== row.folder_identity) {
+    const lib = db.prepare('SELECT root_path,root_identity FROM libraries WHERE id=?').get(toNumber(row.library_id));
+    if (!lib || !rootAvailable(String(lib.root_path), lib.root_identity) || !row.folder_identity ||
+        sharedFolderIdentity(String(lib.root_path), String(row.folder_path ?? '')) !== row.folder_identity) {
       reply?.code(404).send({ error: '分享文件夹已变更，请重新创建链接' });
       return null;
     }
@@ -428,8 +430,10 @@ export function registerShareRoutes(
       if (body.folderPath !== undefined && typeof body.folderPath !== 'string') {
         return reply.code(400).send({ error: '无效的文件夹路径' });
       }
-      const lib = db.prepare('SELECT id, root_path FROM libraries WHERE id = ?').get(libraryId);
-      if (!lib) return reply.code(404).send({ error: '图库目录不存在' });
+      const lib = db.prepare('SELECT id, root_path, root_identity FROM libraries WHERE id = ?').get(libraryId);
+      if (!lib || !rootAvailable(String(lib.root_path), lib.root_identity)) {
+        return reply.code(404).send({ error: '图库目录不存在或不可用' });
+      }
       let normalizedFolderPath = '';
       try {
         normalizedFolderPath = body.folderPath ? normalizeFolderPath(body.folderPath) : '';
@@ -843,7 +847,7 @@ export function registerShareRoutes(
       if (transcode && !isDownload) {
         checkCurrentAccess(req, share, mediaId);
         return await serveVideoOrLiveStream(req, reply, {
-          cfg, filePath: absPath, mimeType: 'video/quicktime', cacheControl: 'private, no-store',
+          cfg, filePath: absPath, mimeType: liveMotionMime(absPath), cacheControl: 'private, no-store',
           libraryRoot: info.rootPath,
           transcode: true,
           shareId: share.id,
@@ -851,7 +855,7 @@ export function registerShareRoutes(
           checkAccess: mediaGuard(req, share, mediaId),
         });
       }
-      const output = await videoOutput(req, reply, share, info, absPath, 'video/quicktime');
+      const output = await videoOutput(req, reply, share, info, absPath, liveMotionMime(absPath));
       checkCurrentAccess(req, share, mediaId);
       const dlName = output.converted ? `${path.parse(info.filename).name}.mp4` : path.basename(info.livePhotoRelPath!);
       return await serveVideoOrLiveStream(req, reply, {
@@ -886,7 +890,7 @@ export function registerShareRoutes(
             photoSource = stripped.buffer;
             photoExt = stripped.downloadExt;
           }
-          const liveOut = await videoOutput(req, reply, share, info, liveAbs, 'video/quicktime');
+          const liveOut = await videoOutput(req, reply, share, info, liveAbs, liveMotionMime(liveAbs));
           return { photoSource, photoExt, liveSourcePath: liveOut.file, liveConverted: liveOut.converted };
         },
       });
@@ -969,7 +973,7 @@ export function registerShareRoutes(
             const live = resolveSafeMediaPath(info.rootPath, info.livePhotoRelPath);
             const liveSt = await fsPromises.stat(live);
             if (info.livePhotoSize !== null && liveSt.size !== info.livePhotoSize) throw new Error('实况视频大小已变化');
-            const out = await videoOutput(req, reply, share, info, live, 'video/quicktime');
+            const out = await videoOutput(req, reply, share, info, live, liveMotionMime(live));
             await appendZipFile(archive, raw, out.file, entry.motion, out.converted ? null : info.livePhotoSize, check, out.converted ? undefined : info.rootPath);
           } catch (liveErr) {
             if (signal.aborted || liveErr instanceof ShareAccessRevokedError) throw liveErr;

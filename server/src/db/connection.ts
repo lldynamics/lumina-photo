@@ -5,7 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isMainThread } from 'node:worker_threads';
-import { privacyCaseFold, privacyExactPath, replaceFolderPrefix } from './privacyCaseFold.js';
+import { filesystemCaseFold, privacyCaseFold, privacyExactPath, replaceFolderPrefix } from './privacyCaseFold.js';
 
 let sqliteSupportVerified = false;
 
@@ -43,6 +43,9 @@ export function registerPathFunctions(db: DatabaseSync): void {
   );
   db.function('lumina_privacy_fold', { deterministic: true }, (value) =>
     typeof value === 'string' ? privacyCaseFold(value) : null,
+  );
+  db.function('lumina_path_fold', { deterministic: true }, (value) =>
+    typeof value === 'string' ? filesystemCaseFold(value) : null,
   );
   db.function('lumina_privacy_exact', { deterministic: true }, (value) =>
     typeof value === 'string' ? privacyExactPath(value) : null,

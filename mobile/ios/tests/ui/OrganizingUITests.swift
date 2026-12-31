@@ -58,6 +58,23 @@ extension GalleryUITests {
         }
     }
 
+    @MainActor func testTriageSwipeWithoutCachedCover() throws {
+        try run("-Triage", options: ["-NoTriageCovers"]) { app in
+            let card = app.descendants(matching: .any)["triage.card"].firstMatch
+            XCTAssertTrue(card.waitForExistence(timeout: 7))
+            tap(app.buttons["跳过"], app)
+            expect(card, label: "第 2 项，照片")
+            tap(app.buttons["撤销"], app)
+            expect(card, label: "第 1 项，照片")
+            // Start away from the centered fallback icon and the bottom gradient.
+            let start = card.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.35))
+            start.press(forDuration: 0.06, thenDragTo: start.withOffset(CGVector(dx: -165, dy: 0)))
+            expect(card, label: "第 2 项，照片")
+            tap(app.buttons["撤销"], app)
+            expect(card, label: "第 1 项，照片")
+        }
+    }
+
     @MainActor func testTriageSkipSwipesAndFinalReview() throws {
         try run("-Triage") { app in
             let card = app.descendants(matching: .any)["triage.card"].firstMatch

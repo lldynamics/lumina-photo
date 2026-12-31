@@ -57,8 +57,13 @@ enum PhotoRemovalFixtures {
     static func run() async throws {
         let first = LocalPhoto(id: "one", date: .distantPast, modified: 1, video: false, live: false,
                                duration: 0, favorite: false, identity: photo(1).identity)
-        let second = LocalPhoto(id: "two", date: .distantPast, modified: 1, video: true, live: false,
+        var second = LocalPhoto(id: "two", date: .distantPast, modified: 1, video: true, live: false,
                                 duration: 1, favorite: false, backed: true)
+        for stamp in [nil, Date().addingTimeInterval(-601), Date().addingTimeInterval(60)] {
+            second.releaseProofAt = stamp
+            precondition(RemovalPlan([GalleryItem(local: second)], session: session).unverified == 1)
+        }
+        second.releaseProofAt = Date()
         let pair = GalleryItem(local: first, remote: photo(1))
         let phone = GalleryItem(local: second)
         let nas = GalleryItem(local: nil, remote: photo(2))
@@ -69,6 +74,8 @@ enum PhotoRemovalFixtures {
         precondition(plan.warning(.both).contains("iCloud") && plan.warning(.both).contains("唯一副本"))
         precondition(!plan.warning(.nas).contains("iCloud") && !plan.warning(.nas).contains("唯一副本"))
         precondition(RemovalPlan([phone], session: session).choices == [.device])
+        precondition(RemovalPlan([phone], session: session).unverified == 0)
+        precondition(RemovalPlan([phone], session: session, queue: ["two": .waiting]).unverified == 1)
         precondition(RemovalPlan([nas], session: session).choices == [.nas])
         precondition(RemovalPlan([], session: nil).choices.isEmpty)
         var library = Library()

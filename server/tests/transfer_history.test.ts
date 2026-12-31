@@ -53,7 +53,13 @@ test('upload history groups by device, pages, filters, isolates members and repl
   assert.equal((await get('user=lee')).json().entries.length, 1);
   assert.equal((await get('until=100')).json().entries.length, 0);
   assert.equal((await get('from=350&until=100')).statusCode, 400);
+  recordTransfer(db, { ...base, source: 'web', userId: 42, status: 'partial', errorCount: 2 });
+  recordTransfer(db, { ...base, source: 'web', userId: 43, status: 'cancelled', errorCount: 1 });
+  assert.deepEqual((await get('status=errors')).json().entries.map((row: {status: string}) => row.status),
+    ['cancelled', 'partial', 'failed']);
+  assert.equal((await get('status=failed')).json().entries.length, 1);
   role = 'member';
+  assert.deepEqual((await get('status=errors')).json().entries.map((row: {status: string}) => row.status), ['partial']);
   assert.equal((await get('device=p1')).json().entries.length, 0);
   assert.equal((await get()).json().devices.length, 0);
   assert.equal((await get('source=local')).json().entries.length, 0);

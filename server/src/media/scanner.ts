@@ -131,10 +131,10 @@ export class ScanManager extends EventEmitter {
       const omit = appStorageExclusion(String(lib.root_path), cfg);
       if (omit) excluded.set(toNumber(lib.id), omit);
     }
-    this.storageReady = excluded.size ? this.protectLegacyStorage(excluded).catch(error => {
+    this.storageReady = this.protectLegacyStorage(excluded).catch(error => {
       this.storageReady = undefined;
       throw error;
-    }) : Promise.resolve();
+    });
     return this.storageReady;
   }
 
@@ -146,8 +146,18 @@ export class ScanManager extends EventEmitter {
 
   private async protectLegacyStorage(excluded: Map<number, (rel: string) => boolean>): Promise<void> {
     const db = this.db;
-    db.function('lumina_reserved_media_path', (id, rel) =>
-      Number(typeof rel === 'string' && Boolean(excluded.get(toNumber(id))?.(rel))));
+    // Look up the current root in the transaction, including for registrations
+    // made after startup. Cache path resolution, never the library ID binding.
+    const rules = new Map<string, ReturnType<typeof appStorageExclusion>>();
+    db.function('lumina_reserved_media_path', (root, rel, motion) => {
+      if (typeof root !== 'string') return 1;
+      if (!rules.has(root)) {
+        if (rules.size >= 1024) rules.clear();
+        rules.set(root, appStorageExclusion(root, this.cfg));
+      }
+      const omit = rules.get(root);
+      return Number(Boolean(omit && ((typeof rel === 'string' && omit(rel)) || (typeof motion === 'string' && omit(motion)))));
+    });
     const removed = new Map<number, number[]>();
     const faceIds = db.prepare('SELECT id FROM media_faces WHERE media_id=?');
     const deleteFts = db.prepare('DELETE FROM media_fts WHERE rowid=?');
@@ -157,13 +167,12 @@ export class ScanManager extends EventEmitter {
       // to this running configuration and are never exported in a user's backup.
       for (const [name, operation] of [['insert', 'INSERT'], ['update', 'UPDATE OF library_id,rel_path,live_photo_rel_path']]) {
         db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS lumina_reserved_${name} BEFORE ${operation} ON main.media
-          WHEN lumina_reserved_media_path(NEW.library_id, NEW.rel_path)
-            OR lumina_reserved_media_path(NEW.library_id, NEW.live_photo_rel_path)
+          WHEN lumina_reserved_media_path((SELECT root_path FROM libraries WHERE id=NEW.library_id), NEW.rel_path, NEW.live_photo_rel_path)
           BEGIN SELECT RAISE(ABORT,'应用数据目录不能作为照片来源'); END`);
       }
       for (const library of excluded.keys()) {
         const rows = db.prepare(`SELECT id FROM media WHERE library_id=?
-          AND lumina_reserved_media_path(library_id,rel_path)`).all(library);
+          AND lumina_reserved_media_path((SELECT root_path FROM libraries WHERE id=?),rel_path,NULL)`).all(library, library);
         for (const row of rows) {
           const id = toNumber(row.id);
           removed.set(id, faceIds.all(id).map(f => toNumber(f.id)));
@@ -171,7 +180,7 @@ export class ScanManager extends EventEmitter {
           deleteRow.run(id);
         }
         db.prepare(`UPDATE media SET live_photo_rel_path=NULL, live_photo_size=NULL
-          WHERE library_id=? AND lumina_reserved_media_path(library_id,live_photo_rel_path)`).run(library);
+          WHERE library_id=? AND lumina_reserved_media_path((SELECT root_path FROM libraries WHERE id=?),live_photo_rel_path,NULL)`).run(library, library);
       }
       if (removed.size) reconcilePeopleIntegrity(db);
     });
@@ -840,7 +849,7 @@ export class ScanManager extends EventEmitter {
     });
     if (!toExtract || this.stopping) return;
     if (!await this.extractAndCommit(scan, toExtract, missing.existingRowsById, privacyRulesSnapshot)) return;
-    if (!await updateLivePairs(scan, changedMotions, pendingPairs, id => this.canAbsorbMovie(id))) return;
+    if (!await updateLivePairs(scan, changedMotions, pendingPairs, (id, owner) => this.livePhotos.canAbsorbMovie(id, owner))) return;
 
     const canPrune = !!opts?.forcePrune && !reconnect && !failedDirs.length && !legacyMoves.length;
     if (!await markOrPruneMissing(scan, missing.missingById, seenRelPaths, canPrune,

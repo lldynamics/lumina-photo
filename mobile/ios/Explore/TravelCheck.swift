@@ -22,11 +22,13 @@ struct TravelCheck: View {
         if store.offline {
             return saved.map { AlbumLink(id: $0.source, title: $0.title, count: $0.entries.count, symbol: "arrow.down.circle") }
         }
-        return (store.albums + store.folders).filter { !$0.locked }
+        return (store.albums + store.folders).filter { !$0.locked && !$0.unlocked }
     }
     private var links: [AlbumLink] { catalog.filter { selected.contains($0.id) } }
     private var pending: [DownloadJob] {
-        center.jobs.filter { $0.phase != .finished && selected.contains($0.source ?? "") }
+        guard scope == store.visibleScope, store.api?.unlockCookie == nil else { return [] }
+        let visible = Set(links.map(\.id))
+        return center.jobs.filter { $0.phase != .finished && visible.contains($0.source ?? "") }
     }
     private var repairs: [TravelPack] {
         guard checked == signature, scope == store.visibleScope else { return [] }
@@ -35,13 +37,15 @@ struct TravelCheck: View {
     private var space: TravelPack.Space { TravelPack.space(packs, free: free) }
     private var size: Int64 { packs.reduce(0) { TravelPack.sum($0, $1.required) } }
     private var signature: String {
-        "\(store.visibleScope?.uuidString ?? "")-\(store.offlineGeneration)-\(store.offline)-\(retry)-" +
+        "\(store.api?.unlockEpoch.uuidString ?? "")-\(store.offlineGeneration)-\(store.offline)-\(retry)-" +
         links.map { "\($0.id):\($0.count)" }.sorted().joined(separator: "|")
     }
 
     var body: some View {
         List {
-            if let api = store.api {
+            if store.api?.unlockCookie != nil {
+                Text("请先锁定隐私文件夹，再检查或更新离线旅行包。")
+            } else if let api = store.api {
                 if !packs.isEmpty, checked == signature { overview }
                 dates(api.session)
                 Section {
@@ -67,7 +71,7 @@ struct TravelCheck: View {
                     Text(store.offline ? "离线中。仅按上次下载的清单检查，联网后请核对 NAS 变化。" :
                             "选择后自动核对照片、视频和实况两部分的内容指纹。只检查本应用内的离线副本。")
                 }
-                if !packs.isEmpty {
+                if !packs.isEmpty, checked == signature {
                     capacity
                     ForEach(packs, id: \.link.id) { pack in
                         packSummary(pack)
@@ -84,7 +88,11 @@ struct TravelCheck: View {
         }
         .navigationTitle("离线旅行包")
         .task(id: store.visibleScope) {
-            guard let account = store.visibleScope, scope != account else { return }
+            guard scope != store.visibleScope else { return }
+            selected = []
+            saved = []
+            scope = nil
+            guard let account = store.visibleScope else { return }
             let prefs = UserDefaults.standard
             let key = "travelPack." + account.uuidString
             if let date = prefs.object(forKey: key + ".end") as? Date,
@@ -95,7 +103,7 @@ struct TravelCheck: View {
             }
             scope = account
         }
-        .task(id: store.offlineGeneration) {
+        .task(id: "\(store.visibleScope?.uuidString ?? "")-\(store.offlineGeneration)") {
             guard let account = store.visibleScope else { return }
             do {
                 let entries = try await OfflineFiles.shared.list(account)
@@ -209,10 +217,11 @@ struct TravelCheck: View {
     }
 
     private func remember() {
-        guard let scope, scope == store.visibleScope else { return }
+        guard let scope, scope == store.visibleScope, store.api?.unlockCookie == nil else { return }
         let key = "travelPack." + scope.uuidString
         let prefs = UserDefaults.standard
-        prefs.set(Array(selected), forKey: key)
+        let privateIDs = Set(store.folders.filter { $0.locked || $0.unlocked }.map(\.id))
+        prefs.set(Array(selected.subtracting(privateIDs)), forKey: key)
         prefs.set(departure, forKey: key + ".start")
         prefs.set(returning, forKey: key + ".end")
     }
@@ -225,7 +234,8 @@ struct TravelCheck: View {
         packs = []
         issue = nil
         progress = nil
-        guard let api = store.api, !links.isEmpty else { return }
+        guard let api = store.api, api.unlockCookie == nil, !api.session.isLocked,
+              scope == api.session.scope, !links.isEmpty else { return }
         progress = "正在检查原件…"
         defer { if !Task.isCancelled { progress = nil } }
         do {
@@ -233,18 +243,19 @@ struct TravelCheck: View {
             for link in links {
                 let pack = try await OfflineFiles.shared.travel(link, api: api, cache: store.cache, offline: store.offline) { done, total in
                     Task { @MainActor in
-                        if current == inspection && progress != nil && store.visibleScope == api.session.scope { progress = "\(link.title) · \(done)/\(total)" }
+                        if current == inspection && progress != nil && api.matchesAccess(store.api) { progress = "\(link.title) · \(done)/\(total)" }
                     }
                 }
                 try Task.checkCancellation()
+                guard api.matchesAccess(store.api) else { return }
                 result.append(pack)
             }
-            guard store.visibleScope == api.session.scope, current == inspection, input == signature else { return }
+            guard api.matchesAccess(store.api), current == inspection, input == signature else { return }
             free = availableSpace()
             packs = result
             checked = input
         } catch {
-            guard !Task.isCancelled, api.session.scope == store.visibleScope else { return }
+            guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
             issue = error.localizedDescription
             await store.handle(error, scope: api.session.scope)
         }
@@ -259,7 +270,7 @@ struct TravelCheck: View {
     }
 
     private func repair(_ approved: [TravelPack]) {
-        guard !store.offline, scope == store.visibleScope, checked == signature, !approved.isEmpty,
+        guard !store.offline, store.api?.unlockCookie == nil, scope == store.visibleScope, checked == signature, !approved.isEmpty,
               approved.map(\.approval) == repairs.map(\.approval) else {
             issue = TravelFailure.changed.localizedDescription
             return

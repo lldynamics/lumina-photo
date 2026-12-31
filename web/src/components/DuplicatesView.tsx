@@ -67,7 +67,7 @@ const DupGroupItemsGrid: React.FC<{
 export const DuplicatesView: React.FC<{
   reloadToken: number;
   inlineMutation: TimelineInlineMutation | null;
-  onTrashIds: (ids: number[], groups?: DuplicateReview[]) => Promise<void>;
+  onTrashIds: (ids: number[], shown: MediaItem[], groups?: DuplicateReview[]) => Promise<void>;
   onOpenLightbox: (item: MediaItem, list: MediaItem[]) => void;
   onCompareItems?: (items: MediaItem[]) => void;
   onExportIds: (ids: number[] | null) => void;
@@ -89,7 +89,10 @@ export const DuplicatesView: React.FC<{
   const runTrash = async (ids: number[], groups?: DuplicateReview[]) => {
     if (ids.length === 0 || trashing) return;
     setTrashing(true);
-    try { await onTrashIds(ids, groups); }
+    try {
+      const shown = tab === 'exact' ? exactGroups : similarGroups;
+      await onTrashIds(ids, shown.flatMap(group => group.items), groups);
+    }
     catch { if (groups) setRetry(v => v + 1); }
     finally { setTrashing(false); }
   };
@@ -105,6 +108,10 @@ export const DuplicatesView: React.FC<{
     const {id, patch} = inlineMutation;
     setPreview(false);
     setExactGroups(groups => updateDuplicateOrder(groups, id, patch));
+    // Similar groups keep their visual similarity order, independent of marks.
+    setSimilarGroups(groups => groups.map(group => group.items.some(item => item.id === id)
+      ? { ...group, items: group.items.map(item => item.id === id ? { ...item, ...patch } : item) }
+      : group));
   }, [inlineMutation]);
 
   useLayoutEffect(() => {

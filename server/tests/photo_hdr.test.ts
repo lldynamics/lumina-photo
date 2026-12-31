@@ -77,8 +77,23 @@ test('indexed HDR reaches mobile pages and old photos are checked individually a
   db.exec("INSERT INTO folder_privacy (library_id,folder_path,lock_passcode_hash,updated_at) VALUES (1,'private','test','now')");
   const locked = db.prepare("SELECT id FROM media WHERE filename='locked.jpg'").get()!.id;
   const lockedResult = await app.inject('/api/media/' + locked + '/hdr');
-  assert.equal(lockedResult.statusCode, 403);
+  assert.equal(lockedResult.statusCode, 404);
+  assert.deepEqual(lockedResult.json(), (await app.inject('/api/media/99999999/hdr')).json());
   assert.equal(db.prepare('SELECT is_hdr FROM media WHERE id=?').get(locked)?.is_hdr, null);
+  db.exec("UPDATE folder_privacy SET lock_passcode_hash=NULL, is_excluded=1 WHERE folder_path='private'");
+  const excluded = await app.inject('/api/media/' + locked + '/hdr');
+  assert.equal(excluded.statusCode, 200);
+  assert.equal(excluded.json().isHDR, true);
+  for (const url of [
+    '/api/media/' + locked + '/thumb/lg', '/api/media/' + locked + '/thumb/sm',
+    '/api/media/' + locked + '/original', '/api/media/thumbs/sm-batch?ids=' + locked,
+    '/api/timeline/skeleton?libraryId=1&folderPath=private',
+  ]) {
+    const response = await app.inject(url);
+    assert.equal(response.statusCode, 200, url);
+    assert.equal(response.headers['cache-control'], 'private, no-store', url);
+    assert.equal(response.headers.etag, undefined, url);
+  }
   assert.equal(getMediaItemsByIds(db, [id])[0].isHDR, undefined);
   const read = () => app.inject('/api/media/' + id + '/hdr');
   const result = await read();

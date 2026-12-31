@@ -415,6 +415,17 @@ export async function probeMediaTools(force = false): Promise<MediaToolsDiagnost
 export const HLS_SEGMENT_SECONDS = 4;
 export const HLS_SEGMENT_FILENAME_RE = /^seg-(\d{5})\.ts$/;
 
+// The index in every segment URL is five digits. Bound the allocation
+// before constructing any playlist lines, including caller-provided URLs.
+export function hlsSegmentCount(durationSec: number, segmentSec = HLS_SEGMENT_SECONDS): number {
+  const count = Math.ceil(durationSec / segmentSec);
+  if (!Number.isFinite(durationSec) || !Number.isFinite(segmentSec) || segmentSec <= 0 ||
+      !Number.isSafeInteger(count) || count < 1 || count > 100_000) {
+    throw Object.assign(new Error('视频时长无效或超出 HLS 分片上限'), { statusCode: 422 });
+  }
+  return count;
+}
+
 export function buildHlsMasterPlaylist(opts: {
   width?: number;
   height?: number;
@@ -458,11 +469,8 @@ export function buildHlsPlaylist(
   quality: VideoTranscodeQuality = '1080',
   formatSegmentUri?: (segmentName: string, quality: VideoTranscodeQuality) => string,
 ): string {
-  if (!Number.isFinite(durationSec) || durationSec <= 0) {
-    throw Object.assign(new Error('无法确定视频时长，暂不支持 HLS 分片播放'), { statusCode: 422 });
-  }
-  const segLen = Math.max(2, Math.min(10, Math.round(segmentSec)));
-  const count = Math.max(1, Math.ceil(durationSec / segLen));
+  const segLen = Number.isFinite(segmentSec) ? Math.max(2, Math.min(10, Math.round(segmentSec))) : NaN;
+  const count = hlsSegmentCount(durationSec, segLen);
   const lines: string[] = [
     '#EXTM3U',
     '#EXT-X-VERSION:3',

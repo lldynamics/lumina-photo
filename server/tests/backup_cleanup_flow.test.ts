@@ -15,6 +15,8 @@ import { AutoIngestManager } from '../src/media/autoIngest.js';
 import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
 import { TRANSFER_QUEUE } from '../src/media/transferIngest.js';
+import { signTransfer } from '../../mobile/nas/transferSigning.mjs';
+import { receiverTarget } from '../src/media/receiverSetup.js';
 import { FFMPEG_BIN } from '../src/media/videoPipeline.js';
 import { diskSpace, DISK_RESERVE as GiB } from '../src/services/diskSpace.js';
 import { LanDiscoveryService } from '../src/services/lanDiscovery.js';
@@ -275,7 +277,13 @@ test('cleanup blocks on active transfer temp files or pending .lumina-transfer r
 });
 
 test('zero-media runWatcherNow cleans leftover retained originals, metadata-only iPhone handoff reports sync status, and cancel works under low space', async (t) => {
-  const { app, inboxDir, watcherId, cfg, db } = await createFixture(t);
+  const { app, inboxDir, watcherId, cfg, db, autoIngest } = await createFixture(t);
+  const previousKey = process.env.LUMINA_TRANSFER_INBOX_KEY;
+  process.env.LUMINA_TRANSFER_INBOX_KEY = randomUUID();
+  t.after(() => {
+    if (previousKey === undefined) delete process.env.LUMINA_TRANSFER_INBOX_KEY;
+    else process.env.LUMINA_TRANSFER_INBOX_KEY = previousKey;
+  });
 
   const imgBuf = await sharp({ create: { width: 40, height: 30, channels: 3, background: 'orange' } }).jpeg().toBuffer();
   const sha = createHash('sha256').update(imgBuf).digest('hex');
@@ -283,12 +291,14 @@ test('zero-media runWatcherNow cleans leftover retained originals, metadata-only
   const queueDir = path.join(inboxDir, TRANSFER_QUEUE);
   await fsPromises.mkdir(queueDir, { recursive: true });
 
-  const enqueue = async (albumPaths: string[]) => {
+  const enqueue = async (albumPaths: string[], metadataOnly = false) => {
     const requestId = randomUUID();
     const name = `${receiptId}-${requestId}.json`;
     await fsPromises.writeFile(
       path.join(queueDir, name),
-      JSON.stringify({
+      JSON.stringify(signTransfer('delivery',{
+        targetLabel:receiverTarget(autoIngest.getWatcher(watcherId)!),
+        metadataOnly,
         receiptId,
         requestId,
         deviceId: 'iphone-1',
@@ -299,7 +309,7 @@ test('zero-media runWatcherNow cleans leftover retained originals, metadata-only
         syntheticOnly: false,
         resources: [{ role: 'photo', sha256: sha, bytes: imgBuf.length }],
         exportedPaths: ['SYNC_1.jpg'],
-      }),
+      })),
     );
     return name;
   };
@@ -311,7 +321,7 @@ test('zero-media runWatcherNow cleans leftover retained originals, metadata-only
   assert.equal(first.json().importedCount, 1);
 
   // Metadata-only iPhone update with 0 media files in inbox should NOT report '收件箱为空'
-  await enqueue(['旅行/2026', '精选']);
+  await enqueue(['旅行/2026', '精选'],true);
   const metaOnly = await app.inject({ method: 'POST', url: `/api/ingest/watchers/${watcherId}/run` });
   assert.equal(metaOnly.statusCode, 200);
   assert.equal(metaOnly.json().importedCount, 0);
@@ -647,6 +657,51 @@ test('shutdown waits for the active import to release its source and prevents a 
   await close;
   assert.equal(premature,false);
   assert.equal(await fsPromises.readFile(path.join(sdDir,'keep.jpg'),'utf8'),'synthetic');
+});
+
+test('data storage and ancestors of internal cache directories cannot be imported or cleaned', async t => {
+  const {app,cfg,libraryId,sdDir} = await createFixture(t);
+  cfg.thumbsSmDir = path.join(sdDir,'reserved');
+  await fsPromises.mkdir(cfg.thumbsSmDir);
+  for (const sourcePath of [cfg.tmpDir,sdDir]) {
+    for (const url of ['/api/ingest/watchers','/api/import/local/preview','/api/import/local/cleanup/preview','/api/import/local/execute']) {
+      const res = await app.inject({method:'POST',url,payload:{sourcePath,targetLibraryId:libraryId,enabled:false}});
+      assert.equal(res.statusCode,403,url+' '+res.body);
+    }
+  }
+});
+
+test('synchronous imports share nested source exclusion, cancellation and shutdown with local jobs', async t => {
+  const {app,libraryId,sdDir} = await createFixture(t);
+  const nested = path.join(sdDir,'day');
+  await fsPromises.mkdir(nested);
+  const original = path.join(sdDir,'keep.jpg');
+  await fsPromises.writeFile(original,'synthetic');
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const stat = fsPromises.stat;
+  t.mock.method(fsPromises,'stat',async (p:string, ...rest:[]) => {
+    if (p === sdDir) { started.resolve(); await gate.promise; }
+    return stat(p,...rest);
+  });
+  const request = (op:string,sourcePath:string) => app.inject({
+    method:'POST',url:'/api/import/local/'+op,payload:{sourcePath,targetLibraryId:libraryId,transferMode:'move'},
+  });
+  const first = request('execute',sdDir).then(r => r.statusCode);
+  let closed = false;
+  let shutdown: Promise<void> | undefined;
+  try {
+    await started.promise;
+    for (const op of ['execute','start','cleanup/preview']) {
+      const response = await request(op,nested);
+      assert.equal(response.statusCode,409,op+' '+response.body);
+    }
+    shutdown = app.close().then(() => { closed = true; });
+    await new Promise(resolve => setTimeout(resolve,30));
+    assert.equal(closed,false);
+  } finally { gate.resolve(); await shutdown; }
+  assert.equal(await first,503);
+  assert.equal(await fsPromises.readFile(original,'utf8'),'synthetic');
 });
 
 for (const source of ['watcher', 'local']) {

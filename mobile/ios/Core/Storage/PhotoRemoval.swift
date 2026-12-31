@@ -36,7 +36,16 @@ struct RemovalPlan: Identifiable, Sendable {
     let device: [LocalPhoto]
     private(set) var nas: [RemotePhoto]
     let session: GallerySession?
-    let unverified: Int
+    private let queuedIDs: Set<String>
+    var unverified: Int {
+        let now = Date()
+        return device.lazy.filter { photo in
+            guard photo.backed, !photo.ingestFailed, !photo.receiptUnavailable,
+                  !queuedIDs.contains(photo.id), let proof = photo.releaseProofAt else { return true }
+            // Use the same ten-minute upper bound as the space release review.
+            return !(0..<600).contains(now.timeIntervalSince(proof))
+        }.count
+    }
     let queued: Int
     let missing: Int
     let matches: Int
@@ -49,8 +58,8 @@ struct RemovalPlan: Identifiable, Sendable {
         let remote = items.compactMap(\.remote).filter { nasIDs.insert($0.id).inserted }
         device = local
         nas = remote
-        queued = local.lazy.filter { queue[$0.id] != nil }.count
-        unverified = local.lazy.filter { !$0.backed || $0.ingestFailed || queue[$0.id] != nil }.count
+        queuedIDs = Set(local.lazy.map(\.id).filter { queue[$0] != nil })
+        queued = queuedIDs.count
         missing = remote.lazy.filter { $0.isMissing == true }.count
         matches = items.lazy.filter { $0.local != nil && $0.remote != nil }.count
     }

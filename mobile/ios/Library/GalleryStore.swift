@@ -51,11 +51,16 @@ final class GalleryStore {
             }
             return photo.favorite
         }
-        return PhotoFavoriteState(phone: phone, nas: item.remote.map { favorites.value($0, sync: sync) })
+        let localOnly = phone != nil && api?.session.isReadOnly == true
+        return PhotoFavoriteState(phone: phone, nas: localOnly ? nil : item.remote.map { favorites.value($0, sync: sync) })
     }
     var remote = [RemotePhoto]()
     var localAlbums = [AlbumLink]()
     var folders = [AlbumLink]()
+    private var folderVersion: Int?
+    var foldersLoaded: Bool {
+        folderVersion == version && api != nil && api?.unlockEpoch == remoteAccess && !offline
+    }
     var albums = [AlbumLink]()
     var discovery = Discovery()
     var familyNews = [Int: Int]()
@@ -75,12 +80,22 @@ final class GalleryStore {
 
     // A stale request cannot install or clear a different account's grants.
     @discardableResult
-    func applyFolderUnlockCookie(_ cookie: String?, from source: GalleryAPI) -> Bool {
-        guard source.matchesAccess(api), var current = api else { return false }
-        if cookie?.isEmpty == false && UIApplication.shared.applicationState == .background { return false }
+    func applyFolderUnlockCookie(_ cookie: String?, from source: GalleryAPI, privacyChanged: Bool = false) -> Bool {
+        let scope = source.session.scope
+        if privacyChanged, visibleScope == scope || profiles.sessions.contains(where: { $0.scope == scope }) {
+            // A successful rule write still narrows access when the user
+            // switched accounts while waiting for its response.
+            UserDefaults.standard.set(UUID().uuidString, forKey: OfflineFiles.privacyReviewKey(scope))
+            if visibleScope != scope, DailyCards.filter.scope == scope { DailyCards.clearNAS() }
+        }
+        guard var current = api, current.session.scope == scope else { return false }
+        let accept = source.matchesAccess(current) &&
+            (cookie?.isEmpty != false || UIApplication.shared.applicationState != .background)
+        guard accept || privacyChanged else { return false }
         let wasUnlocked = hasUnlockedFolders
-        current.rotateUnlock(cookie)
+        current.rotateUnlock(accept ? cookie : nil)
         api = current
+        sync.attach(current.session.scope)
         version += 1
         windowRequest += 1
         loadingRemote = false
@@ -94,9 +109,18 @@ final class GalleryStore {
         intelligence.resetRemote(keepingPreference: true)
         LibrarySpotlight.clearNAS()
         DailyCards.clearNAS()
-        if wasUnlocked {
+        if wasUnlocked || privacyChanged {
             relockID = UUID()
+            changeGeneration &+= 1
+            exploreQuery = ""
+            familyNews = [:]; familyLabels = [:]; familyCovers = [:]
+            PiPRegistry.shared.stopAll()
             PhotoWindows.shared.dismissRemote(current.session.scope)
+        }
+        if privacyChanged {
+            downloads.reset()
+            savedOriginals = [:]
+            offlineGeneration &+= 1
         }
         collectionsRevision += 1
         revision += 1
@@ -216,7 +240,9 @@ final class GalleryStore {
             guard old.deletedAt == nil, old.isMissing == selected.isMissing,
                   old.revision == selected.revision, old.sourceVersion == selected.sourceVersion,
                   case .available(let updated) = OriginalCheck.resolve(old, found: fresh) else { return false }
-            rows[index] = updated
+            var verified = updated
+            verified.isFavorite = old.isFavorite
+            rows[index] = verified
             return true
         }
         let updated = replace(in: &remote)
@@ -231,6 +257,28 @@ final class GalleryStore {
         if updated && canSaveRemote { await cache?.snapshot(remote, first: newerCount) }
     }
 
+    func applyScannedIdentities(_ confirmed: [Int: RemotePhoto]) async -> Int {
+        var merged = Set<Int>()
+        func patch(_ rows: inout [RemotePhoto]) {
+            for i in rows.indices {
+                let row = rows[i]
+                guard let checked = confirmed[row.id], let updated = row.fillingDigest(from: checked) else { continue }
+                rows[i] = updated
+                merged.insert(row.id)
+            }
+        }
+        patch(&remote)
+        if var window = favoritePage {
+            patch(&window.photos)
+            favoritePage = window
+        }
+        guard !merged.isEmpty else { return 0 }
+        addition = nil
+        revision += 1
+        if canSaveRemote { await cache?.snapshot(remote, first: newerCount) }
+        return merged.count
+    }
+
     private(set) var catalog: WallCatalog?
     private(set) var addition: (base: Int, items: [RemotePhoto])?
     var wallOrder = WallOrder(rawValue: UserDefaults.standard.string(forKey: "wall.order") ?? "") ?? .capture {
@@ -238,7 +286,8 @@ final class GalleryStore {
     }
     var localVersion = 0
     private(set) var version = 0
-    @ObservationIgnored private var remoteRefresh: (version: Int, api: GalleryAPI, order: WallOrder, task: Task<Void, Never>)?
+    @ObservationIgnored private var remoteRefresh: (version: Int, window: Int, api: GalleryAPI, order: WallOrder, task: Task<Void, Never>)?
+    @ObservationIgnored private var verifiedJumpVersion: Int?
     private var windowRequest = 0
     private let fingerprints = FingerprintCache()
     private var fingerprintWrite = 0
@@ -334,6 +383,7 @@ final class GalleryStore {
         status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         work.authStatus = status
         guard canRead else {
+            PhoneMedia.invalidateAssets()
             ThumbnailMemoryCache.shared.clearAll()
             analysis.stop(pause: false)
             intelligence.revokeLocal()
@@ -370,7 +420,8 @@ final class GalleryStore {
         // Fingerprints can be warmed independently of the Photos fetch result.
         base?.photos = local
         base?.keys = keys
-        let (snapshot, receiptsOnly) = await Task.detached(priority: .userInitiated) { [base, fingerprints] in
+        let startedAtWrite = fingerprintWrite
+        let (loaded, receiptsOnly) = await Task.detached(priority: .userInitiated) { [base, fingerprints] in
             if let patched = base?.updating(changes, receipts: receipts, transfers: transfers, scope: scope) {
                 return (patched, changes.isEmpty)
             }
@@ -390,6 +441,12 @@ final class GalleryStore {
         }
         events.removeFirst(min(changes.count, events.count))
         pendingReceipts = .init()
+        // Do not overwrite matches completed while PhotoKit was reading. A
+        // removed item or a new revision cannot inherit the earlier fingerprint.
+        var snapshot = loaded
+        if matchTask != nil || startedAtWrite != fingerprintWrite {
+            LocalFingerprint.merge(keys, into: &snapshot.photos, offsets: snapshot.offsets, keys: &snapshot.keys)
+        }
         snapshotBase = snapshot
         snapshotScope = scope
         snapshotAuthorization = status
@@ -411,6 +468,8 @@ final class GalleryStore {
                 await self.refreshLocal(work: work, scope: scope, retryReceipts: false)
             }
         }
+        PhoneMedia.invalidateAssets()
+        if status == .limited { ThumbnailMemoryCache.shared.clearAll() }
         localReady = true
         localGeneration += 1
         local = snapshot.photos
@@ -439,11 +498,11 @@ final class GalleryStore {
         guard !Task.isCancelled else { return }
         let source = api
         let before = version
-        await renewIfNeeded()
-        guard !Task.isCancelled else { return }
         if api?.session.alternateOrigin != nil {
             _ = await resolveActiveOriginIfNeeded()
         }
+        guard !Task.isCancelled, source?.session.scope == api?.session.scope else { return }
+        await renewIfNeeded()
         guard !Task.isCancelled else { return }
         // Resuming a download captures the current API. Wait for any cookie
         // rotation, but don't block an ordinary resume on a wall request.
@@ -464,6 +523,7 @@ final class GalleryStore {
 
     func setCache(_ enabled: Bool) async {
         guard let cache, let scope = api?.session.scope else { return }
+        guard OfflineFiles.privacyReview(scope) == nil else { return }
         cacheEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: "gallery.offline." + scope.uuidString)
         if UserDefaults.standard.string(forKey: "gallery.offline") == scope.uuidString {
@@ -479,6 +539,7 @@ final class GalleryStore {
     }
 
     func resetRemoteForProfileChange() {
+        PiPRegistry.shared.stopAll()
         ThumbnailMemoryCache.shared.clearAll()
         LibrarySpotlight.clearNAS()
         if let scope = visibleScope { ThumbnailBatchCoalescer.shared.clear(scope: scope) }
@@ -546,6 +607,7 @@ final class GalleryStore {
     }
 
     func offlineAfterSearchFailure(_ error: Error, session: GallerySession) async -> Bool {
+        guard OfflineFiles.privacyReview(session.scope) == nil else { return false }
         guard let error = error as? URLError, [.notConnectedToInternet, .timedOut, .cannotConnectToHost,
               .cannotFindHost, .networkConnectionLost, .dnsLookupFailed].contains(error.code),
               api?.session == session, session.expires > Date(), !loadingRemote, !Task.isCancelled else { return false }
@@ -571,16 +633,39 @@ final class GalleryStore {
         version += 1
         let current = version
         let order = wallOrder
+        let request = windowRequest
         loadingRemote = true
         let task = Task { @MainActor in
             await self.loadRemote(api, order: order, current: current)
         }
-        remoteRefresh = (current, api, order, task)
+        remoteRefresh = (current, request, api, order, task)
         defer {
             if remoteRefresh?.version == current { remoteRefresh = nil }
-            if version == current { loadingRemote = false }
+            if version == current && request == windowRequest { loadingRemote = false }
         }
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    }
+
+    private func reviewOfflineAccess(_ source: GalleryAPI, ticket: String, revision: Int) async throws {
+        let scope = source.session.scope
+        func isCurrent() -> Bool {
+            !Task.isCancelled && revision == version && source.matchesAccess(api) && OfflineFiles.privacyReview(scope) == ticket
+        }
+        try await cache?.retireForPrivacyChange()
+        guard isCurrent() else { throw CancellationError() }
+        let ids = try await OfflineFiles.shared.pendingReviewIDs(scope)
+        if !ids.isEmpty {
+            guard isCurrent() else { throw CancellationError() }
+            // Validate without the temporary unlock, even if another folder is open.
+            let allowed = try await GalleryAPI(session: source.session).selection()
+            guard isCurrent() else { throw CancellationError() }
+            try await OfflineFiles.shared.prune(inaccessible: ids.subtracting(allowed.ids), scope: scope)
+        }
+        guard isCurrent() else { throw CancellationError() }
+        UserDefaults.standard.removeObject(forKey: OfflineFiles.privacyReviewKey(scope))
+        cache = GalleryCache(scope: scope, enabled: cacheEnabled)
+        downloads.attach(self)
+        await reloadOffline()
     }
 
     private func loadRemote(_ api: GalleryAPI, order: WallOrder, current: Int, allowFailover: Bool = true) async {
@@ -589,6 +674,10 @@ final class GalleryStore {
         }
         guard isCurrent() else { return }
         do {
+            if let ticket = OfflineFiles.privacyReview(api.session.scope) {
+                try await reviewOfflineAccess(api, ticket: ticket, revision: current)
+                guard isCurrent() else { return }
+            }
             let saved = restoredScope != api.session.scope ? WallBookmark.remote(scope: api.session.scope) :
                 (newerCount > 0 ? remote.dropFirst(min(96, max(0, remote.count - 1))).first?.id : nil)
             var index = try await api.wallCatalog(order: order, anchor: saved)
@@ -596,20 +685,33 @@ final class GalleryStore {
             let range = index.near(index.anchor)
             let batch = try await api.window(index, range: range)
             guard isCurrent(), order == wallOrder else { return }
-            index.loaded = range
+            // A date jump can finish while this refresh is reading the default
+            // window. Keep the user's position only if the NAS confirmed the
+            // same catalog, including its privacy rules. Legacy galleries
+            // also need a freshly fetched window for those IDs.
+            let ownsWindow = remoteRefresh?.window == windowRequest
+            let sameRevision = index.revision?.isEmpty == false && catalog?.revision == index.revision
+            let sameLegacy = verifiedJumpVersion == current && index.legacy != nil && catalog?.legacy == index.legacy
+            let keepPosition = !ownsWindow && catalog?.order == index.order && (sameRevision || sameLegacy)
             restoredScope = api.session.scope
-            trashedIDs.subtract(batch.map(\.id))
             remoteAccess = api.unlockEpoch
-            remote = batch; catalog = index; more = index.total - range.upperBound
-            invalidateFavorites()
-            addition = nil
-            if index.order != wallOrder { wallOrder = index.order }
-            offline = false; message = nil; revision += 1
-            favorites.observed(batch)
+            if !keepPosition {
+                index.loaded = range
+                trashedIDs.subtract(batch.map(\.id))
+                remote = batch; catalog = index; more = index.total - range.upperBound
+                invalidateFavorites()
+                addition = nil
+                if index.order != wallOrder { wallOrder = index.order }
+                offline = false; message = nil; revision += 1
+                favorites.observed(batch)
+            }
             let now = Date()
             lastLibraryUpdate[api.session.scope] = now
             UserDefaults.standard.set(now, forKey: "library.update." + api.session.scope.uuidString)
-            if canSaveRemote { await cache?.snapshot(remote, first: range.lowerBound) }
+            // The new window is installed. Album and discovery requests no
+            // longer own the pagination lock.
+            if ownsWindow { loadingRemote = false }
+            if canSaveRemote { await cache?.snapshot(remote, first: newerCount) }
             guard isCurrent() else { return }
             await loadCollections(api, current: current)
         } catch {
@@ -617,6 +719,12 @@ final class GalleryStore {
             if api.session.invalidated(by: error) { await forget(api.session, expired: true); return }
             if let networkError = error as? URLError, [.notConnectedToInternet, .timedOut, .cannotConnectToHost,
                     .cannotFindHost, .networkConnectionLost, .dnsLookupFailed].contains(networkError.code) {
+                // A slower request for the default position cannot send a
+                // newer, authenticated replacement window back to the cache.
+                if verifiedJumpVersion == current, remoteAccess == api.unlockEpoch {
+                    await loadCollections(api, current: current)
+                    return
+                }
                 if allowFailover, api.session.alternateOrigin != nil,
                    await resolveActiveOriginIfNeeded(),
                    let switched = self.api,
@@ -683,6 +791,8 @@ final class GalleryStore {
     func seek(_ stamp: String, offset: Int? = nil, favorites: Bool = false) async {
         guard !changingPhotos, let index = wallIndex(favorites), let target = index.target(stamp, preferred:offset) else { return }
         if index.loaded.contains(target) { return }
+        // readWindow takes over pagination immediately. Leave the refresh
+        // running to verify access and load folders for the current version.
         await readWindow(index, index.near(target), replace: true)
     }
 
@@ -692,13 +802,16 @@ final class GalleryStore {
         let current = version, request = windowRequest
         loadingRemote = true
         defer { if version == current && request == windowRequest { loadingRemote = false } }
+        func isCurrent() -> Bool {
+            guard current == version, request == windowRequest, !Task.isCancelled,
+                  api.matchesAccess(self.api), let live = wallIndex(index.favorites) else { return false }
+            return live.loaded == index.loaded && live.revision == index.revision &&
+                live.order == index.order && live.legacy == index.legacy
+        }
         do {
             let batch = try await api.window(index, range: range)
-            guard current == version, request == windowRequest, !Task.isCancelled else { return }
+            guard isCurrent() else { return }
             trashedIDs.subtract(batch.map(\.id))
-            guard api.matchesAccess(self.api),
-                  wallIndex(index.favorites)?.loaded == index.loaded,
-                  wallIndex(index.favorites)?.revision == index.revision else { return }
             var window = WallWindow(catalog: index, photos: wallRows(index.favorites))
             let additive = try window.merge(batch, at: range, replace: replace)
             message = nil
@@ -710,6 +823,10 @@ final class GalleryStore {
             }
             remote = window.photos
             catalog = window.catalog
+            if replace {
+                verifiedJumpVersion = current
+                remoteAccess = api.unlockEpoch
+            }
             addition = additive ? (revision, batch) : nil
             more = index.total - window.catalog.loaded.upperBound
             revision += 1
@@ -719,9 +836,9 @@ final class GalleryStore {
                 await cache?.extend(batch, page: range, prior: index.loaded, keeping: window.catalog.loaded, fallback: remote)
             }
         } catch GalleryError.unavailable(409) {
-            if current == version && request == windowRequest { await refreshRemote() }
+            if isCurrent() { await refreshRemote() }
         } catch {
-            guard current == version, request == windowRequest, !Task.isCancelled else { return }
+            guard isCurrent() else { return }
             message = TransferRules.connectionError(error)
             await handle(error, scope: api.session.scope)
         }
@@ -736,6 +853,7 @@ final class GalleryStore {
         let (f, a, p, l, m) = await (tree, sets, people, places, memories)
         guard !Task.isCancelled, version == current, api.matchesAccess(self.api) else { return }
         folders = f?.libraries.flatMap { $0.links(0) } ?? []
+        folderVersion = f == nil ? nil : current
         albums = a?.albums.flatMap { $0.links(0) } ?? []
         discovery.people = p?.people.filter { !$0.isHidden }.map {
             AlbumLink(id: "person\($0.id)", title: $0.displayName, count: $0.mediaCount, symbol: "person.crop.circle",

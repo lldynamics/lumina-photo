@@ -25,6 +25,8 @@ import { toNumber } from './connection.js';
 import { buildScopedMediaFilter, buildWhereClause, mapMediaRow, MEDIA_ITEM_SELECT, type WhereSpec } from './queryFilters.js';
 
 const timelineBucketSql = (groupBy: TimelineGroupBy) => `COALESCE(m.estimated_period, m.${groupBy === 'day' ? 'day_bucket' : 'month_bucket'})`;
+// Match idx_media_wall_capture for days and idx_media_period_cover for months.
+const bucketTimeSql = (day: boolean) => day ? 'COALESCE(m.taken_at_ts,0)' : 'm.taken_at_ts';
 
 // SQLite retains the bound match BLOB until the statement is finalized.
 // Older Node releases without StatementSync.close still use normal GC.
@@ -374,7 +376,7 @@ export function getTimelineSelection(
   const useDay = groupBy === 'day' || Boolean(range && (DAY_BUCKET_KEY_RE.test(range[0]) || DAY_BUCKET_KEY_RE.test(range[1])));
   const period = timelineBucketSql(useDay ? 'day' : 'month');
   const where = buildWhereClause(db, filter, range ? [`${period} BETWEEN ? AND ?`] : [], range);
-  const rows = db.prepare(`SELECT ${period} AS bucket, m.id FROM media m ${where.sql} ORDER BY bucket DESC, m.taken_at_ts DESC, m.id DESC`).iterate(...where.params);
+  const rows = db.prepare(`SELECT ${period} AS bucket, m.id FROM media m ${where.sql} ORDER BY bucket DESC, ${bucketTimeSql(useDay)} DESC, m.id DESC`).iterate(...where.params);
   const buckets: Array<{ bucket: string; ids: number[] }> = [];
   let current: (typeof buckets)[number] | undefined;
   for (const row of rows) {
@@ -419,7 +421,9 @@ export function getBucketPage(
   filter: MediaFilterParams,
   options: { limit: number; offset: number; cursor?: [number, number]; previous: boolean; idsOnly: boolean },
 ) {
-  const period = timelineBucketSql(DAY_BUCKET_KEY_RE.test(bucket) ? 'day' : 'month');
+  const day = DAY_BUCKET_KEY_RE.test(bucket);
+  const period = timelineBucketSql(day ? 'day' : 'month');
+  const time = bucketTimeSql(day);
   const clauses = [`${period} = ?`];
   const params: SQLInputValue[] = [bucket];
   const scoped = buildWhereClause(db, filter, clauses, params);
@@ -427,19 +431,20 @@ export function getBucketPage(
   const where = match?.where ?? scoped;
   // Only media/search changes invalidate the match set. Membership in other
   // tables can change independently. Rebuild scope and privacy on every call.
-  const seek = !options.cursor && filter.albumId === undefined && !filter.tagPath && filter.personId === undefined
+  const seek = !options.cursor && filter.albumId === undefined && !filter.tagPath && filter.personId === undefined &&
+    !filter.outsideAlbumsOnly && !filter.groupPhotosOnly
     ? match?.data : undefined;
   const key = seek ? JSON.stringify([scoped.sql, scoped.params, options.previous]) : '';
   const boundary = seek && pageBoundaries.get(seek);
   const adjacent = boundary && boundary.key === key && boundary.offset === options.offset;
   const cursor = adjacent ? boundary.cursor : options.cursor;
   if (cursor) {
-    where.sql += ` AND (m.taken_at_ts, m.id) ${options.previous ? '>' : '<'} (?, ?)`;
+    where.sql += ` AND (${time}, m.id) ${options.previous ? '>' : '<'} (?, ?)`;
     where.params.push(...cursor);
   }
   const order = options.previous ? 'ASC' : 'DESC';
   using query = timelineStatement(db,
-    `SELECT ${options.idsOnly ? 'm.id, m.taken_at_ts AS takenAtTs' : MEDIA_ITEM_SELECT} FROM media m ${where.sql} ORDER BY m.taken_at_ts ${order}, m.id ${order} LIMIT ? OFFSET ?`,
+    `SELECT ${options.idsOnly ? 'm.id, m.taken_at_ts AS takenAtTs' : MEDIA_ITEM_SELECT} FROM media m ${where.sql} ORDER BY ${time} ${order}, m.id ${order} LIMIT ? OFFSET ?`,
   );
   const bindings = [...where.params, options.limit + 1, adjacent ? 0 : options.offset];
   const items = options.idsOnly ? undefined : readMediaItems(query.stmt, bindings);
@@ -459,55 +464,64 @@ export function getBucketPage(
     : { bucket, ids: rows.map((row) => toNumber(row.id)), nextCursor };
 }
 
-function getMemoryYears(db: DatabaseSync, year: number, patterns: string[], scope: WhereSpec, cutoff = `${year}-01-01`): MemoryYearGroup[] {
-  const conditions = [
-    scope.sql,
-    'm.estimated_period IS NULL',
-    'm.day_bucket < ?',
-    `substr(m.day_bucket, 6, 5) IN (${patterns.map(() => '?').join(',')})`,
-  ];
-  const rows = db
-    .prepare(
-      `WITH ranked AS (
-         SELECT m.id, substr(m.day_bucket, 1, 4) AS year, count(*) OVER (PARTITION BY substr(m.day_bucket, 1, 4)) AS total,
-                row_number() OVER (PARTITION BY substr(m.day_bucket, 1, 4) ORDER BY m.taken_at_ts DESC, m.id DESC) AS position
-         FROM media m ${conditions.join(' AND ')}
-       )
-       SELECT ${MEDIA_ITEM_SELECT}, ranked.year, ranked.total FROM ranked JOIN media m ON m.id=ranked.id
-       WHERE ranked.position <= 18 ORDER BY ranked.year DESC, ranked.position`,
+type MemoryIds = Omit<MemoryYearGroup, 'items' | 'dayBucket'> & { ids: number[] };
+
+function getMemoryYears(db: DatabaseSync, refDate: Date, patterns: string[], scope: WhereSpec): MemoryIds[] {
+  // Anchor each nearby day to the anniversary it belongs to. For Jan 1,
+  // Dec 31 2024 belongs with Jan 2 2025, not with Jan 2 2024.
+  const year = refDate.getFullYear();
+  const shift = refDate.getMonth() === 0 ? " + (substr(m.day_bucket, 6, 2) = '12')"
+    : refDate.getMonth() === 11 ? " - (substr(m.day_bucket, 6, 2) = '01')" : '';
+  const rows = db.prepare(`
+    WITH nearby AS (
+      SELECT m.id, m.taken_at_ts, CAST(substr(m.day_bucket, 1, 4) AS INTEGER)${shift} AS year
+      FROM media m ${scope.sql} AND m.estimated_period IS NULL
+        AND substr(m.day_bucket, 6, 5) IN (${patterns.map(() => '?').join(',')})
+    ), ranked AS (
+      SELECT id, year, count(*) OVER (PARTITION BY year) AS total,
+        row_number() OVER (PARTITION BY year ORDER BY taken_at_ts DESC, id DESC) AS position
+      FROM nearby WHERE year > 0 AND year < ?
     )
-    .all(...scope.params, cutoff, ...patterns);
-  const years = new Map<number, MemoryYearGroup>();
+    SELECT id, year, total FROM ranked WHERE position <= 18 ORDER BY year DESC, position`)
+    .all(...scope.params, ...patterns, year);
+  const years = new Map<number, MemoryIds>();
   for (const row of rows) {
     const previous = Number(row.year);
-    const item = mapMediaRow(row);
-    const group = years.get(previous) ?? { year: previous, yearsAgo: year - previous, dayBucket: item.dayBucket, count: toNumber(row.total), items: [] };
-    group.items.push(item);
-    years.set(previous, group);
+    let group = years.get(previous);
+    if (!group) {
+      group = { year: previous, yearsAgo: year - previous, count: toNumber(row.total), ids: [] };
+      years.set(previous, group);
+    }
+    group.ids.push(toNumber(row.id));
   }
   return [...years.values()];
 }
 
 const monthDayPattern = (date: Date) => `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-const readMemoriesCache = catalogSummaryCache<MemoriesResponse>(['media', 'privacy'], 16);
+const readMemoriesCache = catalogSummaryCache<{ memories: MemoryIds[]; isNearbyFallback: boolean }>(['media', 'privacy'], 16);
 
 export function getOnThisDayMemoriesWithFallback(
   db: DatabaseSync, refDate = new Date(), allowedLibraryIds?: number[] | null, allPhotosView = false,
 ): MemoriesResponse {
-  const scope = buildWhereClause(db, { allowedLibraryIds: allowedLibraryIds ?? undefined, allPhotosView });
+  const filter = { allowedLibraryIds: allowedLibraryIds ?? undefined, allPhotosView };
+  const scope = buildWhereClause(db, filter);
   const dayKey = `${refDate.getFullYear()}-${monthDayPattern(refDate)}`;
   const scopeKey = JSON.stringify([dayKey, scope.sql, scope.params]);
   const cached = readMemoriesCache(db, scopeKey, () => {
-    const exact = getMemoryYears(db, refDate.getFullYear(), [monthDayPattern(refDate)], scope);
+    const exact = getMemoryYears(db, refDate, [monthDayPattern(refDate)], scope);
     if (exact.length) return { memories: exact, isNearbyFallback: false };
     const patterns = [-3, -2, -1, 1, 2, 3].map((offset) => monthDayPattern(new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate() + offset)));
-    const earliest = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate() - 3);
-    const cutoff = earliest.getFullYear() < refDate.getFullYear() ? `${earliest.getFullYear()}-${monthDayPattern(earliest)}` : undefined;
-    const memories = getMemoryYears(db, refDate.getFullYear(), patterns, scope, cutoff);
+    const memories = getMemoryYears(db, refDate, patterns, scope);
     return { memories, isNearbyFallback: memories.length > 0 };
   });
+  // Thumbnail completion deliberately leaves the catalog revision unchanged.
+  const visible = getMediaItemsByIds(db, cached.memories.flatMap(group => group.ids), filter);
+  const byId = new Map(visible.map(item => [item.id, item]));
   return {
-    memories: cached.memories.map((group) => ({ ...group, items: [...group.items] })),
+    memories: cached.memories.flatMap(({ ids, ...group }) => {
+      const items = ids.map(id => byId.get(id)).filter(item => item !== undefined);
+      return items.length ? [{ ...group, dayBucket: items[0].dayBucket, items }] : [];
+    }),
     isNearbyFallback: cached.isNearbyFallback,
   };
 }

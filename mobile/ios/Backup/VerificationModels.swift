@@ -13,6 +13,12 @@ struct Verdict: Codable, Sendable {
     var syntheticOnly: Bool
     var cleanupEligible: Bool
     var catalogVerified: Bool?
+
+    // Older receivers may only report that the backup disks are healthy.
+    // When auto-import is configured the catalog must attest to this exact copy.
+    func confirmsCatalog(exportEnabled: Bool?) -> Bool {
+        exportEnabled == false || (exportEnabled == true && catalogVerified == true)
+    }
 }
 
 struct PrecheckVerdict: Codable, Sendable {
@@ -55,6 +61,11 @@ struct ServerStatus: Codable, Sendable {
     var exportReady: Bool?
     var primaryReady: Bool?
     var independentFilesystem: Bool?
+
+    var readyForRelease: Bool {
+        ok && !syntheticOnly && backupMounted && boundWritesSupported == true &&
+            (exportEnabled == false || (exportEnabled == true && exportReady == true && targetBound == true))
+    }
 
     var ingestDescription: String {
         guard let exportEnabled else { return String(localized: "接收端未报告") }

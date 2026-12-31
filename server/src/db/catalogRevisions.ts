@@ -15,7 +15,9 @@ const domains = {
   albums: ['albums', 'album_media'],
   family: ['family_items', 'family_covers'],
   tags: ['tags', 'media_tags'],
-  people: ['media_faces', 'people'],
+  people: ['media_faces', 'people', 'edit_face_origins'],
+  faceSources: [],
+  backupMerge: ['folder_covers', 'edit_geometry', 'media_ai_state', 'live_fingerprints'],
   privacy: ['folder_privacy'],
   smartAlbums: ['smart_albums'],
   search: [],
@@ -66,13 +68,28 @@ export function initCatalogRevisions(db: DatabaseSync): void {
   db.exec(`CREATE TABLE IF NOT EXISTS catalog_revisions (
     domain TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID;`);
+  // Inserts and hard deletes of linked faces already advance 'people'.
+  // Changes to unrelated media, favorites or ratings do not affect clustering.
+  db.exec(`CREATE TRIGGER IF NOT EXISTS lumina_catalog_face_sources
+    AFTER UPDATE OF library_id, folder_path, deleted_at, indexed_file_revision, source_epoch ON media
+    WHEN (OLD.library_id IS NOT NEW.library_id OR OLD.folder_path IS NOT NEW.folder_path
+      OR OLD.deleted_at IS NOT NEW.deleted_at OR OLD.indexed_file_revision IS NOT NEW.indexed_file_revision
+      OR OLD.source_epoch IS NOT NEW.source_epoch)
+      AND EXISTS (SELECT 1 FROM media_faces WHERE media_id=NEW.id)
+    BEGIN UPDATE catalog_revisions SET revision=revision+1 WHERE domain='faceSources'; END;`);
   const existing = db.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?");
+  // These fields affect a restore plan without affecting the timeline.
+  db.exec(`CREATE TRIGGER IF NOT EXISTS lumina_catalog_merge_metadata
+    AFTER UPDATE OF notes, manual_organized, manual_location, time_source, estimate_basis, scan_date,
+      live_split, legacy_date_check, indexed_file_revision, rel_path, source_epoch, full_hash, quick_hash ON media
+    BEGIN UPDATE catalog_revisions SET revision=revision+1 WHERE domain='backupMerge'; END;`);
   const insert = db.prepare('INSERT OR IGNORE INTO catalog_revisions (domain) VALUES (?)');
   for (const [domain, tables] of Object.entries(domains)) {
     insert.run(domain);
     for (const table of tables) {
       const columns = table === 'media' ? mediaColumns
         : table === 'media_faces' ? ['media_id', 'person_id', 'embedding', 'confidence']
+        : table === 'media_ai_state' ? ['ocr_text', 'ocr_done']
         : table === 'people' ? ['name', 'is_hidden'] : [];
       for (const action of ['INSERT', 'UPDATE', 'DELETE']) {
         const scopedUpdate = action === 'UPDATE' && columns.length > 0;

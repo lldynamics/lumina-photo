@@ -5,6 +5,20 @@ export function hasUnlockedFolders(trees: LibraryFolderTree[]): boolean {
   return trees.some(tree => !!tree.isUnlocked || tree.children.some(unlocked));
 }
 
+/** An unlocked descendant has no blocking lock, but can still inherit an ancestor's rule. */
+export function unlockedRulePath(library: LibraryFolderTree | undefined, path: string): string {
+  if (!library) return path;
+  let rule = library.isLocked && library.isUnlocked ? '' : path;
+  let children = library.children;
+  while (children.length) {
+    const node = children.find(item => path === item.folderPath || path.startsWith(item.folderPath + '/'));
+    if (!node) break;
+    if (node.isLocked && node.isUnlocked) rule = node.folderPath;
+    children = node.children;
+  }
+  return rule;
+}
+
 export function formatFolderKey(libraryId: number, folderPath: string): string {
   return `${libraryId}::${folderPath}`;
 }

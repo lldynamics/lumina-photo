@@ -74,6 +74,7 @@ export const Lightbox: React.FC<LightboxProps> = props => {
 const LightboxSession: React.FC<LightboxProps & { caps: LightboxCapabilities }> = ({
   caps,
   items,
+  trashFilter,
   currentId,
   onClose,
   onChangeId,
@@ -169,7 +170,7 @@ const LightboxSession: React.FC<LightboxProps & { caps: LightboxCapabilities }> 
     adjusting, transformBusy, editBusy, setImageEdit, handleRotate, handleApplyTransform,
     handleRevertOriginal, splittingLive, splitLivePhoto, moveToFolder,
   } = useLightboxEdits({
-    items, currentId, currentIndex, resource, canEdit: caps.canEdit, modalRef, onClose, onChangeId,
+    items, trashFilter, currentId, currentIndex, resource, canEdit: caps.canEdit, modalRef, onClose, onChangeId,
     onMutated, onItemPatched, onItemCreated, onItemTrashed, onNotify, onMoveToFolder,
     openCropEditor, resetZoom, setCropModeOpen, setImgRetryKey, setPlayingLive,
   });

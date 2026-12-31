@@ -174,8 +174,16 @@ struct SearchConditions: Sendable {
         }.joined(separator: " ")
     }
 
+    static func gregorian(_ source: Calendar) -> Calendar {
+        guard source.identifier != .gregorian else { return source }
+        var result = Calendar(identifier: .gregorian)
+        result.timeZone = source.timeZone
+        return result
+    }
+
     static func dates(_ word: String, today: Date, calendar: Calendar) -> (String, String)? {
         guard word.hasPrefix("最近"), let last = word.last else { return nil }
+        let calendar = gregorian(calendar)
         let unit: Calendar.Component
         switch last {
         case "天": unit = .day
@@ -197,6 +205,7 @@ struct SearchConditions: Sendable {
     }
 
     static func interval(_ filter: [String:String], _ calendar: Calendar) -> Range<Date>? {
+        let calendar = gregorian(calendar)
         func day(_ input: String?) -> Date? {
             guard let input else { return nil }
             let parts = input.split(separator: "-").compactMap { Int($0) }

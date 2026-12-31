@@ -73,7 +73,8 @@ it('keeps the app, server, web and lockfile versions in sync', () => {
 
 function copyFixtureProject(destination: string): void {
   for (const relative of [
-    'package.json', 'index.ts', 'shared', 'start-mac.command', 'scripts', 'desktop/macos', 'desktop/linux',
+    'package.json', 'index.ts', 'shared', 'mobile/nas/transferSigning.mjs',
+    'start-mac.command', 'scripts', 'desktop/macos', 'desktop/linux',
     'server/package.json', 'server/package-lock.json', 'server/tsconfig.json', 'server/src',
     'web/package.json', 'web/package-lock.json', 'web/tsconfig.json', 'web/vite.config.ts',
     'web/index.html', 'web/src', 'web/public',
@@ -380,6 +381,7 @@ describe('Desktop Tray, App Launcher & Launch-at-Login', () => {
       LUMINA_TLS_CERT: path.join(tmpRoot, 'cert "name" & 100%.pem'),
       LUMINA_TLS_KEY: path.join(tmpRoot, 'private key.pem'),
       LUMINA_PUBLIC_ORIGIN: 'https://photos.example.test:9443',
+      LUMINA_TRUSTED_GALLERY_ORIGINS: 'https://photos.local:9443,https://192.0.2.7:9443',
       LUMINA_TRUST_PROXY: '1',
       LUMINA_TRUSTED_PROXY_IPS: '192.0.2.1,192.0.2.2',
       LUMINA_AUTO_BACKUP_INTERVAL_HOURS: '1',

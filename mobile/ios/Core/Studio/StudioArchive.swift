@@ -141,7 +141,7 @@ struct StudioPlan: Codable, Sendable {
     static let limit = 8 * 1024 * 1024
 
     private static func identity(_ session: GallerySession?) throws -> String {
-        guard let session, session.expires > Date(), let host = session.origin.host,
+        guard let session, !session.isLocked, let host = session.origin.host,
               let account = session.account, account.corresponds(to: account),
               let name = account.username, let role = account.role,
               session.username == name, session.role == role else { throw StudioFailure.owner }
@@ -222,6 +222,7 @@ actor StudioArchive {
     private let base: URL
     private let files = FileManager.default
     private var expired = Set<UUID>()
+    private var erased = Set<UUID>()
     private var deleted = Set<UUID>()
 
     init(directory: URL = .applicationSupportDirectory) {
@@ -268,10 +269,14 @@ actor StudioArchive {
     func movieList(_ scope: UUID?) throws -> (items: [MovieRecord], partial: Bool) {
         try validate(scope)
         let root = folder(scope)
-        guard files.fileExists(atPath: root.path) else { return ([], false) }
+        let children: [URL]
+        do { children = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return ([], false)
+        }
         var entries = [MovieRecord]()
         var partial = false
-        for dir in try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) {
+        for dir in children {
             guard let id = UUID(uuidString: dir.lastPathComponent) else { continue }
             do { entries.append(try read(id, scope: scope)) }
             catch { partial = true }
@@ -282,8 +287,6 @@ actor StudioArchive {
     // Move the whole directory within Application Support. A failed move leaves
     // both the original project and its music intact. Never replace a saved edit.
     private func preserveDeviceDrafts(_ scope: UUID) throws {
-        let root = folder(scope)
-        guard files.fileExists(atPath: root.path) else { return }
         // Preserve every readable local project even if another project is
         // corrupt. Never remove a directory whose contents could not be read.
         let projects = try movieList(scope)
@@ -435,8 +438,10 @@ actor StudioArchive {
     }
 
     func erase(_ scope: UUID) throws {
-        guard !expired.contains(scope) else { return }
-        // This also covers expiry at launch, before Explore has ever opened.
+        guard !erased.contains(scope) else { return }
+        // This actor method never suspends. Only the cleanup itself may read a
+        // failed scope on retry. Keep blocking all other operations on failure.
+        expired.remove(scope)
         defer { expired.insert(scope) }
         try clearHistory(scope)
         do { try preserveDeviceDrafts(scope) }
@@ -447,6 +452,8 @@ actor StudioArchive {
             throw StudioFailure.unreadable
         }
         let url = folder(scope)
-        if files.fileExists(atPath: url.path) { try files.removeItem(at: url) }
+        do { try files.removeItem(at: url) }
+        catch let error as CocoaError where error.code == .fileNoSuchFile {}
+        erased.insert(scope)
     }
 }

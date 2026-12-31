@@ -18640,6 +18640,438 @@
           }
         }
       }
+    },
+    "主相册未授权该备用地址。请检查服务版本和 LUMINA_TRUSTED_GALLERY_ORIGINS 设置。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The primary gallery has not authorized this alternate address. Check the server version and LUMINA_TRUSTED_GALLERY_ORIGINS."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主相册未授权该备用地址。请检查服务版本和 LUMINA_TRUSTED_GALLERY_ORIGINS 设置。"
+          }
+        }
+      }
+    },
+    "下载状态待更新": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Download status pending"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下载状态待更新"
+          }
+        }
+      }
+    },
+    "独立备份按本机上传回执判断，不能与 NAS 专属条件合并。请移除其中一类条件。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Independent backups are checked using upload receipts on this device. Remove either the backup filter or the NAS-only filters."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "独立备份按本机上传回执判断，不能与 NAS 专属条件合并。请移除其中一类条件。"
+          }
+        }
+      }
+    },
+    "此回忆含临时解锁期间选择的 NAS 照片，不能保存草稿或导出。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This memory contains NAS photos selected while a private folder was unlocked. Saving a draft and exporting are unavailable."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此回忆含临时解锁期间选择的 NAS 照片，不能保存草稿或导出。"
+          }
+        }
+      }
+    },
+    "请先锁定隐私文件夹，再检查或更新离线旅行包。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lock private folders before checking or updating the offline travel pack."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先锁定隐私文件夹，再检查或更新离线旅行包。"
+          }
+        }
+      }
+    },
+    "选片已截止或设置发生了变化，请刷新结果。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voting has closed or the settings have changed. Refresh the results."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选片已截止或设置发生了变化，请刷新结果。"
+          }
+        }
+      }
+    },
+    "原作品含不可用的项目。保存后将用当前选片重建作品，原有编排会被替换。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some items in the original project are unavailable. Saving will rebuild it with the current picks and replace the original layout."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原作品含不可用的项目。保存后将用当前选片重建作品，原有编排会被替换。"
+          }
+        }
+      }
+    },
+    "确认重建并替换": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rebuild and Replace"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认重建并替换"
+          }
+        }
+      }
+    },
+    "确认保存": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm Save"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认保存"
+          }
+        }
+      }
+    },
+    "部分编辑记录或草稿暂时无法清除，解锁设备后将重试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some edit history or drafts could not be cleared. Lumina will try again when you unlock this device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分编辑记录或草稿暂时无法清除，解锁设备后将重试。"
+          }
+        }
+      }
+    },
+    "隐私文件夹解锁期间不保存或同步挑片进度。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pick progress will not be saved or synced while a private folder is unlocked."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐私文件夹解锁期间不保存或同步挑片进度。"
+          }
+        }
+      }
+    },
+    "请先锁定隐私文件夹，再打开最近项目或恢复草稿。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lock private folders before opening recent projects or resuming a draft."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先锁定隐私文件夹，再打开最近项目或恢复草稿。"
+          }
+        }
+      }
+    },
+    "锁定隐私文件夹并确认账号有效后会继续同步。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync will resume after private folders are locked and the account is verified."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "锁定隐私文件夹并确认账号有效后会继续同步。"
+          }
+        }
+      }
+    },
+    "有 %lld 条记录超出大小限制、原件变更或不可用，已跳过。其余记录已核对。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skipped %lld records that were too large, changed, or unavailable. The remaining records have been checked."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有 %lld 条记录超出大小限制、原件变更或不可用，已跳过。其余记录已核对。"
+          }
+        }
+      }
+    },
+    "部分照片已变化，请刷新图库后重试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some photos have changed. Refresh the gallery and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分照片已变化，请刷新图库后重试。"
+          }
+        }
+      }
+    },
+    "此 NAS 尚未安装跨设备同步接口。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This NAS does not support cross-device sync yet."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此 NAS 尚未安装跨设备同步接口。"
+          }
+        }
+      }
+    },
+    "仍有 %@ 原件作为安全留底保留在磁盘上，未释放这部分空间。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Originals kept for recovery still occupy %@ on disk. This space has not been freed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍有 %@ 原件作为安全留底保留在磁盘上，未释放这部分空间。"
+          }
+        }
+      }
+    },
+    "请先在主相册授权同一台 NAS 的备用 HTTPS 地址。保存时需连通主地址，旧版备用地址需重新保存。连接后优先走局域网，留空保存可清除备用地址。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Authorize an alternate HTTPS address for the same NAS in the primary gallery first. The primary address must be reachable when you save. Save legacy addresses again. Lumina prefers the local network. Save a blank field to clear the alternate address."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先在主相册授权同一台 NAS 的备用 HTTPS 地址。保存时需连通主地址，旧版备用地址需重新保存。连接后优先走局域网，留空保存可清除备用地址。"
+          }
+        }
+      }
+    },
+    "暂存副本已变化，请重新选择。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The staged copy has changed. Select it again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂存副本已变化，请重新选择。"
+          }
+        }
+      }
+    },
+    "无法读取当前配对，请解锁设备后重试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to read the current pairing. Unlock this device and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法读取当前配对，请解锁设备后重试。"
+          }
+        }
+      }
+    },
+    "系统分享": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "System Sharing"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统分享"
+          }
+        }
+      }
+    },
+    "关闭提示": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dismiss"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭提示"
+          }
+        }
+      }
+    },
+    "解除配对并移除本机保存的令牌？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unpair and remove the token saved on this device?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解除配对并移除本机保存的令牌？"
+          }
+        }
+      }
+    },
+    "接收端为 %@。自动备份将停止。保留传输记录与所有照片。其他设备和服务器上的授权不变。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Receiver %@. Automatic backup will stop. Transfer history and all photos will be kept. Authorizations on other devices and on the server will remain unchanged."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接收端为 %@。自动备份将停止。保留传输记录与所有照片。其他设备和服务器上的授权不变。"
+          }
+        }
+      }
+    },
+    "后台传输前会核对接收端。iOS 仍可能自动跟随上传地址的重定向，仅在确认接收端和反向代理均不重定向上传请求时开启。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lumina checks the receiver before a background transfer. iOS may still follow redirects automatically. Enable this only if the receiver and reverse proxy never redirect uploads."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台传输前会核对接收端。iOS 仍可能自动跟随上传地址的重定向，仅在确认接收端和反向代理均不重定向上传请求时开启。"
+          }
+        }
+      }
+    },
+    "NAS 拍摄时间已更新，系统相册未更新。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The capture time was updated on the NAS. Photos on this device was not updated."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS 拍摄时间已更新，系统相册未更新。"
+          }
+        }
+      }
+    },
+    "请先锁定隐私文件夹，再复制图片。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lock private folders before copying the image."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先锁定隐私文件夹，再复制图片。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

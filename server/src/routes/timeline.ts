@@ -35,7 +35,7 @@ import {
   verifyMediaIdentity,
 } from '../media/dedup.js';
 import { cleanRetainedBackupsInLibraries, scanRetainedBackupsInLibraries } from '../media/folderAlbums.js';
-import { getBlockingLockForFolder, getUnlockedFolderKeyList, getUnlockedFolderKeys } from '../media/folderPrivacy.js';
+import { getBlockingLockForFolder, getFolderPrivacyState, getUnlockedFolderKeyList, getUnlockedFolderKeys, listFolderPrivacyRules } from '../media/folderPrivacy.js';
 import type { ScanManager } from '../media/scanner.js';
 import type { DuplicateGroup, DuplicateMediaItem, SimilarGroup, MediaFilterParams, MediaType } from '../types.js';
 import { getAllowedLibraryIds, isGlobalAdmin, requireGlobalAdmin } from './auth.js';
@@ -290,7 +290,7 @@ export function registerTimelineRoutes(
       }
     }
     const { filter, lock } = scopedFilter(req);
-    reply.header('Cache-Control', 'private, no-cache');
+    reply.header('Cache-Control', 'private, no-store');
     const rawGroupBy = req.query.groupBy ?? 'month';
     if (rawGroupBy !== 'month' && rawGroupBy !== 'day') return reply.code(400).send({ error: '时间线分组粒度参数无效' });
     if (lock) {
@@ -312,9 +312,9 @@ export function registerTimelineRoutes(
     }
 
     const dependencies: CatalogDomain[] = ['media', 'privacy'];
-    if (filter.albumId !== undefined) dependencies.push('albums');
+    if (filter.albumId !== undefined || filter.outsideAlbumsOnly) dependencies.push('albums');
     if (filter.tagPath) dependencies.push('tags');
-    if (filter.personId !== undefined) dependencies.push('people');
+    if (filter.personId !== undefined || filter.groupPhotosOnly) dependencies.push('people');
     if (filter.search) dependencies.push('search');
     const currentTag = () => {
       const source = JSON.stringify({
@@ -327,53 +327,43 @@ export function registerTimelineRoutes(
       });
       return `"skel-${crypto.createHash('sha1').update(source).digest('hex').slice(0, 20)}"`;
     };
-    let etag = currentTag();
     const rawInm = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'].trim() : '';
     const normalizedInm = rawInm.startsWith('W/') ? rawInm.slice(2) : rawInm;
-    if (normalizedInm === etag) {
-      if (sessionStillCurrent && !sessionStillCurrent(req, filter.unlockedFolderKeys)) return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
-      return reply.code(304).header('ETag', etag).send();
-    }
-
-    let cacheEntry = skeletonCache.get(etag);
-    let payloadBuf = cacheEntry?.raw;
-    // A scan may commit between dispatch and delivery. Retry once off-thread,
-    // then read synchronously to guarantee progress even during continuous writes.
-    for (let attempt = 0; !payloadBuf && attempt < 2; attempt++) {
-      const job = reader.read(etag, filter, maxItems, rawGroupBy);
-      if (!job) break;
-      scanner?.prioritizeTimelineRead(job);
-      const result = await job;
-      if (sessionStillCurrent && !sessionStillCurrent(req, filter.unlockedFolderKeys)) return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
-      const latest = currentTag();
-      if (latest === etag) {
-        payloadBuf = result ?? undefined;
-        break;
+    const expired = () => sessionStillCurrent && !sessionStillCurrent(req, filter.unlockedFolderKeys);
+    const deny = () => reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
+    // Either the reader or compression can outlive a change of scope. Retry
+    // once off-thread, then serve a synchronous snapshot under continuous writes.
+    for (let attempt = 0; ; attempt++) {
+      if (attempt && scopedFilter(req).lock) return reply.code(403).send({ error: '该文件夹已上锁，请先输入密码解锁', folderLocked: true });
+      const etag = currentTag();
+      const canPersist = !filter.unlockedFolderKeys?.length &&
+        !(filter.libraryId !== undefined && filter.folderPath !== undefined &&
+          getFolderPrivacyState(listFolderPrivacyRules(db), filter.libraryId, filter.folderPath).effectiveExcluded) &&
+        !(filter.trashedOnly && listFolderPrivacyRules(db).length);
+      if (canPersist && normalizedInm === etag) {
+        if (expired()) return deny();
+        return reply.code(304).header('Cache-Control', 'private, no-cache').header('ETag', etag).send();
       }
-      if (scopedFilter(req).lock) return reply.code(403).send({ error: '该文件夹已上锁，请先输入密码解锁', folderLocked: true });
-      etag = latest;
-      cacheEntry = skeletonCache.get(etag);
-      payloadBuf = cacheEntry?.raw;
-    }
-    if (!payloadBuf) {
-      const skeleton = getTimelineSkeleton(db, filter, maxItems, rawGroupBy);
-      const bytes = encodeTimelineSkeletonBinary(skeleton.header, skeleton.ids, skeleton.ratios);
-      payloadBuf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    }
-    if (sessionStillCurrent && !sessionStillCurrent(req, filter.unlockedFolderKeys)) return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
-    const entry = cacheEntry?.raw === payloadBuf ? cacheEntry : { raw: payloadBuf };
-    skeletonCache.delete(etag);
-    if (skeletonCache.size >= MAX_SKELETON_CACHE) {
-      const oldest = skeletonCache.keys().next().value;
-      if (oldest) skeletonCache.delete(oldest);
-    }
-    skeletonCache.set(etag, entry);
-    touchCaches();
+      let entry = canPersist ? skeletonCache.get(etag) : undefined;
+      const job = !entry && attempt < 2 && reader.read(etag, filter, maxItems, rawGroupBy);
+      if (job) {
+        scanner?.prioritizeTimelineRead(job);
+        const result = await job;
+        if (expired()) return deny();
+        if (currentTag() !== etag) continue;
+        if (result) entry = { raw: result };
+      }
+      if (!entry) {
+        const skeleton = getTimelineSkeleton(db, filter, maxItems, rawGroupBy);
+        const bytes = encodeTimelineSkeletonBinary(skeleton.header, skeleton.ids, skeleton.ratios);
+        entry = { raw: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) };
+      }
 
-    const encoding = payloadBuf.byteLength >= 1024 ? chooseCompressionEncoding(req.headers['accept-encoding']) : null;
-    if (encoding) {
-      let encoded = entry[encoding];
-      if (!encoded) {
+      const payloadBuf = entry.raw;
+      const encoding = payloadBuf.byteLength >= 1024 ? chooseCompressionEncoding(req.headers['accept-encoding']) : null;
+      let encoded = encoding ? entry[encoding] : undefined;
+      const compress = encoding && !encoded && attempt < 2;
+      if (compress) {
         try {
           const compressed =
             encoding === 'br'
@@ -387,18 +377,26 @@ export function registerTimelineRoutes(
           encoded = undefined;
         }
       }
-      if (encoded) {
-        return reply
-          .code(200)
-          .header('Vary', 'Accept-Encoding')
-          .header('Content-Encoding', encoding)
-          .header('ETag', `W/${etag}`)
-          .type('application/octet-stream')
-          .send(encoded);
-      }
-    }
+      if (expired()) return deny();
+      if (compress && currentTag() !== etag) continue;
 
-    return reply.code(200).header('ETag', etag).type('application/octet-stream').send(payloadBuf);
+      if (canPersist) {
+        skeletonCache.delete(etag);
+        if (skeletonCache.size >= MAX_SKELETON_CACHE) {
+          const oldest = skeletonCache.keys().next().value;
+          if (oldest) skeletonCache.delete(oldest);
+        }
+        skeletonCache.set(etag, entry);
+        touchCaches();
+        reply.header('Cache-Control', 'private, no-cache').header('ETag', encoded ? `W/${etag}` : etag);
+      }
+      if (encoding) {
+        // Prevent the global onSend hook from retrying compression after
+        // our final scope check when the raw response is required.
+        reply.header('Vary', 'Accept-Encoding').header('Content-Encoding', encoded ? encoding : 'identity');
+      }
+      return reply.code(200).type('application/octet-stream').send(encoded ?? payloadBuf);
+    }
   });
 
   let identityReads = 0;
@@ -419,7 +417,7 @@ export function registerTimelineRoutes(
 
   app.get<{ Querystring: TimelineQuery & { ids?: string; contentKey?: string; editCheck?: string; selectionRevision?: string } }>('/api/timeline/items', { config: { minRole: 'viewer' } }, async (req, reply) => {
     const { filter, lock } = scopedFilter(req);
-    reply.header('Cache-Control', 'private, no-cache');
+    reply.header('Cache-Control', 'private, no-store');
     if (lock) return sendLockedFolderReply(reply, lock);
 
     const parsedIds = parseCsvPositiveIds(req.query.ids, 256, reply, {

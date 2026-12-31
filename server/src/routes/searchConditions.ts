@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
+import { catalogRevision } from '../db/catalogRevisions.js';
 import { buildScopedMediaFilter } from '../db/queries.js';
 import { getUnlockedFolderKeys } from '../media/folderPrivacy.js';
 import { getAllowedLibraryIds, getRequestAuth } from './auth.js';
@@ -33,6 +34,7 @@ export function registerSearchConditions(app: FastifyInstance, db: DatabaseSync,
       try { clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', hourCycle: 'h23', timeZone }); }
       catch { return reply.code(400).send({error:'请检查所选时区'}); }
     }
+    const privacy = clock ? catalogRevision(db, ['privacy']) : null;
     const scope = buildScopedMediaFilter(db,'m',getAllowedLibraryIds(req),{kind:'global',unlockedKeys:family ? undefined : getUnlockedFolderKeys(req)});
     const extra: string[] = [];
     const args: (number|string)[] = [];
@@ -86,10 +88,12 @@ export function registerSearchConditions(app: FastifyInstance, db: DatabaseSync,
             const hour = Number(clock.format(Number(row.taken_at_ts)));
             if (hour < 6 || hour >= 18) ids.push(last);
           }
-          if (rows.length < 1024) break;
-          await new Promise<void>(resolve => setImmediate(resolve));
+          if (rows.length === 1024) await new Promise<void>(resolve => setImmediate(resolve));
           if (reply.raw.destroyed) return;
-          if (current && !current(req, unlocked)) return reply.code(403).send({error:'访问权限已变化，请重新检索'});
+          if (privacy !== catalogRevision(db, ['privacy']) || (current && !current(req, unlocked))) {
+            return reply.code(403).send({error:'访问权限已变化，请重新检索'});
+          }
+          if (rows.length < 1024) break;
         }
       } finally { nightScans--; }
     }

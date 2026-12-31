@@ -162,7 +162,7 @@ struct TriageSyncSheet: View {
                 exchange = try await api.saveTriage(nil, replacing: revision)
                 message = "已清除 NAS 进度。"
             }
-        } catch GalleryError.unavailable(404) {
+        } catch let error where error.luminaStatusCode == 404 {
             message = "请先更新 NAS 相册服务，再使用跨设备接续。"
         } catch {
             if Task.isCancelled {

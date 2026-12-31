@@ -192,3 +192,19 @@ test('public video playback keeps the share URL and controls when switching qual
   assert.deepEqual(v.reads, []);
   assert.deepEqual(v.writes, []);
 });
+
+test('HLS keyboard seeks adjust the attached media timeline without reloading it', async (t) => {
+  const v = await viewer(t);
+  t.mock.method(HTMLMediaElement.prototype, 'canPlayType', () => 'probably');
+  const reload = t.mock.method(HTMLMediaElement.prototype, 'load', () => {});
+  const movie = photo(7, { mediaType: 'video', filename: 'clip.mp4', durationMs: 60_000 });
+  await v.show({ items: [movie], shareToken: 'demo', defaultVideoQuality: '720' });
+  const video = v.control('视频播放器') as HTMLVideoElement;
+  assert.match(video.src, /m3u8/);
+  await v.key('l');
+  assert.equal(video.currentTime, 10);
+  await v.key('j');
+  assert.equal(video.currentTime, 0);
+  assert.equal(reload.mock.callCount(), 0);
+  assert.equal(video, v.control('视频播放器'));
+});

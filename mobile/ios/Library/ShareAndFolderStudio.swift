@@ -408,6 +408,7 @@ struct MoveToFolderSheet: View {
     private var destinations: [AlbumLink] { store.folders.filter { !$0.locked } }
     private var selectedFolder: AlbumLink? { destinations.first { $0.id == selectedFolderID } }
     @State private var owner: UUID?
+    @State private var access: UUID?
 
     var body: some View {
         NavigationStack {
@@ -455,15 +456,17 @@ struct MoveToFolderSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("预览操作") { confirm = true }
-                        .disabled(selectedFolder == nil || remoteIDs.isEmpty || busy || attempted || store.api == nil || store.offline)
+                        .disabled(selectedFolder == nil || remoteIDs.isEmpty || busy || attempted || store.api?.session.isReadOnly != false || store.offline)
                 }
             }
             .interactiveDismissDisabled(busy)
             .onAppear {
                 owner = store.visibleScope
+                access = store.api?.unlockEpoch
                 if let initialFolder { selectedFolderID = initialFolder.id }
             }
             .onChange(of: store.visibleScope) { _, _ in dismiss() }
+            .onChange(of: store.api?.unlockEpoch) { dismiss() }
             .confirmationDialog("确认\(copyMode ? "复制" : "移动") \(remoteIDs.count) 项原件？", isPresented: $confirm, titleVisibility: .visible) {
                 Button(copyMode ? "确认复制" : "确认移动", role: copyMode ? nil : .destructive) { Task { await apply() } }
                 Button("取消", role: .cancel) {}
@@ -478,7 +481,8 @@ struct MoveToFolderSheet: View {
     private func apply() async {
         guard !attempted, !busy, owner == store.visibleScope, let target = selectedFolder,
               let lib = Int(target.filter["libraryId"] ?? ""),
-              let api = store.api, !store.offline else { return }
+              let api = store.api, access == api.unlockEpoch, !api.session.isReadOnly,
+              !api.session.isLocked, !store.offline else { return }
         let path = target.filter["folderPath"] ?? ""
         busy = true; issue = nil
         defer { busy = false }
@@ -486,6 +490,7 @@ struct MoveToFolderSheet: View {
         var completed = 0, skipped = 0, organized = 0
         do {
             let current = try await api.complete(GalleryPage(ids: remoteIDs, filter: [:])) { _, _ in }
+            guard api.matchesAccess(store.api), !store.offline else { return }
             guard current.count == originals.count, zip(originals, current).allSatisfy({ prior, now in
                 !prior.filename.isEmpty && prior.sameMetadata(as: now) && prior.libraryId == now.libraryId &&
                 prior.isMissing != true && now.isMissing != true && now.deletedAt == nil &&
@@ -493,18 +498,21 @@ struct MoveToFolderSheet: View {
             }) else { throw GalleryError.mismatch }
             for offset in stride(from: 0, to: current.count, by: 1024) {
                 try Task.checkCancellation()
-                guard store.api?.session == api.session, !store.offline else { throw GalleryError.expired }
+                guard api.matchesAccess(store.api), !api.session.isLocked, !store.offline else { throw GalleryError.expired }
                 guard target.filter == selectedFolder?.filter else { throw GalleryError.mismatch }
                 let batch = Array(current.dropFirst(offset).prefix(1024))
                 attempted = true
                 let result = try await api.moveMediaToFolder(batch, targetLibraryId: lib, targetFolderPath: path,
                     copy: copying, markOrganized: organizeMove)
+                guard api.matchesAccess(store.api) else { return }
                 if result.organizedCount == result.movedCount { organized += result.movedCount }
                 let count = result.movedCount + result.copiedCount
                 completed += count; skipped += result.skippedCount
                 guard result.errors.isEmpty, count + result.skippedCount == batch.count else { throw GalleryError.mismatch }
             }
+            guard api.matchesAccess(store.api) else { return }
             await store.refreshRemote()
+            guard api.matchesAccess(store.api) else { return }
             var summary = "已\(copying ? "复制" : "移动") \(completed) 项到「\(target.title)」，跳过 \(skipped) 项"
             if organizeMove && !copying && completed > 0 {
                 summary += organized == completed ? "，已标为已整理。" : "。服务未确认整理状态，请刷新核对，无需重复移动。"
@@ -513,6 +521,7 @@ struct MoveToFolderSheet: View {
             dismiss()
         } catch {
             issue = attempted ? "已确认完成 \(completed) 项，跳过 \(skipped) 项。其余项目请刷新后核对，避免重复操作。\(error.localizedDescription)" : error.localizedDescription
+            guard api.matchesAccess(store.api) else { return }
             if attempted { await store.refreshRemote() }
             await store.handle(error, scope: api.session.scope)
         }
@@ -628,11 +637,6 @@ struct NASCollectionDeletionSheet: View {
 
 @MainActor
 enum AlbumMembershipActions {
-    static func canRemoveFrom(_ album: AlbumLink?) -> Bool {
-        guard let album, !album.locked, album.members == nil else { return false }
-        return album.editable || album.filter["albumId"] != nil
-    }
-
     enum Removal {
         case nas(GalleryAPI, String, DirectAlbumMembers)
         case local(String, [String])
@@ -678,7 +682,7 @@ enum AlbumMembershipActions {
     }
 
     static func prepareRemoval(_ items: [GalleryItem], from album: AlbumLink, store: GalleryStore) async throws -> Removal {
-        guard canRemoveFrom(album), !items.isEmpty else { throw GalleryError.invalid }
+        guard album.allowsMemberRemoval(writableNAS: true), !items.isEmpty else { throw GalleryError.invalid }
         if let id = album.filter["albumId"] {
             guard let api = store.api, !store.offline else { throw TransferError.unavailable }
             guard !api.session.isReadOnly else { throw GalleryError.access }

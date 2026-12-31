@@ -142,7 +142,7 @@ export function clearDeletedFoldersForActiveWrite(
   }
 }
 
-export const pathSql = (root: string) => isCaseInsensitiveDirectory(root) ? 'lumina_privacy_fold' : 'lumina_privacy_exact';
+export const pathSql = (root: string) => isCaseInsensitiveDirectory(root) ? 'lumina_path_fold' : 'lumina_privacy_exact';
 export function subtreeSql(fold: string, column = 'folder_path') {
   return `(${fold}(${column}) = ${fold}(?) OR instr(${fold}(${column}), ${fold}(?) || '/') = 1)`;
 }

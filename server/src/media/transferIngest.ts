@@ -12,6 +12,7 @@ import { getBlockingLockForFolder, getFolderPrivacyState, listFolderPrivacyRules
 import { captureImportEntry, type ImportSource } from './importSource.js';
 import type { StagedMediaUnit } from './importer.js';
 import { fileIdentity } from './hash.js';
+import { CLOCK_SKEW_MS, MAX_PROOF_MS, signTransfer, validTransfer } from '../../../mobile/nas/transferSigning.mjs';
 
 export const TRANSFER_QUEUE = '.lumina-transfer';
 export const TRANSFER_REQUEST_NAME_RE = /^([a-f0-9]{64})-([a-f0-9-]{36})\.json$/;
@@ -26,6 +27,8 @@ const sidecars = new Set(['adjustment-data', 'sidecar', 'adjustment-base-photo',
 
 interface Resource { sha256: string; role: string; bytes: number }
 interface Request {
+  targetLabel: string;
+  metadataOnly: boolean;
   receiptId: string;
   requestId: string;
   deviceId: string;
@@ -51,9 +54,21 @@ export function watchIgnored(sourcePath: string, file: string): boolean {
   return /(^|[/\\])\./.test(relative);
 }
 
+export function targetFor(watcherId: number, targetId: number, targetFolder: string): string {
+  return createHash('sha256').update(JSON.stringify([watcherId,targetId,targetFolder])).digest('hex');
+}
+
+function currentTarget(db: DatabaseSync, watcherId: number, targetId: number, req: Request): boolean {
+  const row = db.prepare('SELECT target_folder_path FROM ingest_watchers WHERE id=? AND target_library_id=?')
+    .get(watcherId,targetId);
+  return !!row && req.targetLabel === targetFor(watcherId,targetId,String(row.target_folder_path ?? ''));
+}
+
 function validRequest(name: string, req: Request): boolean {
   const match = TRANSFER_REQUEST_NAME_RE.exec(name);
   return !!match && req?.receiptId === match[1] && req.requestId === match[2] &&
+    typeof req.targetLabel === 'string' && hashFormat.test(req.targetLabel) &&
+    typeof req.metadataOnly === 'boolean' && validTransfer('delivery',req) &&
     typeof req.deviceName === 'string' && typeof req.deviceId === 'string' &&
     Array.isArray(req.albumPaths) && req.albumPaths.length <= 256 &&
     req.albumPaths.every(x => typeof x === 'string' && x.length <= 1024 && x.split('/').length <= 16 &&
@@ -97,23 +112,44 @@ export async function answerTransferProof(
     let bytes: Buffer;
     try { bytes = await readFile(pinned.path); } finally { await pinned.close(); }
     const req = JSON.parse(bytes.toString('utf8'));
-    if (req?.requestId === match[1] && (req.requestDigest !== undefined || (Number.isFinite(req.expiresAt) && req.expiresAt <= Date.now()))) {
-      handled = true;
-      return;
-    }
-    if (req?.requestId !== match[1] || !Number.isFinite(req.expiresAt) ||
-        req.expiresAt <= Date.now() || req.expiresAt > Date.now() + 120_000 ||
-        !Array.isArray(req.groups) || req.groups.length < 1 || req.groups.length > 50 ||
-        !req.groups.every(validProofGroup)) return;
+    if (req?.requestId !== match[1] || !validTransfer('proof',req)) return;
+    const expires = req.expiresAt + CLOCK_SKEW_MS;
+    if (!Number.isSafeInteger(req.expiresAt) || expires <= Date.now() ||
+        req.expiresAt > Date.now() + MAX_PROOF_MS + CLOCK_SKEW_MS) return;
     const requestDigest = createHash('sha256').update(JSON.stringify(req)).digest('hex');
-    const expectedTarget = createHash('sha256').update(JSON.stringify([watcherId,targetId,targetFolder])).digest('hex');
+    const expectedTarget = targetFor(watcherId,targetId,targetFolder);
+    const probe = req.keys !== undefined;
+    let binding: 'linked' | 'purged' | 'unavailable' = 'unavailable';
+    if (probe) {
+      // Used only to decide whether an explicit retry should publish files.
+      // Never use this lightweight query as a deletion proof.
+      if (!hashFormat.test(req.receiptId) || req.groups !== undefined ||
+          !Array.isArray(req.keys) || !req.keys.length || req.keys.length > 8 ||
+          !req.keys.every((k: unknown) => typeof k === 'string' && /^[a-f0-9]{64}(:[a-f0-9]{64})?$/.test(k))) return;
+      if (req.targetLabel === expectedTarget && stillAllowed()) {
+        const lookup = db.prepare(`SELECT m.deleted_at,m.missing_since,m.folder_path,m.library_id
+          FROM transfer_ingest_bindings b JOIN media m ON m.id=b.media_id
+          WHERE b.watcher_id=? AND b.receipt=? AND b.content_key=?`);
+        binding = 'linked';
+        for (const key of req.keys) {
+          const row = lookup.get(watcherId,req.receiptId,key);
+          if (!row) { binding = 'purged'; continue; }
+          if (row.deleted_at || row.missing_since || Number(row.library_id) !== targetId ||
+              getBlockingLockForFolder(db,targetId,String(row.folder_path))) {
+            binding = 'unavailable';
+            break;
+          }
+        }
+      }
+    } else if (!Array.isArray(req.groups) || req.groups.length < 1 || req.groups.length > 50 ||
+        !req.groups.every(validProofGroup)) return;
     const lookup = db.prepare(`SELECT DISTINCT m.id,m.library_id,m.folder_path,m.rel_path,m.indexed_file_revision,
-        m.live_photo_rel_path,lf.file_revision AS motion_revision,l.root_path,l.root_identity
+        m.full_hash,m.live_photo_rel_path,lf.motion_hash,lf.file_revision AS motion_revision,l.root_path,l.root_identity
       FROM media m JOIN transfer_ingest_bindings b ON b.media_id=m.id
       JOIN libraries l ON l.id=m.library_id LEFT JOIN live_fingerprints lf ON lf.media_id=m.id
-      WHERE b.watcher_id=? AND m.library_id=? AND b.content_key=? AND m.full_hash=?
+      WHERE b.watcher_id=? AND m.library_id=? AND b.content_key=? AND (m.full_hash=? OR m.full_hash IS NULL)
         AND m.file_size=? AND m.media_type=? AND m.deleted_at IS NULL AND m.missing_since IS NULL
-        AND (CASE WHEN ? THEN m.live_photo_rel_path IS NOT NULL AND lf.motion_hash=? AND m.live_photo_size=?
+        AND (CASE WHEN ? THEN m.live_photo_rel_path IS NOT NULL AND (lf.motion_hash=? OR lf.motion_hash IS NULL) AND m.live_photo_size=?
              ELSE m.live_photo_rel_path IS NULL END)`);
     const current = (group: Resource[]) => {
       const primary = group.find(r => r.role !== 'live-video')!;
@@ -124,18 +160,26 @@ export async function answerTransferProof(
         .filter(row => !getFolderPrivacyState(listFolderPrivacyRules(db),targetId,String(row.folder_path)).effectiveExcluded)};
     };
     const results: (Record<string, unknown> | null)[] = [];
-    for (const group of req.groups as Resource[][]) {
+    for (const group of (req.groups ?? []) as Resource[][]) {
       let verified: Record<string, unknown> | null = null;
-      if (req.targetLabel === expectedTarget && stillAllowed() && req.expiresAt > Date.now()) {
+      if (req.targetLabel === expectedTarget && stillAllowed() && expires > Date.now()) {
         const {key,rows} = current(group);
         for (const row of rows) {
-          if (!stillAllowed() || req.expiresAt <= Date.now()) break;
-          if (await verifyMediaIdentity(db,toNumber(row.id)) === key) { verified = row; break; }
+          if (!stillAllowed() || expires <= Date.now()) break;
+          if (await verifyMediaIdentity(db,toNumber(row.id),undefined,undefined,key) !== key) continue;
+          if (row.full_hash && (!row.live_photo_rel_path || row.motion_hash)) { verified = row; break; }
+          // Legacy bindings can predate lazy hash completion. Only a proven,
+          // now-persisted pair can be used for the final snapshot comparison.
+          const refreshed = current(group).rows.find(now => now.full_hash &&
+            (!now.live_photo_rel_path || now.motion_hash) &&
+            Object.keys(row).every(k => row[k] === now[k] ||
+              (row[k] === null && ['full_hash','motion_hash','motion_revision'].includes(k))));
+          if (refreshed) { verified = refreshed; break; }
         }
       }
       results.push(verified);
     }
-    if (req.expiresAt <= Date.now()) return;
+    if (expires <= Date.now()) return;
     const catalogVerified = results.map((row,index) => Boolean(row && stillAllowed() &&
       current(req.groups[index]).rows.some(now => Object.keys(row).every(k => row[k] === now[k]))));
     // Write only into the exact request inode we read. On receiver timeout or
@@ -144,9 +188,10 @@ export async function answerTransferProof(
     try {
       const now = await fd.stat({bigint:true});
       if (!now.isFile() || now.nlink !== 1n || now.dev !== st.dev || now.ino !== st.ino ||
-          now.ctimeNs !== st.ctimeNs || now.size !== st.size || req.expiresAt <= Date.now()) return;
+          now.ctimeNs !== st.ctimeNs || now.size !== st.size || expires <= Date.now()) return;
       await fd.truncate(0);
-      await fd.writeFile(JSON.stringify({requestId:req.requestId, requestDigest, catalogVerified}));
+      const result = probe ? {binding} : {catalogVerified};
+      await fd.writeFile(JSON.stringify(signTransfer('proof-reply',{requestId:req.requestId, requestDigest, ...result})));
       await fd.sync();
       handled = true;
     } finally { await fd.close(); }
@@ -174,23 +219,44 @@ async function readPending(source: ImportSource, dir: string, name: string): Pro
   return { name, st, digest: createHash('sha256').update(payload).digest('hex'), req };
 }
 
+async function acknowledge(acks: string, name: string, req: Request, ingestStatus: 'imported' | 'duplicate' | 'failed') {
+  const {receiptId,requestId,targetLabel} = req;
+  const temp = path.join(acks, '.' + randomUUID());
+  try {
+    const reply = signTransfer('ack',{receiptId,requestId,targetLabel,ingestStatus});
+    await writeFile(temp, JSON.stringify(reply), {flag:'wx',mode:0o600,flush:true});
+    await rename(temp, path.join(acks, name));
+  } finally { await unlink(temp).catch(() => debugFallback('transferIngest.removeTransferAcknowledgement')); }
+}
+
 // A request arriving during a long scan must not fail simply because the
 // importer took its snapshot first. Hold the whole resource set if one is young.
-export async function pendingTransfers(source: ImportSource, young: Set<string>) {
+export async function pendingTransfers(source: ImportSource, young: Set<string>,
+  watcherId: number, targetId: number, targetFolder: string) {
+  const expectedTarget = targetFor(watcherId,targetId,targetFolder);
+  const mismatched: PendingRequest[] = [];
   const pending = new Map<string, PendingRequest>();
   const paths = new Set<string>();
   const queue = await source.withDirectory('', dir =>
-    lstat(path.join(dir, TRANSFER_QUEUE), { bigint: true }).catch(() => null));
-  if (queue?.isDirectory()) {
+    lstat(path.join(dir, TRANSFER_QUEUE), { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    }));
+  if (queue && !queue.isDirectory()) throw new Error('上传助手收件箱目录不可用');
+  if (queue) {
     source.rememberDirectory(TRANSFER_QUEUE, queue);
     const fresh = new Set([...young].map(rel => rel.normalize('NFC')));
     await source.withDirectory(TRANSFER_QUEUE, async dir => {
       for (const name of await readdir(dir)) {
         if (!TRANSFER_REQUEST_NAME_RE.test(name)) continue;
         const request = await readPending(source, dir, name);
-        if (!request) continue;
+        if (!request) throw new Error('上传助手清单未通过验证，已暂停入库。请检查共享密钥与接收端版本');
+        if (request.req.targetLabel !== expectedTarget) {
+          mismatched.push(request);
+          continue;
+        }
         const items = request.req.exportedPaths;
-        if (items.some(rel => fresh.has(rel.normalize('NFC')))) {
+        if (!request.req.metadataOnly && items.some(rel => fresh.has(rel.normalize('NFC')))) {
           for (const rel of items) {
             young.add(rel);
             young.add(rel.normalize('NFD'));
@@ -200,7 +266,7 @@ export async function pendingTransfers(source: ImportSource, young: Set<string>)
         pending.set(name, request);
         for (const rel of items) paths.add(rel.normalize('NFC'));
       }
-      if (pending.size) {
+      if (pending.size || mismatched.length) {
         // Prepare the acknowledgement destination before a move can consume the originals.
         const acks = path.join(dir, 'acks');
         await mkdir(acks).catch((err: NodeJS.ErrnoException) => {
@@ -211,6 +277,14 @@ export async function pendingTransfers(source: ImportSource, young: Set<string>)
         source.rememberDirectory(TRANSFER_QUEUE + '/acks', stat);
       }
     });
+    if (mismatched.length) {
+      // Keep the request as a barrier. Retiring it would allow the next scan
+      // to pick up these files as ordinary inbox media in the wrong library.
+      await source.withDirectory(TRANSFER_QUEUE + '/acks', async acks => {
+        for (const {name,req} of mismatched) await acknowledge(acks,name,req,'failed');
+      });
+      throw new Error('手机备份目标与当前收件箱不符，已暂停入库并保留原件。请恢复原规则并核对接收端配置');
+    }
   }
   return { pending, paths };
 }
@@ -224,6 +298,7 @@ export function phoneDelivery(db: DatabaseSync, watcherId: number, targetId: num
   const liveGroups = new Map<string, string>();
   const held = new Set<string>();
   for (const item of incoming.pending.values()) {
+    if (item.req.metadataOnly) continue;
     const still = item.req.resources.findIndex(r => r.role === 'live-photo');
     for (const [index, path] of item.req.exportedPaths.entries()) {
       const role = item.req.resources[index].role;
@@ -250,6 +325,7 @@ export function phoneDelivery(db: DatabaseSync, watcherId: number, targetId: num
       const hold = () => { for (const r of requests) held.add(r.name); return false; };
       let contentKey: string | undefined;
       for (const {req} of requests) {
+        if (!currentTarget(db,watcherId,targetId,req)) return hold();
         const i = req.resources.findIndex((r,index) => indexed.has(r.role) && req.exportedPaths[index].normalize('NFC') === key);
         if (i < 0) return hold();
         const j = req.resources[i].role === 'live-photo' ? req.resources.findIndex(r => r.role === 'live-video') : -1;
@@ -289,6 +365,7 @@ export function phoneDelivery(db: DatabaseSync, watcherId: number, targetId: num
       // An existing binding, however, can be a legitimate metadata-only update.
       const prior = db.prepare('SELECT content_key FROM transfer_ingest_bindings WHERE watcher_id=? AND receipt=?');
       for (const { name, req } of incoming.pending.values()) {
+        if (req.metadataOnly) continue;
         const keys = new Set(req.resources.filter(r => indexed.has(r.role)).map(r => resourceKey(req,r)));
         const bound = prior.all(watcherId,req.receiptId).map(row => String(row.content_key));
         // A known receipt with conflicting content is a rejected update, not
@@ -381,14 +458,16 @@ function receiptTotals(db: DatabaseSync, watcherId: number, req: Request) {
 // previously tied to this receipt by this watcher. Never take a media ID from disk.
 function matchUnits(
   db: DatabaseSync, watcherId: number, targetId: number, req: Request, units: Map<string, IngestedUnit>, committing?: string,
+  allowUnhashedBinding = false,
 ): Match[] | null {
+  if (!currentTarget(db,watcherId,targetId,req)) return null;
   const matches: Match[] = [];
   const motion = req.resources.find(r => r.role === 'live-video');
   for (const [i, part] of req.resources.entries()) {
     if (!indexed.has(part.role)) continue;
     const rel = req.exportedPaths[i].normalize('NFC');
     if (committing !== undefined && committing !== rel) continue;
-    const unit = units.get(rel);
+    const unit = req.metadataOnly ? undefined : units.get(rel);
     const key = resourceKey(req,part);
     const prior = db.prepare(`SELECT media_id,duplicate,request_id FROM transfer_ingest_bindings
         WHERE watcher_id=? AND receipt=? AND content_key=?`).get(watcherId, req.receiptId, key);
@@ -399,9 +478,12 @@ function matchUnits(
        WHERE m.id=? AND m.deleted_at IS NULL AND m.missing_since IS NULL`).get(id);
     if (!row || toNumber(row.library_id) !== targetId ||
         getBlockingLockForFolder(db, targetId, String(row.folder_path))) return null;
-    const stored = row.live_photo_rel_path ? row.full_hash + ':' + row.motion_hash : row.full_hash;
-    if ((unit?.contentKey || stored) !== key || toNumber(row.file_size) !== part.bytes ||
-        (part.role === 'live-photo' && toNumber(row.live_photo_size) !== motion!.bytes)) return null;
+    const mayVerify = allowUnhashedBinding && !unit && !!prior;
+    if ((unit && unit.contentKey !== key) || toNumber(row.file_size) !== part.bytes ||
+        (row.full_hash !== part.sha256 && !(mayVerify && row.full_hash === null)) ||
+        Boolean(row.live_photo_rel_path) !== (part.role === 'live-photo') ||
+        (part.role === 'live-photo' && (toNumber(row.live_photo_size) !== motion!.bytes ||
+          (row.motion_hash !== motion!.sha256 && !(mayVerify && row.motion_hash === null))))) return null;
     const sameAttempt = prior?.request_id === req.requestId && toNumber(prior.media_id) === id;
     matches.push({ id, duplicate: sameAttempt ? !!prior.duplicate : unit?.duplicate ?? !!prior?.duplicate, key, rel });
   }
@@ -419,13 +501,13 @@ export async function completeTransferRequests(
     await source.withDirectory(TRANSFER_QUEUE + '/acks', async acks => {
       for (const { name, st, digest, req } of incoming.pending.values()) {
         const request = path.join(dir, name);
-        let matches = matchUnits(db, watcherId, targetId, req, units);
-        const previous = matches?.filter(m => !units.has(m.rel));
+        let matches = matchUnits(db, watcherId, targetId, req, units, undefined, true);
+        const previous = matches?.filter(m => req.metadataOnly || !units.has(m.rel));
         if (previous?.length) {
           // A receipt binding can outlive a file removed or replaced outside the app.
           // Check the actual bytes, then recheck the bindings and folder scope after I/O.
           for (const match of previous) {
-            if (await verifyMediaIdentity(db, match.id) !== match.key) {
+            if (await verifyMediaIdentity(db, match.id, undefined, undefined, match.key) !== match.key) {
               matches = null;
               break;
             }
@@ -456,12 +538,9 @@ export async function completeTransferRequests(
           if (current.duplicate) stats.duplicates++;
           else { stats.imported++; stats.bytes += current.bytes; }
         }
-        const { receiptId, requestId } = req;
-        const temp = path.join(acks, '.' + randomUUID());
-        try {
-          await writeFile(temp, JSON.stringify({ receiptId, requestId, ingestStatus }), { flag: 'wx', mode: 0o600 });
-          await rename(temp, path.join(acks, name));
-        } finally { await unlink(temp).catch(() => debugFallback('transferIngest.removeTransferAcknowledgement')); }
+        const { receiptId } = req;
+        await acknowledge(acks,name,req,ingestStatus);
+        if (!currentTarget(db,watcherId,targetId,req)) throw new Error('上传助手目标已变化，已保留原件与清单');
         recordTransfer(db, {
           source: 'iphone', watcherId, receiptId, deviceId: req.deviceId, deviceName: req.deviceName || 'iPhone',
           status: ingestStatus === 'failed' ? 'failed' : 'success',

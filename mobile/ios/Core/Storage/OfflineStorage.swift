@@ -78,6 +78,17 @@ actor OfflineFiles {
   private var indexed = [UUID: [Int: (SavedAlbum.Entry, URL, Date)]]()
   private var invalidated = Set<UUID>()
   private var locked = Set<UUID>()
+
+  // Keep previously available files quarantined even across a restart or
+  // loss of connectivity between a privacy change and its visibility check.
+  static func privacyReviewKey(_ scope: UUID) -> String { "gallery." + scope.uuidString + ".privacyReview" }
+  static func privacyReview(_ scope: UUID) -> String? {
+    UserDefaults.standard.string(forKey: privacyReviewKey(scope))
+  }
+  func pendingReviewIDs(_ scope: UUID) throws -> Set<Int> {
+    indexed[scope] = nil
+    return Set(try storedAlbums(scope, requireComplete: true).flatMap { $0.entries.map(\.id) })
+  }
   func lock(_ scope: UUID) {
     locked.insert(scope)
     indexed[scope] = nil
@@ -96,21 +107,37 @@ actor OfflineFiles {
     }
   }
   func list(_ scope: UUID) throws -> [SavedAlbum] {
+    guard Self.privacyReview(scope) == nil else { return [] }
+    return try storedAlbums(scope)
+  }
+  private func storedAlbums(_ scope: UUID, requireComplete: Bool = false) throws -> [SavedAlbum] {
     let base = folder(scope)
-    if !FileManager.default.fileExists(atPath: base.path) { return [] }
-    return try FileManager.default.contentsOfDirectory(
-      at: base, includingPropertiesForKeys: nil, options: .skipsHiddenFiles
-    ).compactMap { url in
-      guard let id = UUID(uuidString: url.lastPathComponent),
-        var record = try? JSONDecoder().decode(
-          SavedAlbum.self, from: Data(contentsOf: url.appending(path: "album.json"))),
-        record.id == id
-      else { return nil }
-      record.directory = url
-      return record
+    let paths: [URL]
+    do {
+      paths = try FileManager.default.contentsOfDirectory(
+        at: base, includingPropertiesForKeys: nil, options: .skipsHiddenFiles
+      )
+    } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+      return []
+    }
+    // Only committed UUID directories participate. A privacy review must
+    // account for every one, even when a manifest is temporarily unreadable.
+    return try paths.compactMap { url -> SavedAlbum? in
+      guard let id = UUID(uuidString: url.lastPathComponent) else { return nil }
+      do {
+        let data = try Data(contentsOf: url.appending(path: "album.json"))
+        var record = try JSONDecoder().decode(SavedAlbum.self, from: data)
+        guard record.id == id else { throw GalleryError.mismatch }
+        record.directory = url
+        return record
+      } catch {
+        if requireComplete { throw error }
+        return nil
+      }
     }.sorted { $0.date > $1.date }
   }
   func remove(_ album: SavedAlbum, scope: UUID) throws {
+    indexed[scope] = nil
     try FileManager.default.removeItem(at: folder(scope).appending(path: album.id.uuidString))
   }
 
@@ -118,7 +145,7 @@ actor OfflineFiles {
     guard !ids.isEmpty else { return }
     let fm = FileManager.default
     var changed = false
-    for album in try list(scope) {
+    for album in try storedAlbums(scope, requireComplete: true) {
       let removed = album.entries.filter { ids.contains($0.id) }
       guard !removed.isEmpty else { continue }
       changed = true
@@ -204,6 +231,7 @@ actor OfflineFiles {
 
   func file(_ photo: RemotePhoto, session: GallerySession, motion: Bool = false, thumbnail: Bool = false) -> URL? {
     guard !session.isLocked, !locked.contains(session.scope), !invalidated.contains(session.scope),
+      Self.privacyReview(session.scope) == nil,
       let (entry, directory, _) = indexed[session.scope]?[photo.id], entry.matches(photo)
     else { return nil }
     let name = thumbnail ? "thumb" : motion ? entry.motion : entry.original
@@ -296,6 +324,7 @@ actor OfflineFiles {
 
   func check(_ session: GallerySession) throws {
     try Task.checkCancellation()
+    guard Self.privacyReview(session.scope) == nil else { throw GalleryError.access }
     guard !session.isLocked, !locked.contains(session.scope), !invalidated.contains(session.scope) else { throw GalleryError.expired }
   }
 
@@ -496,6 +525,10 @@ actor OfflineFiles {
     try JSONEncoder().encode(record).write(to: temp.appending(path: "album.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     try check(api.session)
     try fm.moveItem(at: temp, to: target)
-    for album in old { try remove(album, scope: scope) }
+    indexed[scope] = nil
+    for album in old {
+      do { try remove(album, scope: scope) }
+      catch CocoaError.fileNoSuchFile { continue }
+    }
   }
 }

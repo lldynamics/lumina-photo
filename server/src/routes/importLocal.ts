@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { canonicalTargetBestEffort } from '../media/canonicalPath.js';
 import { assertNotOverlappingIngestWatchers, pathsOverlap } from '../media/autoIngest.js';
 import { executeSafeSourceCleanup, inspectSafeSourceCleanup } from '../media/sourceCleanup.js';
@@ -34,70 +34,10 @@ export function registerLocalImportRoutes(app: FastifyInstance, context: ImportC
     try {
       const sourcePath = typeof req.body?.sourcePath === 'string' ? req.body.sourcePath.trim() : '';
       if (!sourcePath) return reply.code(400).send({ error: '请提供待导入目录路径' });
-      const preview = await previewLocalImport(db, sourcePath, cfg.allowedRoots, getUnlockedFolderKeys(req), id => mediaAccessStillCurrent(req, id));
+      const preview = await previewLocalImport(db, sourcePath, cfg, getUnlockedFolderKeys(req), id => mediaAccessStillCurrent(req, id));
       if (!sessionStillCurrent(req)) return reply.code(403).send({ error: '导入权限已变化' });
       assertCurrentDuplicates(req, preview.duplicates);
       return preview;
-    } catch (err) {
-      return sendRouteError(reply, err);
-    }
-  });
-
-  app.post<{
-    Body: {
-      sourcePath: string;
-      targetLibraryId: number;
-      targetFolderPath?: string;
-      structureMode?: 'flat' | 'preserve' | 'by_month';
-      transferMode?: 'copy' | 'move';
-      skipDuplicates?: boolean;
-      duplicateAction?: IngestDuplicateAction;
-      albumId?: number | null;
-      tagPaths?: string[];
-      autoIndexAi?: boolean;
-    };
-  }>('/api/import/local/execute', { config: { minRole: 'admin' } }, async (req, reply) => {
-    const body = req.body;
-    if (typeof body?.sourcePath !== 'string' || !body.sourcePath.trim()) return reply.code(400).send({ error: '请提供待导入目录路径' });
-
-    let targetLibraryId: number;
-    let canonicalFolder: string;
-    let postAssign: ImportPostAssignOptions | undefined;
-    try {
-      const target = resolveAndAuthorizeTarget(req, Number(body.targetLibraryId), body.targetFolderPath ?? '', {
-        missingLibMsg: '请选择目标图库目录',
-        forbiddenLibMsg: '无权导入到该图库目录',
-      });
-      targetLibraryId = target.libraryId;
-      canonicalFolder = target.folderPath;
-      postAssign = resolvePostAssign(req, body.albumId, body.tagPaths);
-    } catch (err) {
-      return sendTargetAuthError(reply, err);
-    }
-
-    try {
-      const transferMode = body.transferMode === 'move' ? 'move' : 'copy';
-      const duplicateAction: IngestDuplicateAction =
-        transferMode === 'move' && body.duplicateAction === 'trash' ? 'trash' : 'keep';
-      const result = await executeLocalImport(db, cfg, scanner, {
-        sourcePath: body.sourcePath,
-        targetLibraryId,
-        targetFolderPath: canonicalFolder,
-        structureMode: body.structureMode ?? 'flat',
-        transferMode,
-        skipDuplicates: body.skipDuplicates !== false,
-        duplicateAction,
-        unlockedFolderKeys: getUnlockedFolderKeys(req),
-        postAssign,
-        duplicateStillVisible: id => mediaAccessStillCurrent(req, id),
-        assertTargetAllowed: (folder) => {
-          if (!importTargetStillCurrent(req, targetLibraryId, folder)) throw new FolderOperationError('导入权限已变化', 403);
-        },
-      });
-      if (!importTargetStillCurrent(req, targetLibraryId, canonicalFolder)) return reply.code(403).send({ error: '导入权限已变化' });
-      maybeTriggerAutoAi(req, body.autoIndexAi === true, result.importedCount);
-      recordImportResult(db, req, result, 'local');
-      return resultWithStats(req, result);
     } catch (err) {
       return sendRouteError(reply, err);
     }
@@ -150,7 +90,7 @@ export function registerLocalImportRoutes(app: FastifyInstance, context: ImportC
     return false;
   };
 
-  app.post<{
+  interface LocalImportRequest {
     Body: {
       sourcePath: string;
       targetLibraryId: number;
@@ -163,7 +103,8 @@ export function registerLocalImportRoutes(app: FastifyInstance, context: ImportC
       tagPaths?: string[];
       autoIndexAi?: boolean;
     };
-  }>('/api/import/local/start', { config: { minRole: 'admin' } }, async (req, reply) => {
+  }
+  const localImport = (background: boolean) => async (req: FastifyRequest<LocalImportRequest>, reply: FastifyReply) => {
     if (closing) return reply.code(503).send({ error: '服务正在关闭' });
     pruneLocalJobs();
     const runningCount = Array.from(localImportJobs.values()).filter((j) => j.progress.status === 'running').length;
@@ -227,8 +168,10 @@ export function registerLocalImportRoutes(app: FastifyInstance, context: ImportC
     };
     localImportJobs.set(jobId, job);
 
+    let failure: unknown;
     const pending = executeLocalImport(db, cfg, scanner, {
       sourcePath: body.sourcePath,
+      expectedSourceRoot: sourceRoot,
       targetLibraryId,
       targetFolderPath: canonicalFolder,
       structureMode: body.structureMode ?? 'flat',
@@ -266,6 +209,7 @@ export function registerLocalImportRoutes(app: FastifyInstance, context: ImportC
         recordImportResult(db, req, res, 'local', wasCancelled ? 'cancelled' : undefined);
       })
       .catch((err) => {
+        failure = err;
         job.progress = {
           ...job.progress,
           status: controller.signal.aborted ? 'cancelled' : 'failed',
@@ -273,16 +217,24 @@ export function registerLocalImportRoutes(app: FastifyInstance, context: ImportC
           currentFile: null,
           error: controller.signal.aborted ? null : (err as Error).message || '本地导入失败',
         };
-        recordImportResult(db, req, job.progress, 'local', controller.signal.aborted ? 'cancelled' : 'failed');
+        if (background || controller.signal.aborted) recordImportResult(db, req, job.progress, 'local', controller.signal.aborted ? 'cancelled' : 'failed');
       })
       .finally(() => {
         job.finishedAt = Date.now();
         pendingImports.delete(pending);
+        if (!background) localImportJobs.delete(jobId);
       });
     pendingImports.add(pending);
 
-    return reply.code(202).send(job.progress);
-  });
+    if (background) return reply.code(202).send(job.progress);
+    await pending;
+    if (controller.signal.aborted) return reply.code(503).send({ error: '服务正在关闭，导入已停止' });
+    if (failure || !job.rawResult) return sendRouteError(reply, failure);
+    if (!importTargetStillCurrent(req, targetLibraryId, canonicalFolder)) return reply.code(403).send({ error: '导入权限已变化' });
+    return resultWithStats(req, job.rawResult);
+  };
+  app.post<LocalImportRequest>('/api/import/local/start', { config: { minRole: 'admin' } }, localImport(true));
+  app.post<LocalImportRequest>('/api/import/local/execute', { config: { minRole: 'admin' } }, localImport(false));
 
   app.get<{ Params: { jobId: string } }>('/api/import/local/jobs/:jobId', { config: { minRole: 'admin' } }, async (req, reply) => {
     pruneLocalJobs();

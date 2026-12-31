@@ -1,5 +1,6 @@
 import { debugFallback } from '../services/logger.js';
 import { rootAvailable } from '../media/libraryRoots.js';
+import { liveMotionMime } from '../media/formats.js';
 import { mapWithConcurrency } from '../media/libraryWalk.js';
 import fsPromises, { type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
@@ -17,7 +18,7 @@ import {
   serveVideoOrLiveStream,
   touchIfStale,
 } from './routeUtils.js';
-import { filterUnlockedMediaIds, getUnlockedFolderKeys } from '../media/folderPrivacy.js';
+import { getFolderPrivacyState, getUnlockedFolderKeys, listFolderPrivacyRules } from '../media/folderPrivacy.js';
 import { getSmallThumbPath } from '../media/imagePipeline.js';
 import {
   ensureVideoHoverPreview,
@@ -42,7 +43,7 @@ export function registerMediaDelivery(app: FastifyInstance, context: MediaContex
   } = context;
 
   const selectBatchThumbsStmt = db.prepare(`
-    SELECT m.id, m.library_id, l.root_path, l.root_identity, m.mtime_ms, m.thumb_ready, m.deleted_at
+    SELECT m.id, m.library_id, m.folder_path, l.root_path, l.root_identity, m.mtime_ms, m.thumb_ready, m.deleted_at
     FROM media m JOIN libraries l ON l.id = m.library_id
     WHERE m.id IN (SELECT value FROM json_each(?))
       AND NOT EXISTS (SELECT 1 FROM trash_fingerprints t WHERE t.media_id = m.id AND t.detached = 1)
@@ -72,7 +73,8 @@ export function registerMediaDelivery(app: FastifyInstance, context: MediaContex
     }
 
     const rowById = new Map<number, BatchRowInfo>();
-    const candidateIds: number[] = [];
+    const rules = listFolderPrivacyRules(db);
+    let containsPrivate = false;
     for (const r of rows) {
       const id = toNumber(r.id);
       const libraryId = toNumber(r.library_id);
@@ -85,11 +87,13 @@ export function registerMediaDelivery(app: FastifyInstance, context: MediaContex
         thumbReady: toNumber(r.thumb_ready) === 1,
         deletedAt: r.deleted_at === null ? null : String(r.deleted_at),
       };
+      if (info.deletedAt !== null || (Array.isArray(allowed) && !allowed.includes(libraryId))) continue;
+      const privacy = getFolderPrivacyState(rules, libraryId, String(r.folder_path ?? ''), unlocked);
+      if (privacy.blockingLock) continue;
+      containsPrivate ||= privacy.effectiveExcluded;
       rowById.set(id, info);
-      if (info.deletedAt === null && (!Array.isArray(allowed) || allowed.includes(libraryId))) candidateIds.push(id);
     }
 
-    const unlockedSet = new Set(filterUnlockedMediaIds(db, candidateIds, unlocked));
     const MAX_BATCH_THUMB_BYTES = 2 * 1024 * 1024;
     const libOnlineCache = new Map<number, boolean>();
     const isLibOnline = (libraryId: number, rootPath: string, rootId: string | null) => {
@@ -106,7 +110,7 @@ export function registerMediaDelivery(app: FastifyInstance, context: MediaContex
       12,
       async (id): Promise<{ id: number; mtimeMs: number; status: ThumbBatchEntryMeta['status']; buf: Uint8Array | null }> => {
         const info = rowById.get(id);
-        if (!info || info.deletedAt !== null || (Array.isArray(allowed) && !allowed.includes(info.libraryId)) || !unlockedSet.has(id)) {
+        if (!info) {
           return { id, mtimeMs: 0, status: 'denied', buf: null };
         }
         if (!info.thumbReady && isLibOnline(info.libraryId, info.rootPath, info.rootIdentity)) {
@@ -159,7 +163,7 @@ export function registerMediaDelivery(app: FastifyInstance, context: MediaContex
       }
     }
 
-    const canPersist = !unlocked.size && !readCurrentUnlocks(req).size;
+    const canPersist = !containsPrivate && !unlocked.size && !readCurrentUnlocks(req).size;
     reply.header('X-Lumina-Persist-Allowed', canPersist ? '1' : '0');
     if (!canPersist) reply.header('Cache-Control', 'private, no-store');
     const encoded = encodeThumbBatchBinary(entries, payloads);
@@ -176,8 +180,8 @@ export function registerMediaDelivery(app: FastifyInstance, context: MediaContex
         cfg,
         id,
         size,
-        cacheControl: 'private, no-cache',
-        enableEtag: true,
+        cacheControl: access.canPersist ? 'private, no-cache' : 'private, no-store',
+        enableEtag: access.canPersist,
         ...(size === 'sm'
           ? { needsSmRegen: !check.thumbReady && rootAvailable(check.rootPath, check.rootIdentity), dbForSmUpdate: db }
           : { mtimeMs: check.mtimeMs }),
@@ -197,7 +201,7 @@ export function registerMediaDelivery(app: FastifyInstance, context: MediaContex
     return await sendCheckedFileStream(reply, absPath, {
       contentType: info.mimeType,
       libraryRoot: info.rootPath,
-      cacheControl: 'private, no-cache',
+      cacheControl: resolved.canPersist ? 'private, no-cache' : 'private, no-store',
       downloadFilename: isTruthyQueryFlag(req.query.download) ? info.filename : undefined,
       checkAccess: () => assertCurrentAccess(req, id, allowDeleted),
     });
@@ -214,7 +218,7 @@ export function registerMediaDelivery(app: FastifyInstance, context: MediaContex
       cfg,
       filePath: absPath,
       mimeType: info.mimeType,
-      cacheControl: 'private, no-cache',
+      cacheControl: resolved.canPersist ? 'private, no-cache' : 'private, no-store',
       libraryRoot: info.rootPath,
       transcode: isTruthyQueryFlag(req.query.transcode),
       quality: parseVideoTranscodeQuality(req.query.quality),
@@ -318,7 +322,8 @@ export function registerMediaDelivery(app: FastifyInstance, context: MediaContex
     } else {
       touchIfStale(previewPath, cachedStat.mtimeMs);
     }
-    return streamVideoRange(req, reply, previewPath, 'video/mp4', 'private, no-cache', undefined, () => assertCurrentAccess(req, id, allowDeleted));
+    return streamVideoRange(req, reply, previewPath, 'video/mp4', access.canPersist ? 'private, no-cache' : 'private, no-store',
+      undefined, () => assertCurrentAccess(req, id, allowDeleted));
   });
 
   app.get<{ Params: { id: string }; Querystring: { download?: string; transcode?: string } }>(
@@ -333,8 +338,8 @@ export function registerMediaDelivery(app: FastifyInstance, context: MediaContex
       return await serveVideoOrLiveStream(req, reply, {
         cfg,
         filePath: absPath,
-        mimeType: 'video/quicktime',
-        cacheControl: 'private, no-cache',
+        mimeType: liveMotionMime(absPath),
+        cacheControl: resolved.canPersist ? 'private, no-cache' : 'private, no-store',
         libraryRoot: info.rootPath,
         transcode: isTruthyQueryFlag(req.query.transcode),
         downloadFilename: isTruthyQueryFlag(req.query.download) ? path.basename(info.livePhotoRelPath!) : undefined,

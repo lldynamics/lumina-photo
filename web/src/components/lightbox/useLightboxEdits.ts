@@ -9,6 +9,7 @@ import {
   type SetStateAction,
 } from 'react';
 import { api } from '../../lib/api';
+import { checkedTrash } from '../../lib/checkedTrash';
 import { batchCatalogChange } from '../../lib/catalogRefresh';
 import type {
   BatchActionType,
@@ -25,6 +26,7 @@ import type { useLightboxDetail } from './useLightboxDetail';
 interface EditOptions extends Pick<
   LightboxProps,
   | 'items'
+  | 'trashFilter'
   | 'currentId'
   | 'onChangeId'
   | 'onClose'
@@ -48,6 +50,7 @@ interface EditOptions extends Pick<
 
 export function useLightboxEdits({
   items,
+  trashFilter,
   currentId,
   currentIndex,
   resource,
@@ -153,9 +156,19 @@ export function useLightboxEdits({
       if (action === 'trash') trashingIdsRef.current.add(targetId);
       try {
         const { res, refreshed } = await enqueue(targetId, async () => {
-          const res = await api.batchMedia({ mediaIds: [targetId], action, ...extra });
+          const res =
+            action === 'trash' || action === 'restore'
+              ? await checkedTrash({
+                  action,
+                  ids: [targetId],
+                  shown: new Map([[targetId, detail ?? currentItem]]),
+                  filter: trashFilter ?? {},
+                  current: () => active.current && activeDetailId.current === targetId,
+                })
+              : await api.batchMedia({ mediaIds: [targetId], action, ...extra });
           return { res, refreshed: action === 'trash' ? null : await api.getMediaDetail(targetId) };
         });
+        if (!active.current) return;
         if (!refreshed) {
           if (!res.affected) {
             onNotify?.('没有新的项目移入回收站');
@@ -187,6 +200,8 @@ export function useLightboxEdits({
     },
     [
       currentItem,
+      trashFilter,
+      detail,
       activeDetailId,
       modalRef,
       canEdit,

@@ -165,7 +165,24 @@ test('failed/aborted backup restore cleans up orphaned pre-restore zip and clust
   // A5: Create backup, then abort restore mid-flight and verify zero pre-restore-*.zip orphans remain.
   const created = await createBackupArchive(cfg, db, 'lumina-backup');
   const zipPath = path.join(cfg.backupsDir, created.filename);
-  const {planId} = await restoreFromBackupZipFile(cfg,db,zipPath,ai,scanner,{preview:true});
+  let sessionUpdated = false;
+  const first = await restoreFromBackupZipFile(cfg,db,zipPath,ai,scanner,{
+    preview: true,
+    onProgress: ({phase}) => {
+      if (phase !== 'matching' || sessionUpdated) return;
+      db.exec("INSERT INTO revoked_sessions(token_hash,expires_at) VALUES ('test-session',1)");
+      sessionUpdated = true;
+    },
+  });
+  assert.ok(sessionUpdated && first.planId);
+  await assert.rejects(restoreFromBackupZipFile(cfg,db,zipPath,ai,scanner,{
+    preview: true,
+    onProgress: ({phase}) => {
+      if (phase === 'matching') db.exec("UPDATE media SET notes='edited during preview'");
+    },
+  }), /图库发生变化/);
+  const { planId } = await restoreFromBackupZipFile(cfg, db, zipPath, ai, scanner, { preview: true });
+  assert.ok(planId);
   const controller = new AbortController();
   await assert.rejects(
     () =>
@@ -177,7 +194,9 @@ test('failed/aborted backup restore cleans up orphaned pre-restore zip and clust
           if (p.phase === 'matching') controller.abort(new Error('cancelled'));
         },
       }),
+    /cancelled/,
   );
+  assert.equal(controller.signal.aborted, true);
   const backupFiles = await fsPromises.readdir(cfg.backupsDir);
   assert.equal(
     backupFiles.filter((f) => f.startsWith('pre-restore-')).length,

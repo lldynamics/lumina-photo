@@ -43,7 +43,7 @@ export const AppMainContent: React.FC = () => {
   const scope = JSON.stringify([catalog.authStatus?.currentUser, catalog.privacyRefreshNonce]);
 
   const { openLightbox, clearSensitiveClientState } = ov;
-  const { bumpPrivacyRefresh, refreshCatalog, showToast } = catalog;
+  const { completePrivacyRefresh, refreshCatalog, showToast } = catalog;
   const { handleBatchAction } = sel;
   const openTimelineLightbox = useCallback(
     (item: MediaItem, list: MediaItem[]) => openLightbox(item, list, { boundary: true }),
@@ -55,10 +55,9 @@ export const AppMainContent: React.FC = () => {
   );
   const handleFolderLocked = useCallback(() => {
     clearSensitiveClientState();
-    bumpPrivacyRefresh();
     refreshCatalog('folderLocked', { invalidatePending: true });
-    showToast('隐私文件夹解锁已失效，请重新输入密码解锁');
-  }, [clearSensitiveClientState, bumpPrivacyRefresh, refreshCatalog, showToast]);
+    completePrivacyRefresh('隐私文件夹解锁已失效，请重新输入密码解锁', false);
+  }, [clearSensitiveClientState, completePrivacyRefresh, refreshCatalog]);
 
   const onSelectionKey = useCallback((key: string, items: MediaItem[], run: MediaItem[]) => {
     if (batchBusy) return;
@@ -180,7 +179,7 @@ export const AppMainContent: React.FC = () => {
         <LazyView label="正在加载空间分析...">
           <StorageView
             onExportIds={nav.rememberExportIds} reloadToken={catalog.reloadToken}
-            onTrashIds={(ids) => sel.trashMediaIds(ids, `已将 ${ids.length} 个大文件移入回收站`)}
+            onTrashIds={(ids, shown) => sel.trashMediaIds(ids, `已将 ${ids.length} 个大文件移入回收站`, shown)}
             onOpenLightbox={openStaticLightbox} onTotalCountChange={nav.setTotalCount}
             readOnly={!catalog.canEdit} isAdmin={catalog.isAdmin} onNotify={catalog.showToast}
             onReloadRequest={() => catalog.refreshCatalog('all')}
@@ -201,7 +200,7 @@ export const AppMainContent: React.FC = () => {
           <DuplicatesView
             onExportIds={nav.rememberExportIds} reloadToken={catalog.reloadToken}
             inlineMutation={inlineMutation}
-            onTrashIds={(ids, groups) => sel.trashMediaIds(ids, `已将 ${ids.length} 个项目移入回收站`, groups)}
+            onTrashIds={(ids, shown, groups) => sel.trashMediaIds(ids, `已将 ${ids.length} 个项目移入回收站`, shown, groups)}
             onOpenLightbox={openStaticLightbox} onCompareItems={ov.setCompareItems}
             onTotalCountChange={nav.setTotalCount} readOnly={!catalog.canEdit}
           />
@@ -214,9 +213,8 @@ export const AppMainContent: React.FC = () => {
           isAdmin={catalog.isAdmin}
           onUnlocked={(nextLibraries) => {
             catalog.setFolderTrees(nextLibraries);
-            catalog.bumpPrivacyRefresh();
             catalog.refreshCatalog('all', { updated: ['folders'], invalidatePending: true });
-            catalog.showToast('已解锁隐私文件夹');
+            catalog.completePrivacyRefresh('已解锁隐私文件夹');
           }}
           onOpenManagePrivacy={catalog.isAdmin
             ? () => ov.openFolderPrivacy(nav.activeFolderLockState!.libraryId, nav.activeFolderLockState!.lockedByPath)

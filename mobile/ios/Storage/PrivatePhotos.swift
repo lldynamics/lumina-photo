@@ -405,6 +405,7 @@ struct PrivatePhotos: View {
                 unreadableAlbums = catalog.unreadable
                 albums = all
                 guard let first = all.first else { throw VaultFailure.format }
+                Vault.beginThumbnailCache()
                 key = value
                 open(first)
                 if recover { restoring = true; transfer = true }

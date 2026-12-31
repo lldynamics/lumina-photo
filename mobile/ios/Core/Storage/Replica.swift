@@ -11,8 +11,26 @@ struct ReplicaEntry: Codable, Sendable, Equatable {
     var sourceVersion: String?
     var contentKey: String?
     var key: String { kind == "wall" ? "wall" : "\(kind).\(item)" }
+    var fitsPayloadLimit: Bool { payload.utf16.count <= 16_384 }
+
+    // A 409 must never be resolved by stamping another original's metadata
+    // on a pending edit. Retry only if the same scan is still visible.
+    func stillApplies(to photo: RemotePhoto?) -> Bool {
+        if item == 0 { return kind == "layout" }
+        guard let photo, photo.id == item, photo.isMissing != true,
+              photo.deletedAt == nil, photo.fileSize == bytes, photo.mtimeMs == mtime,
+              sourceVersion == nil || sourceVersion == photo.sourceVersion,
+              contentKey == nil || contentKey == photo.contentKey else { return false }
+        return (kind != "progress" || photo.mediaType == "video") &&
+            (kind != "adjust" || photo.mediaType == "photo")
+    }
     func same(_ other: Self?) -> Bool {
-        item == other?.item && kind == other?.kind && payload == other?.payload
+        guard let other, item == other.item, kind == other.kind else { return false }
+        if payload == other.payload { return true }
+        guard kind == "adjust", let lhs: Adjustments = try? value(), let rhs: Adjustments = try? other.value() else {
+            return false
+        }
+        return lhs == rhs
     }
     func value<T: Decodable>() throws -> T {
         try JSONDecoder().decode(T.self, from: Data(payload.utf8))
@@ -63,12 +81,13 @@ struct ReplicaState: Codable, Sendable, Equatable {
     var mirrors = [String: String]()
     var projectedPins: [String]?
 
-    // Pins unavailable on this device (e.g. a locked folder) must survive a
-    // layout edit. Only a pin previously displayed here can be removed here.
-    func fullPins(_ visible: [String]) throws -> [String] {
-        guard let projectedPins, let saved: Layout = try known["layout.0"]?.value() else { return visible }
-        if visible == projectedPins { return saved.pins }
-        let seen = Set(projectedPins + visible)
+    // An absent pin is a removal only if it was previously displayed and its
+    // album is still accessible. Locked folders can disappear between pulls.
+    func fullPins(_ visible: [String], available: Set<String>? = nil) throws -> [String] {
+        guard let saved: Layout = try known["layout.0"]?.value() else { return visible }
+        let removable = (projectedPins ?? saved.pins).filter { available?.contains($0) != false }
+        if visible == removable { return saved.pins }
+        let seen = Set(removable + visible)
         var pins = visible
         for (index, id) in saved.pins.enumerated() where !seen.contains(id) {
             pins.insert(id, at: min(index, pins.count))
@@ -148,12 +167,27 @@ struct ReplicaState: Codable, Sendable, Equatable {
 
 actor ReplicaDisk {
     static let shared = ReplicaDisk()
+    private var erased = Set<UUID>()
     func read(_ scope: UUID) throws -> ReplicaState { try ReplicaState.read(scope) }
-    func persist(_ state: ReplicaState, scope: UUID) throws {
-        try Task.checkCancellation()
+    func persist(_ state: ReplicaState, scope: UUID, acknowledged: Bool = false) throws {
+        if !acknowledged { try Task.checkCancellation() }
+        guard !erased.contains(scope) else { throw GalleryError.expired }
         try state.persist(scope)
     }
-    func erase(_ scope: UUID) { ReplicaState.erase(scope) }
+    func recordAdjustmentBase(_ entry: ReplicaEntry, scope: UUID) throws -> Bool {
+        guard !erased.contains(scope), entry.kind == "adjust", entry.item > 0 else { return false }
+        var state = try read(scope)
+        if let existing = state.known[entry.key], existing.revision >= entry.revision {
+            return existing.revision == entry.revision && existing.same(entry)
+        }
+        state.known[entry.key] = entry
+        try persist(state, scope: scope)
+        return true
+    }
+    func erase(_ scope: UUID) {
+        erased.insert(scope)
+        ReplicaState.erase(scope)
+    }
 }
 
 extension GalleryAPI {
@@ -233,19 +267,39 @@ struct ReplicaMatches: Sendable {
 // Build the work list off the main actor. A large wall can contain hundreds of
 // thousands of untouched photos. Only materialize settings for changed rows.
 struct ReplicaPlan: Sendable {
+    struct Tracking: Sendable {
+        var completed: Set<Int>
+        private(set) var skipped: Int
+
+        init(changed: Set<Int>, rows: [RemotePhoto], readonly: Bool) {
+            // A successful page request need not return every requested ID.
+            // Only a row actually reconciled can retire its local dirty flag.
+            let checked = changed.intersection(rows.lazy.map(\.id))
+            skipped = changed.count - checked.count
+            completed = readonly ? [] : checked
+        }
+
+        mutating func skip(_ entry: ReplicaEntry) {
+            completed.remove(entry.item)
+            skipped += 1
+        }
+    }
+
     let matches: ReplicaMatches
     let rows: [RemotePhoto]
+    let tracking: Tracking
 
     init(scope: UUID, local: [LocalPhoto], photos: [Int: RemotePhoto], records: [String: PhotoInsight],
          sets: [ReviewSet], choices: ReviewDecisions, known: [String: ReplicaEntry], pulled: ReplicaState.Pull,
-         changed: Set<Int>, keys: Set<String>) {
+         changed: Set<Int>, keys: Set<String>, verified: Set<Int>? = nil) {
         let matches = ReplicaMatches(photos: local, candidates: photos, records: records, sets: sets)
         self.matches = matches
         let relevant = Set(pulled.photos.keys).union(changed).union(known.values.map(\.item))
         let edits = keys.contains { $0.hasPrefix("adjust.") }
         let movies = keys.contains { $0.hasPrefix("movie.") }
         rows = photos.values.filter { photo in
-            guard photo.mtimeMs != nil, photo.isMissing != true else { return false }
+            guard verified?.contains(photo.id) != false, photo.mtimeMs != nil, photo.isMissing != true,
+                  photo.deletedAt == nil else { return false }
             if relevant.contains(photo.id) { return true }
             let local = matches.locals[photo.id]
             if let local, matches.review(local, choices) != .init() { return true }
@@ -258,9 +312,10 @@ struct ReplicaPlan: Sendable {
                     !keys.isDisjoint(with: ReplicaState.progressKeys(GalleryItem(local: local, remote: photo), scope: scope))
             }
             guard edits else { return false }
-            return !keys.isDisjoint(with: Adjustments.keys(remote, scope)) || local.map {
+            return !keys.isDisjoint(with: Adjustments.lookupKeys(remote, scope)) || local.map {
                 keys.contains(Adjustments.key(GalleryItem(local: $0), scope))
             } == true
         }.sorted { $0.id < $1.id }
+        tracking = Tracking(changed: changed, rows: rows, readonly: pulled.readonly)
     }
 }

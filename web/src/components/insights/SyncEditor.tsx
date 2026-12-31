@@ -28,8 +28,11 @@ type EditorProps = {
   replica: Replica; item: MediaItem | null; initialKind: SyncKind; readonly: boolean; reload: () => void;
 };
 
-export function SyncEditor(props: EditorProps) {
+export function SyncEditor(props: EditorProps & { loading: boolean }) {
   const item = props.item;
+  // A picker can finish while the replica refreshes. Wait for both reads
+  // before mounting the draft, then preserve it across later refreshes.
+  const [started, setStarted] = useState(false);
   const { data, error } = useResource(item ? 'version/' + item.id : null, async signal => {
     const { items } = await apiGet<{ items: MediaItem[] }>(`/api/timeline/items?ids=${item!.id}&contentKey=1`, signal);
     const current = items[0];
@@ -42,6 +45,8 @@ export function SyncEditor(props: EditorProps) {
     return current;
   });
   if (item && !data) return <ToolModal title="核对原件" busy={false}><p className="p-4">{error ?? '正在读取原件版本…'}</p></ToolModal>;
+  if (!started && props.loading) return <ToolModal title="同步记录" busy={false}><p className="p-4">正在读取同步记录…</p></ToolModal>;
+  if (!started) setStarted(true);
   return <Draft {...props} item={data ?? null} />;
 }
 

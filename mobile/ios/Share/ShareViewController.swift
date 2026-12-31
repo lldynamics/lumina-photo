@@ -16,7 +16,10 @@ private struct StagedPreviewItem: Identifiable {
 private final class ShareStageModel {
     enum Phase { case idle, staging, finished, cancelled, failed }
 
-    var phase: Phase = .idle
+    @ObservationIgnored var stagingChanged: ((Bool) -> Void)?
+    var phase: Phase = .idle {
+        didSet { stagingChanged?(phase == .staging) }
+    }
     var total = 0
     var processed = 0
     var imported = 0
@@ -56,6 +59,7 @@ private final class ShareStageModel {
     func cancel() {
         task?.cancel()
         currentLoad?.cancel()
+        if let currentStaging { try? FileManager.default.removeItem(at: currentStaging) }
         task = nil
         if phase == .staging {
             phase = .cancelled
@@ -63,6 +67,10 @@ private final class ShareStageModel {
     }
 
     private func run(providers: [NSItemProvider], inbox: URL) async {
+        let scan = Task.detached(priority: .utility) { Self.existingInboxBytes(inbox) }
+        let existingBytes = await withTaskCancellationHandler {
+            await scan.value
+        } onCancel: { scan.cancel() }
         for provider in providers {
             if Task.isCancelled {
                 phase = .cancelled
@@ -76,14 +84,29 @@ private final class ShareStageModel {
             }
             let isVideo = type.conforms(to: .movie) && !type.conforms(to: .image)
             let captureThumb = previews.count < 16
-            let outcome = await stageSingle(provider: provider, type: type, isVideo: isVideo,
-                                            inbox: inbox, captureThumb: captureThumb)
+            let remaining = TransferSnapshot.remainingInboxCapacity(existing: existingBytes, staged: totalBytes)
+            let id = UUID().uuidString
+            let staging = inbox.appending(path: "." + id)
+            currentStaging = staging
+            defer { currentStaging = nil }
+            let outcome = await stageSingle(provider: provider, type: type, isVideo: isVideo, id: id,
+                                            inbox: inbox, captureThumb: captureThumb, remaining: remaining)
             if Task.isCancelled {
+                try? FileManager.default.removeItem(at: staging)
                 phase = .cancelled
                 return
             }
             processed += 1
             if let item = outcome {
+                // Publish and count in the same actor turn. The staging
+                // directory is on the same volume and hidden from the app.
+                do {
+                    try FileManager.default.moveItem(at: staging, to: inbox.appending(path: id))
+                } catch {
+                    try? FileManager.default.removeItem(at: staging)
+                    skipped += 1
+                    continue
+                }
                 imported += 1
                 if item.isVideo { videoCount += 1 } else { photoCount += 1 }
                 totalBytes += item.bytes
@@ -102,16 +125,18 @@ private final class ShareStageModel {
     }
 
     @ObservationIgnored private var currentLoad: Progress?
+    @ObservationIgnored private var currentStaging: URL?
 
     private func stageSingle(
         provider: NSItemProvider,
         type: UTType,
         isVideo: Bool,
+        id: String,
         inbox: URL,
-        captureThumb: Bool
+        captureThumb: Bool,
+        remaining: Int64
     ) async -> StagedPreviewItem? {
-        let existingBytes = Self.existingInboxBytes(inbox)
-        let remaining = max(Int64(0), Int64(8) * 1024 * 1024 * 1024 - existingBytes - totalBytes)
+        guard remaining > 0 else { return nil }
         let typeID = type.identifier
         let preferredExt = type.preferredFilenameExtension
         let cancellation = Progress(totalUnitCount: 1)
@@ -121,7 +146,6 @@ private final class ShareStageModel {
             let load = provider.loadFileRepresentation(forTypeIdentifier: typeID) { source, _ in
                 guard let source, !cancellation.isCancelled else { continuation.resume(returning: nil); return }
                 let fm = FileManager.default
-                let id = UUID().uuidString
                 var staging = inbox.appending(path: "." + id)
                 do {
                     try fm.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
@@ -129,7 +153,7 @@ private final class ShareStageModel {
                     flags.isExcludedFromBackup = true
                     try staging.setResourceValues(flags)
                     let info = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-                    let free = try inbox.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                    let free = try staging.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
                     guard info.isRegularFile == true, info.isSymbolicLink != true,
                           let bytes = info.fileSize, bytes > 0, Int64(bytes) <= remaining,
                           let capacity = free.volumeAvailableCapacityForImportantUsage,
@@ -151,12 +175,10 @@ private final class ShareStageModel {
                     try fm.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: stagedFile.path)
                     let size = Int64((try? stagedFile.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
                     guard size == Int64(bytes), size <= remaining else { throw CocoaError(.fileReadCorruptFile) }
-                    let finalDir = inbox.appending(path: id)
-                    guard !cancellation.isCancelled, size == Int64(bytes) else { throw CancellationError() }
-                    try fm.moveItem(at: staging, to: finalDir)
-                    let finalFile = finalDir.appending(component: name)
+                    guard !cancellation.isCancelled else { throw CancellationError() }
                     let thumbLimit = isVideo ? 24 * 1024 * 1024 : 48 * 1024 * 1024
-                    let thumb: UIImage? = captureThumb && bytes <= thumbLimit ? Self.makeThumbnail(url: finalFile, isVideo: isVideo) : nil
+                    let thumb: UIImage? = captureThumb && bytes <= thumbLimit ? Self.makeThumbnail(url: stagedFile, isVideo: isVideo) : nil
+                    guard !cancellation.isCancelled else { throw CancellationError() }
                     continuation.resume(returning: StagedPreviewItem(
                         id: id, name: name, isVideo: isVideo, bytes: size, thumbnail: thumb
                     ))
@@ -178,6 +200,7 @@ private final class ShareStageModel {
         ) else { return 0 }
         var total: Int64 = 0
         for case let fileURL as URL in enumerator {
+            if Task.isCancelled { break }
             guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                   vals.isRegularFile == true else { continue }
             total += Int64(vals.fileSize ?? 0)
@@ -453,8 +476,14 @@ final class ShareViewController: UIViewController {
         super.viewDidAppear(animated)
         guard !started else { return }
         started = true
+        model.stagingChanged = { [weak self] in self?.isModalInPresentation = $0 }
         let items = extensionContext?.inputItems as? [NSExtensionItem] ?? []
         let providers = items.flatMap { $0.attachments ?? [] }
         model.start(providers: providers)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if model.phase == .staging { model.cancel() }
     }
 }

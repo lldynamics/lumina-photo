@@ -48,6 +48,9 @@
     "typescript": "^5.8.2"
   },
   "overrides": {
+    "@fastify/static": {
+      "glob": "15.0.14"
+    },
     "archiver": {
       "readdir-glob": "4.0.0"
     }

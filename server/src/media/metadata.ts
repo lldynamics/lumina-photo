@@ -47,9 +47,11 @@ export function formatBucketsFromDate(
   date: Date,
   wallOverride?: { monthBucket?: string; dayBucket?: string },
 ): { takenAt: string; takenAtTs: number; monthBucket: string; dayBucket: string } {
-  const y = String(date.getFullYear()).padStart(4, '0');
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
+  // A bare file timestamp has no capture zone. Keep its fallback date
+  // stable across scans on hosts with different time zones.
+  const y = String(date.getUTCFullYear()).padStart(4, '0');
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(date.getUTCDate()).padStart(2, '0');
   return {
     takenAt: date.toISOString(),
     takenAtTs: date.getTime(),
@@ -214,6 +216,9 @@ export async function extractMediaMetadata(
   const exifParsed = photoCaptureDate(tags) ?? (probe?.creationTime ? { date: probe.creationTime } : null);
   const filenameDate = !exifParsed ? parseDateFromFilename(filename) : null;
   const chosenDate = exifParsed?.date ?? filenameDate ?? stat.mtime;
+  const wallDate = exifParsed ?? (filenameDate
+    ? withWallBuckets(filenameDate, filenameDate.getFullYear(), filenameDate.getMonth() + 1, filenameDate.getDate())
+    : undefined);
   const timeSource = exifParsed ? 'exif' : filenameDate ? 'filename' : 'mtime';
   const gpsLat = probe?.gpsLat ?? numOrNull(tags.GPSLatitude);
   const gpsLng = probe?.gpsLng ?? numOrNull(tags.GPSLongitude);
@@ -241,7 +246,7 @@ export async function extractMediaMetadata(
   }
 
   return {
-    ...formatBucketsFromDate(chosenDate, exifParsed ?? undefined),
+    ...formatBucketsFromDate(chosenDate, wallDate),
     timeSource,
     width: width || 0,
     height: height || 0,

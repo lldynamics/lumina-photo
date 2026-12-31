@@ -3,11 +3,36 @@ import os
 import CryptoKit
 import Security
 
+extension Error {
+    /// Mutations can include a server message. Preserve it for presentation
+    /// without making conflict and compatibility handling depend on the body.
+    var luminaStatusCode: Int? {
+        if let error = self as? GalleryError, case .unavailable(let status) = error { return status }
+        let failure = self as NSError
+        return failure.domain == "LuminaAPI" ? failure.code : nil
+    }
+}
+
+/// An editor can survive a background lock with no folder grants. Resolve this
+/// only when starting a new action. Keep the returned snapshot for every await.
+struct GalleryEditorAccess: Sendable {
+    let api: GalleryAPI?
+    let relockID: UUID
+
+    func forNewAction(_ current: GalleryAPI?, relockID: UUID) -> GalleryAPI? {
+        guard self.relockID == relockID, let api, let current, !current.session.isLocked,
+              api.session == current.session, api.connectionID == current.connectionID else { return nil }
+        guard api.matchesAccess(current) || (api.unlockCookie == nil && current.unlockCookie == nil) else { return nil }
+        return current
+    }
+}
+
 struct GalleryAPI: Sendable {
     let session: GallerySession
     var wifiOnly = false
     var unlockCookie: String?
     private(set) var unlockEpoch = UUID()
+    private(set) var connectionID = UUID()
 
     mutating func rotateUnlock(_ value: String?) {
         unlockCookie = value?.isEmpty == false ? value : nil
@@ -17,6 +42,7 @@ struct GalleryAPI: Sendable {
     func replacingSession(_ next: GallerySession) -> GalleryAPI {
         var copy = GalleryAPI(session: next, wifiOnly: wifiOnly, unlockCookie: unlockCookie)
         if next.scope == session.scope { copy.unlockEpoch = unlockEpoch }
+        if next == session { copy.connectionID = connectionID }
         return copy
     }
 
@@ -34,15 +60,16 @@ struct GalleryAPI: Sendable {
         return request
     }
 
-    static func login(address: String, username: String, passcode: String) async throws -> GallerySession {
+    static func login(address: String, username: String, passcode: String, renewing profile: GallerySession? = nil) async throws -> GallerySession {
         let url = try GallerySession.origin(address)
+        if let profile, profile.effectiveOrigin != url { throw GalleryError.address }
         var req = URLRequest(url: url.appending(path: "api/auth/login"), timeoutInterval: 20)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(["username": username, "passcode": passcode])
         let (data, response) = try await GalleryTransport.login.galleryData(for: req, limit: 1024 * 1024)
         guard let http = response as? HTTPURLResponse else { throw GalleryError.invalid }
-        return try loginResponse(url: url, data: data, http: http)
+        return try loginResponse(url: url, renewing: profile, data: data, http: http)
     }
 
     func renewSession() async throws -> GallerySession {
@@ -52,7 +79,7 @@ struct GalleryAPI: Sendable {
         let (data, response) = try await GalleryTransport.login.galleryData(for: request, limit: 1024 * 1024)
         try check(response)
         guard let http = response as? HTTPURLResponse else { throw GalleryError.invalid }
-        return try Self.loginResponse(url: session.effectiveOrigin, canonicalOrigin: session.origin, data: data, http: http)
+        return try Self.loginResponse(url: session.effectiveOrigin, renewing: session, data: data, http: http)
     }
 
     static func pickPreferredOrigin(
@@ -66,10 +93,26 @@ struct GalleryAPI: Sendable {
         return nil
     }
 
+    // A locked profile no longer has a cookie to probe with. Check the
+    // previously approved routes anonymously, then send the login only once.
+    static func loginRoute(for profile: GallerySession) async -> GallerySession {
+        guard profile.isLocked, profile.alternateOrigin != nil, profile.account != nil else { return profile }
+        let chosen = await pickPreferredOrigin(candidates: profile.preferredOrigins) { candidate in
+            var request = URLRequest(url: candidate.appending(path: "api/auth/status"),
+                                     cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+            request.httpShouldHandleCookies = false
+            guard let (data, response) = try? await GalleryTransport.shared.galleryData(for: request, limit: 256 * 1024),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let status = try? JSONDecoder().decode(NASAccess.self, from: data) else { return false }
+            return !status.authenticated
+        }
+        return profile.withActiveOrigin(chosen)
+    }
+
     /// Probes configured origins (preferring LAN when reachable, falling back to WAN)
     /// and verifies that the responding server authenticates the exact same NAS account.
     static func resolveReachableOrigin(for session: GallerySession, probeTimeout: TimeInterval = 2.0) async -> URL? {
-        guard !session.isLocked, session.alternateOrigin != nil else { return nil }
+        guard !session.isLocked, session.alternateOrigin != nil, let expected = session.account else { return nil }
         let candidates = session.preferredOrigins
         guard candidates.count > 1 else { return nil }
         return await pickPreferredOrigin(candidates: candidates) { candidate in
@@ -80,17 +123,14 @@ struct GalleryAPI: Sendable {
                 guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return false }
                 let access = try JSONDecoder().decode(NASAccess.self, from: data)
                 guard access.authenticated, let user = access.currentUser else { return false }
-                if let expected = session.account {
-                    return expected.corresponds(to: user)
-                }
-                return user.username == session.username && user.role == session.role
+                return expected.corresponds(to: user)
             } catch {
                 return false
             }
         }
     }
 
-    static func loginResponse(url: URL, canonicalOrigin: URL? = nil, data: Data, http: HTTPURLResponse) throws -> GallerySession {
+    static func loginResponse(url: URL, renewing profile: GallerySession? = nil, data: Data, http: HTTPURLResponse) throws -> GallerySession {
         switch http.statusCode {
         case 200: break
         case 401: throw GalleryError.credentials
@@ -108,9 +148,11 @@ struct GalleryAPI: Sendable {
         struct Login: Decodable { let status: NASAccess }
         let status = try JSONDecoder().decode(Login.self, from: data).status
         guard status.authenticated, let user = status.currentUser else { throw GalleryError.incompleteSession }
-        return GallerySession(origin: canonicalOrigin ?? url, displayName: user.displayName, cookie: "\(cookie.name)=\(cookie.value)",
+        if let profile, profile.effectiveOrigin != url { throw GalleryError.address }
+        return GallerySession(origin: profile?.origin ?? url, displayName: user.displayName, cookie: "\(cookie.name)=\(cookie.value)",
                               proof: proof, expires: cookie.expiresDate ?? Date().addingTimeInterval(86400), scope: UUID(),
-                              username: user.username, role: user.role, account: user)
+                              username: user.username, role: user.role, account: user,
+                              alternateOrigin: profile?.alternateOrigin, activeOrigin: profile?.activeOrigin)
     }
 
     func check(_ response: URLResponse, mutation: Bool = false) throws {
@@ -341,7 +383,7 @@ struct GalleryAPI: Sendable {
         guard photo.isMissing != true, photo.mediaType == "video" else { throw GalleryError.mismatch }
         var req = try downloadRequest("media/\(photo.id)/video-preview")
         req.timeoutInterval = 30
-        let (file, response) = try await GalleryTransport.shared.download(for: req)
+        let (file, response) = try await downloadMedia(req, directory: directory)
         defer { try? FileManager.default.removeItem(at: file) }
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 || code == 206 else {
@@ -364,7 +406,7 @@ struct GalleryAPI: Sendable {
         let path = "media/\(photo.id)/" + (motion ? "live-video" : "original")
         var req = try downloadRequest(path, query: ["download": "1"])
         req.timeoutInterval = 90
-        let (file, response) = try await GalleryTransport.shared.download(for: req, delegate: progress.map(ResourceProgress.init))
+        let (file, response) = try await downloadMedia(req, directory: directory, progress: progress)
         defer { try? FileManager.default.removeItem(at: file) }
         try check(response)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw GalleryError.mismatch }
@@ -399,12 +441,18 @@ struct GalleryAPI: Sendable {
 }
 
 extension GalleryAPI {
-    func transformPhoto(_ id: Int, payload: ServerTransformPayload) async throws {
-        _ = try await mutate("media/\(id)/transform", payload)
+    private struct EditedPhoto: Decodable { let media: RemotePhoto }
+
+    func transformPhoto(_ id: Int, payload: ServerTransformPayload) async throws -> RemotePhoto {
+        guard payload.expectedSourceVersion?.isEmpty == false else { throw GalleryError.mismatch }
+        let response = try await mutate("media/\(id)/transform", payload)
+        return try JSONDecoder().decode(EditedPhoto.self, from: response).media
     }
 
-    func revertOriginalPhoto(_ id: Int) async throws {
-        _ = try await mutate("media/\(id)/revert-original", [String: String]())
+    func revertOriginalPhoto(_ id: Int, expectedSourceVersion: String) async throws -> RemotePhoto {
+        guard !expectedSourceVersion.isEmpty else { throw GalleryError.mismatch }
+        let response = try await mutate("media/\(id)/revert-original", ["expectedSourceVersion": expectedSourceVersion])
+        return try JSONDecoder().decode(EditedPhoto.self, from: response).media
     }
 
     func splitLivePhoto(_ id: Int) async throws {
@@ -538,31 +586,39 @@ extension GalleryAPI {
 
     func unlockFolder(libraryId: Int, folderPath: String, passcode: String) async throws -> FolderUnlockResult {
         struct Body: Encodable { let libraryId: Int; let folderPath: String; let passcode: String }
+        var req = try authorizedRequest("folder-privacy/unlock")
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(Body(libraryId: libraryId, folderPath: folderPath, passcode: passcode))
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
+        return try folderUnlockResponse(response, data: data)
+    }
+
+    func folderUnlockResponse(_ response: URLResponse, data: Data) throws -> FolderUnlockResult {
         struct Reply: Decodable {
             struct NextLock: Decodable { let libraryId: Int; let folderPath: String }
             let ok: Bool?
             let unlocked: Bool?
             let nextLockedBy: NextLock?
             let error: String?
+            let code: String?
+            let authRequired: Bool?
         }
-        var req = try authorizedRequest("folder-privacy/unlock")
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(Body(libraryId: libraryId, folderPath: folderPath, passcode: passcode))
-        let (data, response) = try await GalleryTransport.shared.galleryData(for: req)
         guard let http = response as? HTTPURLResponse else { throw GalleryError.invalid }
-        if http.statusCode == 401,
-           (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["authRequired"] as? Bool == true {
-            throw GalleryError.loginRejected(session.scope, session.expires)
-        }
         if [401, 409, 429].contains(http.statusCode) {
+            let body = try? JSONDecoder().decode(Reply.self, from: data)
+            let wrongPassword = body?.code == "FOLDER_PASSCODE_INVALID" ||
+                (body?.code == nil && body?.error == "文件夹密码不正确")
+            if http.statusCode == 401 && (!wrongPassword || body?.authRequired == true) {
+                throw GalleryError.loginRejected(session.scope, session.expires)
+            }
             let fallback = http.statusCode == 429 ? "密码错误次数过多，请稍后再试。" : "文件夹密码不正确。"
-            let msg = (try? JSONDecoder().decode(Reply.self, from: data))?.error ?? fallback
+            let msg = body?.error ?? fallback
             throw NSError(domain: "LuminaPrivacy", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
         }
         try checkMutation(response, data: data)
         let reply = try JSONDecoder().decode(Reply.self, from: data)
-        let extracted = Self.extractFolderUnlockCookie(from: http, url: session.origin)
+        let extracted = Self.extractFolderUnlockCookie(from: http, url: session.effectiveOrigin)
         let resolvedCookie: String? = extracted == "" ? nil : (extracted ?? unlockCookie)
         return FolderUnlockResult(
             unlocked: reply.unlocked ?? true,
@@ -580,7 +636,7 @@ extension GalleryAPI {
         let (_, response) = try await GalleryTransport.shared.galleryData(for: req)
         try check(response, mutation: true)
         guard let http = response as? HTTPURLResponse else { return nil }
-        let extracted = Self.extractFolderUnlockCookie(from: http, url: session.origin)
+        let extracted = Self.extractFolderUnlockCookie(from: http, url: session.effectiveOrigin)
         return extracted == "" ? nil : extracted
     }
 }

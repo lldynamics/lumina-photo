@@ -38,6 +38,40 @@ function fixture(t: TestContext) {
   return { db, app };
 }
 
+test('a restricted member can create shared tags while all path conflicts use one message and budget', async t => {
+  const { db, app } = fixture(t);
+  db.exec(`
+    INSERT INTO tags(id,path,created_at) VALUES(5,'Hidden/Day','');
+    INSERT INTO media_tags(tag_id,media_id) VALUES(5,3);
+  `);
+  const create = (path: string) => app.inject({ method:'POST', url:'/api/tags', payload:{ path } });
+  const rename = (id: number, path: string) => app.inject({ method:'PATCH', url:'/api/tags/' + id, payload:{ path } });
+  const created = await create('Shared');
+  assert.equal(created.statusCode, 201, created.body);
+  const { id, tags } = created.json<{ id: number; tags: Array<{ id: number; path: string }> }>();
+  assert.ok(tags.some(tag => tag.id === id && tag.path === 'Shared'));
+  assert.ok(!tags.some(tag => tag.id === 5));
+  assert.equal(db.prepare("SELECT id FROM tags WHERE path='Shared'").get()?.id, id);
+  assert.equal((await rename(id, 'Renamed')).statusCode, 200);
+
+  const conflicts = [
+    () => create('Renamed'),          // visible path
+    () => create('Hidden/Day'),       // outside the member's library
+    () => rename(id, 'Hidden/Day'),   // direct collision on rename
+    () => rename(1, 'Hidden'),        // Trip/Day would become Hidden/Day
+  ];
+  for (let i = 0; i < 30; i++) {
+    const response = await conflicts[i % conflicts.length]();
+    assert.equal(response.statusCode, 409);
+    assert.deepEqual(response.json(), { error: '无法使用该标签路径，请更换名称' });
+  }
+  assert.equal((await create('Unused')).statusCode, 429);
+  assert.equal((await rename(id, 'Unused')).statusCode, 429);
+  assert.equal(db.prepare('SELECT path FROM tags WHERE id=?').get(id)?.path, 'Renamed');
+  assert.equal(db.prepare('SELECT path FROM tags WHERE id=2').get()?.path, 'Trip/Day');
+  assert.equal(db.prepare('SELECT path FROM tags WHERE id=5').get()?.path, 'Hidden/Day');
+});
+
 for (const kind of ['albums', 'tags'] as const) {
   const path = '/api/' + kind + '/1';
   const preview = path + '/delete-preview';

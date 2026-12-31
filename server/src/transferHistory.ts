@@ -93,7 +93,9 @@ export function registerTransferHistory(app: FastifyInstance, db: DatabaseSync):
     if (q.source) { clauses.push('source = ?'); values.push(label(q.source)); }
     if (q.device) { clauses.push('device_id = ?'); values.push(label(q.device)); }
     if (admin && q.user) { clauses.push('user_name = ?'); values.push(label(q.user)); }
-    if (q.status) {
+    if (q.status === 'errors') {
+      clauses.push("(status IN ('failed', 'partial') OR errors > 0)");
+    } else if (q.status) {
       if (!['success', 'partial', 'failed', 'cancelled'].includes(q.status)) {
         return reply.code(400).send({ error: '无效的传输状态筛选条件' });
       }

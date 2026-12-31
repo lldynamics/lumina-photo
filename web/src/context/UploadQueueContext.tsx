@@ -4,10 +4,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSignalStore, useSnapshot } from '../hooks/useSignalStore';
 import { api, ApiHttpError } from '../lib/api';
 import { sourceKey } from '../lib/fileDrop';
-import { formatFolderKey, parseFolderKey } from '../lib/folderTree';
+import { findAlbumById, flattenFolderTrees, formatFolderKey, hasUnlockedFolders, parseFolderKey } from '../lib/folderTree';
 import {
   CHECKPOINT_KEY, UPLOAD_RESET_EVENT, matchUploadCheckpoint, prepareUploadRecovery, readUploadCheckpoint,
-  saveUploadCheckpoint, type UploadSettings,
+  saveUploadCheckpoint, type UploadCheckpoint, type UploadSettings,
 } from '../lib/uploadRecovery';
 import { extractRelativeDir, filterAndDedupeFiles } from '../lib/mediaFormats';
 import type {
@@ -19,11 +19,14 @@ import {
   type UploadProgressState,
   type UploadRunOutcome,
 } from '../lib/uploadEngine';
-import { hasUnlockedFolders } from '../lib/folderTree';
 import { useCatalog } from './CatalogContext';
 import { createAppContext } from './createAppContext';
 
 const UPLOAD_PREFS_KEY = 'lumina.uploadPrefs.v1';
+
+function existingAlbum(catalog: ReturnType<typeof useCatalog>, id?: number | null) {
+  return id && findAlbumById(catalog.albums, id) ? id : null;
+}
 
 interface StoredUploadPrefs {
   structureMode: IngestStructureMode;
@@ -89,8 +92,12 @@ function useUploadQueueController() {
   const initialPrefs = useMemo(() => loadUploadPrefs(), []);
 
   const scope = catalog.authScope;
-  const privateSession = React.useMemo(() => hasUnlockedFolders(catalog.folderTrees), [catalog.folderTrees]);
-  const [checkpoint, setCheckpoint] = useState(() => privateSession ? null : readUploadCheckpoint(scope));
+  const unlocked = useMemo(() => hasUnlockedFolders(catalog.folderTrees), [catalog.folderTrees]);
+  const privateSession = !catalog.canEdit || catalog.folderScope !== scope || unlocked;
+  const privateSessionRef = useRef(privateSession);
+  privateSessionRef.current = privateSession;
+  const [savedCheckpoint, setCheckpoint] = useState<UploadCheckpoint | null>(null);
+  const checkpoint = !privateSession && savedCheckpoint?.scope === scope ? savedCheckpoint : null;
   const [checkpointError, setCheckpointError] = useState(false);
   const [heldFiles, setHeldFiles] = useState<Set<File>>(new Set());
   const [holdNameConflicts, setHoldNameConflicts] = useState(false);
@@ -104,7 +111,13 @@ function useUploadQueueController() {
   const [structureMode, setStructureModeState] = useState<IngestStructureMode>(initialPrefs.structureMode);
   const [skipDuplicates, setSkipDuplicatesState] = useState<boolean>(initialPrefs.skipDuplicates);
   const [autoIndexAi, setAutoIndexAiState] = useState<boolean>(initialPrefs.autoIndexAi);
-  const [assignAlbumId, setAssignAlbumId] = useState<number | null>(null);
+  const [requestedAlbumId, setAssignAlbumId] = useState<number | null>(null);
+  const assignAlbumId = existingAlbum(catalog, requestedAlbumId);
+  const albumsReady = catalog.albumScope === scope;
+  useEffect(() => {
+    // A restored assignment may arrive before the initial album tree.
+    if (albumsReady && requestedAlbumId !== null && assignAlbumId === null) setAssignAlbumId(null);
+  }, [albumsReady, requestedAlbumId, assignAlbumId]);
   const [assignTagPaths, setAssignTagPaths] = useState<string[]>([]);
 
   const [uploading, setUploading] = useState(false);
@@ -143,6 +156,8 @@ function useUploadQueueController() {
   failedItemsRef.current = failedItems;
   const lastTargetRef = useRef(lastTarget);
   lastTargetRef.current = lastTarget;
+  const chosenTargetKeyRef = useRef(chosenTargetKey);
+  chosenTargetKeyRef.current = chosenTargetKey;
   const prefsRef = useRef<StoredUploadPrefs>({ structureMode, skipDuplicates, autoIndexAi });
   prefsRef.current = { structureMode, skipDuplicates, autoIndexAi };
   const assignRef = useRef({ albumId: assignAlbumId, tagPaths: assignTagPaths, holdNameConflicts });
@@ -268,17 +283,27 @@ function useUploadQueueController() {
     };
   }, [catalog.canEdit, resetSelections, setProgress]);
 
+  useEffect(() => {
+    if (privateSession) {
+      if (restorableScope.current === scope) discardRecovery();
+      else setCheckpoint(null);
+    } else if (!uploadAbortRef.current && !restorableScope.current) {
+      setCheckpoint(readUploadCheckpoint(scope));
+    }
+  }, [scope, privateSession, discardRecovery]);
+
   // Once a task has started or been restored, edits made while paused or after
   // partial failure must also be reflected in the next reload.
   useEffect(() => {
-    if (privateSession || uploading || uploadAbortRef.current || restorableScope.current !== scope || !lastTarget || !pendingFiles.length) return;
+    if (privateSession || uploading || uploadAbortRef.current || restorableScope.current !== scope || !lastTarget || !pendingFiles.length ||
+        (!albumsReady && requestedAlbumId !== null)) return;
     const settings = {
       target: parseFolderKey(chosenTargetKey) ?? lastTarget, structureMode, skipDuplicates,
       autoIndexAi, holdNameConflicts, albumId: assignAlbumId, tagPaths: assignTagPaths,
     };
     setCheckpointError(!saveUploadCheckpoint(scope, settings, pendingFiles, undefined, heldFiles));
   }, [scope, privateSession, uploading, lastTarget, chosenTargetKey, pendingFiles, heldFiles, structureMode,
-    skipDuplicates, autoIndexAi, holdNameConflicts, assignAlbumId, assignTagPaths]);
+    skipDuplicates, autoIndexAi, holdNameConflicts, albumsReady, requestedAlbumId, assignAlbumId, assignTagPaths]);
 
   const unmountedRef = useRef(false);
   useEffect(() => {
@@ -349,7 +374,7 @@ function useUploadQueueController() {
   }, [checkpoint, discardRecovery]);
 
   const restoreSelection = useCallback(() => {
-    const saved = privateSession ? null : readUploadCheckpoint(scope);
+    const saved = privateSessionRef.current || latestCatalogRef.current.authScope !== scope ? null : readUploadCheckpoint(scope);
     if (!saved || uploadAbortRef.current) return;
     const match = matchUploadCheckpoint(saved, pendingFilesRef.current);
     if (match.ambiguous) {
@@ -379,7 +404,7 @@ function useUploadQueueController() {
     setCheckpoint(null);
     const hint = saved.skipDuplicates ? '继续时会重新查重并校验分片' : '此任务已关闭查重，如上次传输结果不明确，建议开启查重后继续';
     setSelectionHint(`已匹配 ${match.files.length} 个待传文件，略过 ${match.unrelated} 个无关文件。请核对目标和原文件，${hint}。`);
-  }, [scope, privateSession]);
+  }, [scope]);
 
   const manageFile = useCallback((file: File, action: 'remove' | 'hold' | 'first') => {
     const queued = !!uploadAbortRef.current;
@@ -432,6 +457,12 @@ function useUploadQueueController() {
     opts: { initialSkipped?: readonly string[] },
   ) => {
     if (uploadAbortRef.current || selecting || !initialFilesToRun.length) return;
+    if (!albumsReady && requestedAlbumId !== null && !assignRef.current.albumId) {
+      const message = '精选集列表尚未加载，暂时无法核对归档目标，请稍后重试。';
+      setError(message);
+      latestCatalogRef.current.showToast(message);
+      return;
+    }
     const active = initialFilesToRun.filter(f => !heldFiles.has(f));
     if (!active.length) {
       setError('所选文件均已单独暂停，请先恢复需要上传的项目。');
@@ -443,15 +474,17 @@ function useUploadQueueController() {
     let runHeld = new Set(heldFiles);
     let settings: UploadSettings;
     const controller = new AbortController();
+    const canPersist = () => uploadAbortRef.current === controller && restorableScope.current === scope &&
+      !privateSessionRef.current && latestCatalogRef.current.authScope === scope;
     let lastSaved = 0;
     const persist = () => {
-      if (uploadAbortRef.current !== controller) return;
+      if (!canPersist()) return;
       const files = [...outstanding, ...queuedFilesRef.current];
-      if (!privateSession) setCheckpointError(!saveUploadCheckpoint(scope, settings, files, undefined, runHeld));
+      setCheckpointError(!saveUploadCheckpoint(scope, settings, files, undefined, runHeld));
       lastSaved = Date.now();
     };
     persistActive.current = persist;
-    restorableScope.current = scope;
+    restorableScope.current = privateSessionRef.current ? null : scope;
     setCheckpoint(null);
     uploadAbortRef.current = controller;
     abortIntentRef.current = 'cancel';
@@ -496,7 +529,7 @@ function useUploadQueueController() {
         const { runUploadQueue } = await import('../lib/uploadEngine');
         controller.signal.throwIfAborted();
         const outcome = await runUploadQueue({
-          persistReceipts: !privateSession,
+          persistReceipts: canPersist,
           files: activeFiles,
           initialSkippedUnsupported: activeSkipped,
           libraryId: target.libraryId,
@@ -515,7 +548,7 @@ function useUploadQueueController() {
             for (const file of files) outstanding.delete(file);
             if (Date.now() - lastSaved > 2000) persist();
           },
-          albumId: curAssign.albumId,
+          albumId: existingAlbum(latestCatalogRef.current, curAssign.albumId),
           tagPaths: curAssign.tagPaths,
           autoIndexAi: allowAi,
           signal: controller.signal,
@@ -598,6 +631,28 @@ function useUploadQueueController() {
           latestCatalogRef.current.showToast(`全部 ${duplicateCount} 项已存在图库，已免传跳过`);
         }
       }
+    } catch (err) {
+      if (unmountedRef.current || uploadAbortRef.current !== controller) return;
+      for (const file of queuedFilesRef.current) outstanding.add(file);
+      queuedFilesRef.current = [];
+      setQueuedFiles([]);
+      pendingFilesRef.current = [...outstanding];
+      setPendingFiles(pendingFilesRef.current);
+      runHeld = withLiveCompanions(pendingFilesRef.current, runHeld);
+      setHeldFiles(new Set(runHeld));
+      setChunkTask(null);
+      setProgress(null);
+      if (committedAny) latestCatalogRef.current.refreshCatalog('all');
+      if (controller.signal.aborted) {
+        const paused = (abortIntentRef.current as 'cancel' | 'pause') === 'pause';
+        setPaused(paused);
+        if (paused) latestCatalogRef.current.showToast('上传已暂停，继续时会核对已传分片');
+        else setError('已停止上传');
+      } else {
+        const message = err instanceof Error && err.message ? err.message : '无法启动上传，请稍后重试';
+        setError(message);
+        latestCatalogRef.current.showToast(message);
+      }
     } finally {
       if (!unmountedRef.current && uploadAbortRef.current === controller) {
         if (controller.signal.aborted && abortIntentRef.current === 'cancel') discardRecovery();
@@ -608,7 +663,7 @@ function useUploadQueueController() {
         setUploading(false);
       }
     }
-  }, [scope, privateSession, heldFiles, selecting, discardRecovery, setProgress]);
+  }, [scope, albumsReady, requestedAlbumId, heldFiles, selecting, discardRecovery, setProgress]);
 
   const startUpload = useCallback(async (target: ActiveFolderSelection) => {
     await executeUpload(pendingFilesRef.current, target, {
@@ -617,8 +672,18 @@ function useUploadQueueController() {
   }, [executeUpload]);
 
   const resumeUpload = useCallback(async (fallbackTarget?: ActiveFolderSelection | null) => {
-    const target = fallbackTarget ?? lastTargetRef.current;
-    if (!target || pendingFilesRef.current.length === 0) return;
+    if (!pendingFilesRef.current.length) return;
+    const key = chosenTargetKeyRef.current;
+    const target = fallbackTarget ?? (key ? parseFolderKey(key) : lastTargetRef.current);
+    const latest = latestCatalogRef.current;
+    if (!target || (!fallbackTarget && (latest.folderScope !== latest.authScope ||
+        !flattenFolderTrees(latest.folderTrees).some(option => !option.isLockedSealed &&
+          option.libraryId === target.libraryId && option.folderPath === target.folderPath)))) {
+      const message = '目标文件夹不可用，请展开导入详情重新选择。';
+      setError(message);
+      latest.showToast(message);
+      return;
+    }
     await executeUpload(pendingFilesRef.current, target, {
       initialSkipped: skippedRef.current,
     });
@@ -669,7 +734,9 @@ function useUploadQueueController() {
     try {
       const { pollLocalImport } = await import('../lib/uploadEngine');
       signal.throwIfAborted();
-      const initial = await api.startLocalImport(params, signal);
+      const initial = await api.startLocalImport({
+        ...params, albumId: existingAlbum(latestCatalogRef.current, params.albumId),
+      }, signal);
       if (signal.aborted) return;
       started = true;
       setLocalStarting(false);

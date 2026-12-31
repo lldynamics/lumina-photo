@@ -424,6 +424,22 @@ final class PiPRegistry: NSObject, @preconcurrency AVPlayerViewControllerDelegat
     private var activeController: AVPlayerViewController?
     private var activePlayer: AVPlayer?
     private var cleanupHandler: (@MainActor () -> Void)?
+    private var expiryTask: Task<Void, Never>?
+    private let expirations = NSMapTable<AVPlayer, NSDate>.weakToStrongObjects()
+
+    func bind(_ player: AVPlayer, expires: Date?) {
+        expirations.setObject(expires as NSDate?, forKey: player)
+    }
+
+    func stopAll() {
+        let controller = activeController
+        let player = activePlayer
+        finishPlayback()
+        player?.pause()
+        if let queue = player as? AVQueuePlayer { queue.removeAllItems() }
+        else { player?.replaceCurrentItem(with: nil) }
+        controller?.player = nil
+    }
 
     func isActive(for player: AVPlayer?) -> Bool {
         guard let player, let activePlayer else { return false }
@@ -435,11 +451,21 @@ final class PiPRegistry: NSObject, @preconcurrency AVPlayerViewControllerDelegat
     }
 
     func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
+        guard playerViewController.allowsPictureInPicturePlayback, let player = playerViewController.player else { return }
         if activeController !== playerViewController || activePlayer !== playerViewController.player {
             finishPlayback()
         }
         activeController = playerViewController
-        activePlayer = playerViewController.player
+        activePlayer = player
+        expiryTask?.cancel()
+        if let expires = expirations.object(forKey: player) as Date? {
+            guard expires > Date() else { stopAll(); return }
+            expiryTask = Task { [weak self, weak player] in
+                do { try await Task.sleep(for: .seconds(max(0, expires.timeIntervalSinceNow))) }
+                catch { return }
+                if let self, self.isActive(for: player) { self.stopAll() }
+            }
+        }
     }
 
     func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
@@ -449,6 +475,8 @@ final class PiPRegistry: NSObject, @preconcurrency AVPlayerViewControllerDelegat
     // A dismissed page can hand its player to PiP before startup finishes.
     // Run its cleanup exactly once even if activation fails or is superseded.
     private func finishPlayback() {
+        expiryTask?.cancel()
+        expiryTask = nil
         let cleanup = cleanupHandler
         activeController = nil
         activePlayer = nil
@@ -470,17 +498,22 @@ final class PiPRegistry: NSObject, @preconcurrency AVPlayerViewControllerDelegat
 
 struct SystemMovie: UIViewControllerRepresentable {
     let player: AVPlayer
+    var allowPiP = true
+    var expires: Date?
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
+        PiPRegistry.shared.bind(player, expires: expires)
         controller.player = player
         controller.showsPlaybackControls = true
-        controller.allowsPictureInPicturePlayback = true
+        controller.allowsPictureInPicturePlayback = allowPiP
         controller.canStartPictureInPictureAutomaticallyFromInline = false
         controller.videoGravity = .resizeAspect
         controller.delegate = PiPRegistry.shared
         return controller
     }
     func updateUIViewController(_ view: AVPlayerViewController, context: Context) {
+        PiPRegistry.shared.bind(player, expires: expires)
+        view.allowsPictureInPicturePlayback = allowPiP
         if view.player !== player { view.player = player }
     }
 }

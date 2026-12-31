@@ -225,7 +225,8 @@ final class LuminaCoreTests: XCTestCase {
         )
 
         var profiles = NASProfiles(sessions: [base], selected: base.scope)
-        let updated = try profiles.updateAlternateOrigin(lan, for: base.scope)
+        let primary = NASAccess(authenticated: true, currentUser: account, trustedGalleryOrigins: [lan.absoluteString])
+        let updated = try profiles.updateAlternateOrigin(lan, for: base.scope, approvedBy: primary)
         XCTAssertEqual(updated.scope, base.scope)
         XCTAssertEqual(updated.origin, wan)
         XCTAssertEqual(updated.preferredOrigins, [lan, wan])

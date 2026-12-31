@@ -18,7 +18,7 @@ import {
   getUnlockSubjectKey,
   isCaseInsensitiveDirectory,
   isLibraryCaseInsensitive,
-  isUnlockedKeyUnderFolder,
+  isUnlockedKeyAffectedByLock,
   listFolderPrivacyRules,
   revokeFolderUnlocks,
   setRequestUnlockedFolders,
@@ -32,11 +32,8 @@ import {
   verifySecretAsync,
 } from '../services/cryptoAuth.js';
 import type { FolderExclusionScope, FolderPrivacyRuleItem } from '../types.js';
-import { getAllowedLibraryIds, getRequestAuth, isLibraryAllowed, isSecureRequest, requireGlobalAdmin } from './auth.js';
+import { getAllowedLibraryIds, getRequestAuth, isGlobalAdmin, isLibraryAllowed, isSecureRequest, requireGlobalAdmin } from './auth.js';
 import { requirePositiveId, sendRouteError, writeFolderUnlockCookie } from './routeUtils.js';
-
-const unlockLimiter = new SlidingWindowRateLimiter(10, 5 * 60_000);
-const unlockIpLimiter = new SlidingWindowRateLimiter(30, 5 * 60_000);
 
 function resolveFolderOr400(reply: FastifyReply, fn: () => string): string | null {
   try {
@@ -81,10 +78,23 @@ export function registerFolderPrivacyRoutes(
   adminSecret: string,
   sessionStillCurrent?: (req: FastifyRequest) => boolean,
 ): void {
+  const unlockLimiter = new SlidingWindowRateLimiter(10, 5 * 60_000);
+  const unlockIpLimiter = new SlidingWindowRateLimiter(30, 5 * 60_000);
+  const reserveVerification = (req: FastifyRequest, reply: FastifyReply, key: string) => {
+    const clientIp = rateLimitAddress(extractClientIp(req, cfg));
+    const releaseIp = unlockIpLimiter.reserve(clientIp);
+    const releaseKey = releaseIp && unlockLimiter.reserve(`${clientIp}::${key}`);
+    if (!releaseIp || !releaseKey) {
+      reply.code(429).send({ error: '密码错误次数过多，请 5 分钟后再试' });
+      return null;
+    }
+    return () => { releaseKey(); releaseIp(); };
+  };
+
   const getScopedTrees = (req: FastifyRequest) => buildFolderAlbumTrees(db, () => {
     if (sessionStillCurrent && !sessionStillCurrent(req)) throw new FolderOperationError('访问权限已变化，请重新登录', 401);
     return parseUnlockedFolderKeys(req, db, adminSecret, getUnlockSubjectKey(getRequestAuth(req)?.currentUser?.id, req));
-  }, getAllowedLibraryIds(req));
+  }, getAllowedLibraryIds(req), isGlobalAdmin(req));
 
   function setUnlockCookie(
     reply: FastifyReply,
@@ -173,12 +183,15 @@ export function registerFolderPrivacyRoutes(
     };
     const verifyCurrentPasscodeIfRequired = async (invalidMsg: string): Promise<boolean> => {
       if (!existing?.isLocked || !existing.lockPasscodeHash || req.body?.forceAdminReset) return true;
-      if (typeof req.body?.currentPasscode !== 'string') {
+      const release = reserveVerification(req, reply, key);
+      if (!release) return false;
+      if (typeof req.body?.currentPasscode !== 'string' || req.body.currentPasscode.length > MAX_SECRET_LENGTH) {
         reply.code(401).send({ error: invalidMsg });
         return false;
       }
       const ok = await verifySecretAsync(req.body.currentPasscode, existing.lockPasscodeHash);
       if (!ok) reply.code(401).send({ error: invalidMsg });
+      else release();
       return ok;
     };
 
@@ -279,18 +292,12 @@ export function registerFolderPrivacyRoutes(
         return reply.code(400).send({ error: '请输入有效的文件夹密码' });
       }
 
-      const clientIp = rateLimitAddress(extractClientIp(req, cfg));
-      const releaseIpAttempt = unlockIpLimiter.reserve(clientIp);
-      if (!releaseIpAttempt) return reply.code(429).send({ error: '密码错误次数过多，请 5 分钟后再试' });
-      const releaseAttempt = unlockLimiter.reserve(`${clientIp}::${folderPrivacyKey(blocking.libraryId, blocking.folderPath)}`);
-      if (!releaseAttempt) {
-        releaseIpAttempt();
-        return reply.code(429).send({ error: '密码错误次数过多，请 5 分钟后再试' });
-      }
+      const releaseAttempt = reserveVerification(req, reply, folderPrivacyKey(blocking.libraryId, blocking.folderPath));
+      if (!releaseAttempt) return;
 
       const passcode = req.body.passcode;
       if (passcode.length > MAX_SECRET_LENGTH || !(await verifySecretAsync(passcode, blocking.lockPasscodeHash))) {
-        return reply.code(401).send({ error: '文件夹密码不正确' });
+        return reply.code(401).send({ code: 'FOLDER_PASSCODE_INVALID', error: '文件夹密码不正确' });
       }
       if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(403).send({ error: '访问权限已变化，请重新登录' });
 
@@ -299,7 +306,6 @@ export function registerFolderPrivacyRoutes(
         return reply.code(409).send({ error: '文件夹密码已更改，请重试' });
       }
       releaseAttempt();
-      releaseIpAttempt();
 
       const verifiedKey = folderPrivacyKey(blocking.libraryId, blocking.folderPath);
       unlocked.add(verifiedKey);
@@ -334,7 +340,7 @@ export function registerFolderPrivacyRoutes(
         if (folderPath === null) return;
         const ci = isLibraryCaseInsensitive(db, libraryId);
         for (const k of Array.from(unlocked)) {
-          if (isUnlockedKeyUnderFolder(k, libraryId, folderPath, ci)) unlocked.delete(k);
+          if (isUnlockedKeyAffectedByLock(k, libraryId, folderPath, ci)) unlocked.delete(k);
         }
       }
 

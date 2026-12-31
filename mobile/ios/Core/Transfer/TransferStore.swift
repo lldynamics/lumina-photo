@@ -165,13 +165,16 @@ final class TransferStore: @unchecked Sendable {
     func saveQueue(_ rows: [QueueEntry], endpoint: String) throws {
         let encoder = JSONEncoder()
         try transact(write: true) { db in
+            try Task.checkCancellation()
             try statement(db, "DELETE FROM queue WHERE endpoint=?") { try run($0, [endpoint]) }
             try statement(db, "INSERT INTO queue(endpoint,asset,position,payload) VALUES (?,?,?,?)") { stmt in
                 for (index, row) in rows.enumerated() {
+                    try Task.checkCancellation()
                     let payload = String(decoding: try encoder.encode(row), as: UTF8.self)
                     try run(stmt, [endpoint, row.id, String(index), payload])
                 }
             }
+            try Task.checkCancellation()
         }
     }
 
@@ -181,10 +184,12 @@ final class TransferStore: @unchecked Sendable {
         try transact(write: true) { db in
             try statement(db, "UPDATE queue SET payload=? WHERE endpoint=? AND asset=?") { stmt in
                 for row in rows {
+                    try Task.checkCancellation()
                     let payload = String(decoding: try encoder.encode(row), as: UTF8.self)
                     try run(stmt, [payload, endpoint, row.id])
                 }
             }
+            try Task.checkCancellation()
         }
     }
 

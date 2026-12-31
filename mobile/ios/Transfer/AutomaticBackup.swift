@@ -38,21 +38,26 @@ extension TransferAutomation {
     func enqueueAutomatic(delay: Int, carrying activity: ChunkUploadActivity? = nil) {
         guard rules.automatic.enabled, rules.suspended != true else { activity?.end(); return }
         deferred?.cancel()
-        deferred = Task {
+        deferred = Task { [weak self] in
             var pending = activity
             defer { pending?.end() }
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let self else { return }
             deferred = nil
             waitingForIdle = autoRunning || work.running || work.preparingQueue || work.preflighting || userPreparing || shareBusy
             if waitingForIdle { return }
-            automaticActivity = pending ?? ChunkUploadActivity(name: "自动备份")
+            automaticActivity = pending ?? ChunkUploadActivity(name: "自动备份") { [weak self] in
+                // A grant carried through a short retry may expire while
+                // another system job is running. Only cancel its own run.
+                guard let self, self.automaticActivity?.expired == true else { return }
+                self.automaticJob?.cancel()
+            }
             pending = nil
             defer {
                 automaticActivity?.end()
                 automaticActivity = nil
             }
-            _ = await runAutomatic()
+            if automaticActivity?.expired != true { _ = await runAutomatic() }
         }
     }
 
@@ -65,13 +70,24 @@ extension TransferAutomation {
             return false
         }
         autoRunning = true
+        let job = Task { await performAutomatic(plan: plan, useBackgroundSession: useBackgroundSession) }
+        automaticJob = job
         defer {
             policyTimer?.cancel()
             policyTimer = nil
+            automaticJob = nil
             autoRunning = false
             if interrupted { interrupted = false; conditionsChanged() }
         }
+        return await withTaskCancellationHandler {
+            await job.value
+        } onCancel: { job.cancel() }
+    }
+
+    private func performAutomatic(plan: BackupPlanSettings, useBackgroundSession: Bool?) async -> Bool {
+        guard !Task.isCancelled else { return false }
         if let reason = await checkNetwork(automatic: true) { holdReason = reason; return false }
+        guard !Task.isCancelled, plan == rules.automatic, rules.suspended != true else { return false }
         problem = nil
         holdReason = nil
         let receiverGeneration = work.queueGeneration
@@ -100,10 +116,10 @@ extension TransferAutomation {
             let generation = work.libraryGeneration
             let previous = work.queue
             let resuming = previous.count(.waiting) > 0
-            let targets = await Task.detached(priority: .utility) {
+            let targets = try await TransferPreparation.perform {
                 let existing = Set(previous.map(\.id))
                 return Self.automaticTargets(for: plan) { !existing.contains($0) }
-            }.value
+            }
             guard !Task.isCancelled, !work.running, !work.preflighting,
                   plan == rules.automatic, plan.endpoint == CredentialStore.loadEndpoint(),
                   await checkNetwork(automatic: true) == nil, rules.automatic == plan,
@@ -150,11 +166,11 @@ extension TransferAutomation {
             }
             // Bound background work. Oldest checks first so large libraries rotate across passes.
             let snapshot = work.results
-            let candidates = await Task.detached(priority: .utility) {
+            let candidates = try await TransferPreparation.perform {
                 snapshot.filter { !$0.independentlyBacked && !$0.syntheticOnly }
                     .sorted { ($0.lastVerified ?? .distantPast) < ($1.lastVerified ?? .distantPast) }
                     .prefix(64).map(\.id)
-            }.value
+            }
             guard plan == rules.automatic, rules.suspended != true, !Task.isCancelled,
                   await checkNetwork(automatic: true) == nil else { return false }
             if !candidates.isEmpty {
@@ -190,6 +206,7 @@ extension TransferAutomation {
         let filter = BackupAssetFilter(plan)
         var seen = Set<String>()
         for start in stride(from: 0, to: targets.count, by: 500) {
+            if Task.isCancelled { return SelectionReview(unreadable: targets.count + missingIdentifiers) }
             let batch = targets[start..<min(start + 500, targets.count)]
             let options = PHFetchOptions()
             // For explicit picker IDs only, distinguish readable but deliberately
@@ -265,7 +282,7 @@ extension TransferAutomation {
 
         userPreparing = true
         defer { userPreparing = false }
-        let target = try await Task.detached(priority: .userInitiated) {
+        let target = try await TransferPreparation.perform(priority: .userInitiated) {
             var filters = plan.enabled ? plan : BackupPlanSettings()
             filters.omitHidden = true
             let review = Self.review([AssetUploadTarget(id: id, albumName: nil)], plan: filters, manual: true)
@@ -274,7 +291,7 @@ extension TransferAutomation {
             target.selection = .init(modified: modified, scope: plan.enabled ? plan.scope : knownScope)
             _ = try UploadModel.asset(id, selection: target.selection)
             return target
-        }.value
+        }
         try checkQueue()
         guard generation == work.queueGeneration, changes == work.libraryGeneration,
               plan == rules.automatic, try CredentialStore.readToken() == token else {

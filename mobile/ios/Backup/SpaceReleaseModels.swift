@@ -521,10 +521,41 @@ struct PhotoReleasePlan: Sendable {
 
     // Same identity as nas/receipts.mjs. A valid receipt for a different upload
     // must never supply the ingest proof for these resources.
-    static func receiptID(target: String, device: String, parts: [AssetPart]) throws -> String {
+    static func receiptID(target: String, device: String, parts: [AssetPart], owner: String? = nil) throws -> String {
         let keys = parts.map { $0.role + ":" + $0.sha256 }.sorted()
-        let data = try JSONSerialization.data(withJSONObject: [target, device, keys] as [Any], options: .withoutEscapingSlashes)
+        var identity: [Any] = [target, device, keys]
+        if let owner { identity.append(owner) }
+        let data = try JSONSerialization.data(withJSONObject: identity, options: .withoutEscapingSlashes)
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    // A new pairing can collide with an earlier receipt for the same local
+    // device. Only the current credential can supply the fourth identity field.
+    static func accepts(_ id: String?, target: String, device: String, parts: [AssetPart], owner: String?) -> Bool {
+        guard let id else { return false }
+        if id == (try? receiptID(target: target, device: device, parts: parts)) { return true }
+        guard let owner else { return false }
+        return id == (try? receiptID(target: target, device: device, parts: parts, owner: owner))
+    }
+}
+
+extension NASClient {
+    // Authentication, expiry and receipt access are enforced by the receiver.
+    // An opaque master token has no device-specific identity.
+    var pairingOwner: String? {
+        let fields = token.split(separator: ".", maxSplits: 4, omittingEmptySubsequences: false)
+        guard (fields.count == 4 && fields[0] == "lb1") ||
+              (fields.count == 5 && fields[0] == "lb2" && fields[3].utf8.count == 13 &&
+               fields[3].utf8.allSatisfy({ (48...57).contains($0) })),
+              fields[2] == "iPhone" || fields[2] == "iPad",
+              fields[1].utf8.count == 32,
+              fields[1].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              let signature = fields.last, AssetPart.hasDigestFormat(String(signature)) else { return nil }
+        return String(fields[1])
+    }
+
+    @MainActor func acceptsReceipt(_ receipt: Receipt, target: String) -> Bool {
+        PhotoReleasePlan.accepts(receipt.receiptId, target: target, device: Self.deviceId, parts: receipt.parts, owner: pairingOwner)
     }
 }
 

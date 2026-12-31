@@ -15,6 +15,10 @@ enum PhoneMedia {
         return cache
     }()
 
+    static func invalidateAssets() {
+        assetCache.removeAllObjects()
+    }
+
     static func resolveAsset(id: String, preloaded: PHAsset? = nil) -> PHAsset? {
         if let preloaded {
             assetCache.setObject(preloaded, forKey: id as NSString)
@@ -106,7 +110,7 @@ struct GalleryImage: View {
         if let image { return image }
         if !large { return ThumbnailMemoryCache.shared.image(for: memoryKey) }
         // Instant placeholder from hot grid/cover RAM cache so opening a photo never flashes black.
-        if let local = item.local, let hotLocal = LargePreviewPool.shared.cachedLocal(id: local.id) {
+        if let local = item.local, let hotLocal = LargePreviewPool.shared.cachedLocal(local) {
             return hotLocal
         }
         if let remote = item.remote, let api = store.api,
@@ -228,7 +232,7 @@ struct GalleryImage: View {
 
     private func loadImage() async {
         let memKey = memoryKey
-        if large, let local = item.local, let hotLocal = LargePreviewPool.shared.cachedLocal(id: local.id) {
+        if large, let local = item.local, let hotLocal = LargePreviewPool.shared.cachedLocal(local) {
             image = hotLocal
             failed = false
             return
@@ -247,13 +251,18 @@ struct GalleryImage: View {
         let progressCallback: (@Sendable (Double) -> Void)? = allowNet ? { @Sendable (value: Double) in
             _ = Task { @MainActor in cloudProgress = value }
         } : nil
+        let generation = store.localGeneration
         if let local = item.local,
            let result = await PhoneMedia.image(id: local.id, large: large, cover: cover, allowNetwork: allowNet,
                                                asset: store.localAsset(for: local.id), progress: progressCallback) {
-            if !Task.isCancelled {
+            if generation != store.localGeneration {
+                guard let index = store.localOffsets?[local.id], store.local.indices.contains(index),
+                      store.local[index].modified == local.modified else { return }
+            }
+            if !Task.isCancelled, store.canRead {
                 cloudProgress = nil
                 image = result
-                if large { LargePreviewPool.shared.storeLocal(result, id: local.id) }
+                if large { LargePreviewPool.shared.storeLocal(result, photo: local) }
                 else { ThumbnailMemoryCache.shared.insert(result, for: memKey) }
             }
             return

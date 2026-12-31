@@ -12,11 +12,24 @@ struct GallerySession: Codable, Sendable, Equatable {
     var username: String?
     var role: String?
     var account: NASAccount?
-    /// Optional secondary HTTPS origin (e.g. LAN address paired with a WAN primary origin).
+    /// A secondary HTTPS origin explicitly authorized by the primary gallery.
     /// `origin` remains the immutable canonical identity for `scope`, caches, offline albums and renewal.
     var alternateOrigin: URL? = nil
     /// Currently active reachable origin (`origin` or `alternateOrigin`).
     var activeOrigin: URL? = nil
+
+    // Never restore a runtime route or trust the unverified alternateOrigin from
+    // older keychain records. Saving an alternate requires fresh primary approval.
+    private enum CodingKeys: String, CodingKey {
+        case origin, displayName, cookie, proof, expires, scope, username, role, account
+        case alternateOrigin = "trustedAlternateOrigin"
+    }
+
+    // Keep synthesized equality route-sensitive for in-flight requests. Only
+    // keychain comparisons can ignore a route change, never a credential change.
+    func matchesStoredVersion(_ other: Self) -> Bool {
+        withActiveOrigin(nil) == other.withActiveOrigin(nil)
+    }
 
     var isLocked: Bool { cookie.isEmpty || expires <= Date() }
 
@@ -49,10 +62,16 @@ struct GallerySession: Codable, Sendable, Equatable {
         return copy
     }
 
-    func withAlternateOrigin(_ target: URL?) -> Self {
+    func withAlternateOrigin(_ target: URL?, approvedBy primary: NASAccess?) throws -> Self {
         var copy = self
         if let target, target != origin {
-            copy.alternateOrigin = target
+            guard let primary, primary.authenticated, let user = primary.currentUser,
+                  account?.corresponds(to: user) == true else { throw GalleryError.differentAccount }
+            let candidate = try Self.origin(target.absoluteString)
+            guard let authorized = primary.trustedGalleryOrigins?.compactMap({ try? Self.origin($0) }).first(where: {
+                $0.host?.lowercased() == candidate.host?.lowercased() && ($0.port ?? 443) == (candidate.port ?? 443)
+            }) else { throw GalleryOriginError.notApproved }
+            copy.alternateOrigin = authorized
         } else {
             copy.alternateOrigin = nil
         }
@@ -124,13 +143,12 @@ struct GallerySession: Codable, Sendable, Equatable {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         func normalizeOrigin(_ candidate: String) -> String? {
-            guard let url = URL(string: candidate.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  url.scheme == "https", let host = url.host, !host.isEmpty,
-                  url.user == nil, url.password == nil else { return nil }
-            var comps = URLComponents()
-            comps.scheme = "https"
-            comps.host = host
-            comps.port = url.port
+            guard var comps = URLComponents(string: candidate.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  comps.scheme == "https", comps.host?.isEmpty == false,
+                  comps.user == nil, comps.password == nil else { return nil }
+            comps.path = ""
+            comps.query = nil
+            comps.fragment = nil
             guard let normalized = comps.url, (try? Self.origin(normalized.absoluteString)) != nil else { return nil }
             return normalized.absoluteString
         }
@@ -172,5 +190,12 @@ struct GallerySession: Codable, Sendable, Equatable {
         request.setValue(proof, forHTTPHeaderField: "X-Lumina-Session-Proof")
         request.httpShouldHandleCookies = false
         return request
+    }
+}
+
+enum GalleryOriginError: LocalizedError {
+    case notApproved
+    var errorDescription: String? {
+        String(localized: "主相册未授权该备用地址。请检查服务版本和 LUMINA_TRUSTED_GALLERY_ORIGINS 设置。")
     }
 }

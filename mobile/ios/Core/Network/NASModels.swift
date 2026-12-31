@@ -185,6 +185,7 @@ struct NASPurgePlan: Sendable {
 struct NASPurgeResult: Decodable, Equatable, Sendable {
     let purgedCount: Int
     let freedBytes: Int64
+    let retainedBytes: Int64?
     let errors: [String]
 }
 

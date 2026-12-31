@@ -8,6 +8,10 @@ struct MediaTag: Codable, Identifiable, Equatable, Sendable {
     let path: String
     var color: String?
     var itemCount: Int?
+
+    static func normalizedPath(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "/").joined(separator: "/")
+    }
 }
 
 struct HistoricalEstimatePayload: Codable, Equatable, Sendable {
@@ -72,7 +76,7 @@ struct MediaMetadataPatch: Encodable, Sendable, Equatable {
     var scanDate: String??
 
     var expectedSourceVersion: String?
-    enum CodingKeys: String, CodingKey { case notes, rating, takenAt, estimatedDate, scanDate, expectedSourceVersion }
+    enum CodingKeys: String, CodingKey { case notes, rating, takenAt, timeZone, estimatedDate, scanDate, expectedSourceVersion }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         if let notes {
@@ -80,7 +84,10 @@ struct MediaMetadataPatch: Encodable, Sendable, Equatable {
         }
         if let rating { try c.encode(rating, forKey: .rating) }
         try c.encodeIfPresent(expectedSourceVersion, forKey: .expectedSourceVersion)
-        if let takenAt { try c.encode(takenAt, forKey: .takenAt) }
+        if let takenAt {
+            try c.encode(takenAt, forKey: .takenAt)
+            try c.encode(TimeZone.current.identifier, forKey: .timeZone)
+        }
         if let estimatedDate {
             if let value = estimatedDate { try c.encode(value, forKey: .estimatedDate) } else { try c.encodeNil(forKey: .estimatedDate) }
         }
@@ -101,12 +108,13 @@ struct BatchDatePayload: Encodable, Sendable, Equatable {
     var locationName: String??
     var expectedEditPages: [String]?
     enum CodingKeys: String, CodingKey {
-        case mediaIds, mode, offsetMinutes, takenAt, incrementSeconds, estimatedDate, locationName, requireAll, expectedEditPages
+        case mediaIds, mode, offsetMinutes, takenAt, timeZone, incrementSeconds, estimatedDate, locationName, requireAll, expectedEditPages
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(mediaIds, forKey: .mediaIds)
         try c.encode(mode, forKey: .mode)
+        if mode == "set" || mode == "offset" { try c.encode(TimeZone.current.identifier, forKey: .timeZone) }
         try c.encode(true, forKey: .requireAll)
         try c.encodeIfPresent(expectedEditPages, forKey: .expectedEditPages)
         if let locationName {
@@ -200,4 +208,5 @@ struct ServerTransformPayload: Encodable, Sendable, Equatable {
     let flipV: Bool
     let crop: ServerCropRect?
     let saveMode: String // "replace" | "copy"
+    var expectedSourceVersion: String?
 }

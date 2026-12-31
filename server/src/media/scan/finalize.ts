@@ -15,7 +15,7 @@ export async function updateLivePairs(
   scan: ScanSession,
   changedMotions: PairedDiscoveredFile[],
   pendingPairs: PendingLivePair[],
-  canAbsorbMovie: (id: number) => boolean,
+  canAbsorbMovie: (id: number, owner: number) => boolean,
 ) {
   const { db, cfg, libraryId, stillMounted } = scan;
   if (!stillMounted()) return;
@@ -50,7 +50,7 @@ export async function updateLivePairs(
     const find = db.prepare(`SELECT id FROM media WHERE library_id=? AND rel_path=?
       AND indexed_file_revision=? AND deleted_at IS NULL`);
     const link = db.prepare(`UPDATE media SET live_photo_rel_path=?, live_photo_size=?, updated_at=?
-      WHERE id=? AND media_type='photo' AND live_photo_rel_path IS NULL AND live_split=0`);
+      WHERE id=? AND media_type='photo' AND (live_photo_rel_path IS NULL OR live_photo_rel_path=?) AND live_split=0`);
     const remember = db.prepare(
       `INSERT OR REPLACE INTO live_fingerprints(media_id,motion_hash,mtime_ms,file_revision) VALUES(?,?,?,?)`,
     );
@@ -58,16 +58,22 @@ export async function updateLivePairs(
     const removeFts = db.prepare('DELETE FROM media_fts WHERE rowid=?');
     withTransaction(db, () => {
       for (const pair of checkedPairs) {
-        if (!pair || !canAbsorbMovie(pair.movieId)) continue;
+        if (!pair) continue;
         const { photo, movie, movieId, motionHash } = pair;
         const primary = find.get(libraryId, photo.relPath, fileRevision(photo.stat));
         const companion = find.get(libraryId, movie.relPath, fileRevision(movie.stat));
-        if (!primary || toNumber(companion?.id) !== movieId) continue;
+        if (
+          !primary ||
+          toNumber(companion?.id) !== movieId ||
+          !canAbsorbMovie(movieId, toNumber(primary.id))
+        )
+          continue;
         const linked = link.run(
           movie.relPath,
           Number(movie.stat.size),
           new Date().toISOString(),
           primary.id,
+          movie.relPath,
         );
         if (!linked.changes) continue;
         remember.run(primary.id, motionHash, fileMtimeMs(movie.stat), fileRevision(movie.stat));

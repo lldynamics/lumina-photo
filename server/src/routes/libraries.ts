@@ -46,7 +46,9 @@ export function registerLibraryRoutes(
   app.get('/api/libraries', { config: { minRole: 'viewer' } }, async (req) => {
     const allowed = getAllowedLibraryIds(req);
     return {
-      libraries: getLibraries(db, getUnlockedFolderKeys(req)).filter((l) => (allowed ? allowed.includes(l.id) : true)),
+      libraries: getLibraries(db, getUnlockedFolderKeys(req))
+        .filter((l) => !allowed || allowed.includes(l.id))
+        .map((l) => isGlobalAdmin(req) ? l : { ...l, rootPath: '' }),
     };
   });
 
@@ -120,10 +122,10 @@ export function registerLibraryRoutes(
     const existing = db.prepare('SELECT id, root_path FROM libraries WHERE id = ?').get(id) as { id: number | bigint; root_path: string } | undefined;
     if (!existing) return reply.code(404).send({ error: '图库不存在' });
 
+    const releaseIngest = await autoIngest?.stopWatchersForLibrary(id);
     let removed = false;
     try {
       await scanner.unwatchLibrary(id);
-      await autoIngest?.stopWatchersForLibrary(id);
       if (sessionStillCurrent && !sessionStillCurrent(req)) return reply.code(403).send({ error: '访问权限已变化' });
       if (!db.prepare('SELECT 1 FROM libraries WHERE id=? AND root_path=?').get(id, existing.root_path)) {
         return reply.code(409).send({ error: '图库已变化，请刷新后重试' });
@@ -154,6 +156,7 @@ export function registerLibraryRoutes(
       }
       return { ok: true, removedCount: mediaIds.length };
     } finally {
+      releaseIngest?.();
       if (!removed) {
         const current = db.prepare('SELECT root_path FROM libraries WHERE id=?').get(id);
         if (current) scanner.watchLibrary(id, String(current.root_path));

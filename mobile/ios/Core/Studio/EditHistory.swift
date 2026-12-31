@@ -82,10 +82,18 @@ enum EditHistory {
     // Protected by `lock`: caches existing "adjust.*" keys in UserDefaults.standard so
     // scrolling photo walls skip SHA-256 hashing and UserDefaults reads on unedited tiles.
     private nonisolated(unsafe) static var standardAdjustKeys: Set<String>?
+    private nonisolated(unsafe) static var forgotten = Set<UUID>()
+    private nonisolated(unsafe) static var forgottenLegacy = Set<String>()
+
+    static func indexedKey(_ name: String) -> String? {
+        if name.hasPrefix("adjust.") { return name }
+        if name.hasPrefix("alias.adjust.") { return String(name.dropFirst("alias.".count)) }
+        return nil
+    }
 
     private static func ensureStandardIndexLocked() -> Set<String> {
         if let existing = standardAdjustKeys { return existing }
-        let keys = Set(UserDefaults.standard.dictionaryRepresentation().keys.filter { $0.hasPrefix("adjust.") })
+        let keys = Set(UserDefaults.standard.dictionaryRepresentation().keys.compactMap(indexedKey))
         standardAdjustKeys = keys
         return keys
     }
@@ -101,10 +109,44 @@ enum EditHistory {
         }
     }
 
-    static func noteStandardKey(_ key: String) {
-        guard key.hasPrefix("adjust.") else { return }
-        lock.withLock {
-            if standardAdjustKeys != nil { standardAdjustKeys?.insert(key) }
+    private static func owner(_ key: String, _ defaults: UserDefaults) -> UUID? {
+        guard key.hasPrefix("adjust.") else { return nil }
+        let parts = key.split(separator: ".")
+        if parts.count == 3 { return UUID(uuidString: String(parts[1])) }
+        return defaults.string(forKey: "owner." + key).flatMap(UUID.init(uuidString:))
+    }
+
+    private static func checkWriter(_ key: String, _ defaults: UserDefaults) throws {
+        if forgottenLegacy.contains(key) { throw GalleryError.expired }
+        if let scope = owner(key, defaults), forgotten.contains(scope) { throw GalleryError.expired }
+    }
+
+    // Only remove records with established ownership. Old hashes cannot be
+    // reversed, so claim them when a photo with a matching revision is seen.
+    static func erase(scope: UUID, defaults: UserDefaults = .standard) throws {
+        try lock.withLock {
+            forgotten.insert(scope)
+            let all = defaults.dictionaryRepresentation()
+            var keys = Set<String>()
+            let prefix = "adjust." + scope.uuidString + "."
+            for name in all.keys {
+                if let key = indexedKey(name), key.hasPrefix(prefix) { keys.insert(key) }
+                if name.hasPrefix("owner.adjust."), all[name] as? String == scope.uuidString {
+                    let key = String(name.dropFirst("owner.".count))
+                    if !key.hasPrefix(prefix) { forgottenLegacy.insert(key) }
+                    keys.insert(key)
+                }
+            }
+            for key in keys {
+                if defaults === UserDefaults.standard {
+                    do { try FileManager.default.removeItem(at: file(key)) }
+                    catch let error as CocoaError where error.code == .fileNoSuchFile {}
+                    standardAdjustKeys?.remove(key)
+                }
+                for prefix in ["", "history.", "alias.", "version.", "owner."] {
+                    defaults.removeObject(forKey: prefix + key)
+                }
+            }
         }
     }
     private static func file(_ key: String) -> URL {
@@ -123,6 +165,7 @@ enum EditHistory {
     }
 
     private static func write(_ list: [EditVersion], _ key: String, _ defaults: UserDefaults) throws {
+        try checkWriter(key, defaults)
         let bytes = try JSONEncoder().encode(list)
         if defaults === UserDefaults.standard {
             let url = file(key)
@@ -135,30 +178,52 @@ enum EditHistory {
         } else { defaults.set(bytes, forKey: "history." + key) }
     }
 
+    static func scopedKeys(_ keys: [String], account: UUID) -> [String] {
+        keys.map { "adjust." + account.uuidString + "." + $0.dropFirst("adjust.".count) }
+    }
+
     /// Keep a legacy key (and its complete history file) in place. Pin it to one version
     /// on first use so a later same-size replacement cannot inherit the association.
-    static func resolve(_ keys: [String], defaults: UserDefaults, includeHistory: Bool = false) -> String {
-        let current = keys[0]
-        guard keys.count > 1 else { return current }
+    static func resolve(_ keys: [String], defaults: UserDefaults, includeHistory: Bool = false,
+                        account: UUID? = nil) -> String {
+        if account == nil && keys.count == 1 { return keys[0] }
         return lock.withLock {
-            if defaults.object(forKey: current) != nil { return current }
-            // A digest-specific legacy key can temporarily disappear from the lookup
-            // list. The bidirectional binding still identifies this exact scan.
-            if let alias = defaults.string(forKey: "alias." + current),
-               defaults.string(forKey: "version." + alias) == current { return alias }
-            for previous in keys.dropFirst() {
-                let binding = "version." + previous
-                if let bound = defaults.string(forKey: binding), bound != current { continue }
-                let history = includeHistory && (defaults === UserDefaults.standard
-                    ? FileManager.default.fileExists(atPath: file(previous).path)
-                    : defaults.data(forKey: "history." + previous) != nil)
-                guard defaults.object(forKey: previous) != nil || history else { continue }
-                defaults.set(current, forKey: binding)
-                defaults.set(previous, forKey: "alias." + current)
-                return previous
+            guard let account else { return resolveLocked(keys, defaults, includeHistory) ?? keys[0] }
+            let scoped = scopedKeys(keys, account: account)
+            if forgotten.contains(account) { return scoped[0] }
+            if let key = resolveLocked(scoped, defaults, includeHistory) { return key }
+            if let legacy = resolveLocked(keys, defaults, includeHistory) {
+                for name in Set([legacy, keys[0]]) where owner(name, defaults) == nil {
+                    defaults.set(account.uuidString, forKey: "owner." + name)
+                }
+                return legacy
             }
-            return current
+            return scoped[0]
         }
+    }
+
+    private static func resolveLocked(_ keys: [String], _ defaults: UserDefaults, _ includeHistory: Bool) -> String? {
+        let current = keys[0]
+        func exists(_ key: String) -> Bool {
+            defaults.object(forKey: key) != nil || (includeHistory && (defaults === UserDefaults.standard
+                ? FileManager.default.fileExists(atPath: file(key).path)
+                : defaults.data(forKey: "history." + key) != nil))
+        }
+        if exists(current) { return current }
+        // A digest-specific legacy key can temporarily disappear from the lookup
+        // list. The bidirectional binding still identifies this exact scan.
+        if let alias = defaults.string(forKey: "alias." + current),
+           defaults.string(forKey: "version." + alias) == current { return alias }
+        for previous in keys.dropFirst() {
+            let binding = "version." + previous
+            if let bound = defaults.string(forKey: binding), bound != current { continue }
+            guard exists(previous) else { continue }
+            defaults.set(current, forKey: binding)
+            defaults.set(previous, forKey: "alias." + current)
+            if defaults === UserDefaults.standard && current.hasPrefix("adjust.") { standardAdjustKeys?.insert(current) }
+            return previous
+        }
+        return nil
     }
 
     static func bindDraft(_ key: String, to version: String, defaults: UserDefaults) -> Bool {
@@ -179,6 +244,7 @@ enum EditHistory {
 
     static func commit(_ edit: Adjustments, key: String, origin: EditVersion.Origin, defaults: UserDefaults) throws {
         try lock.withLock {
+            try checkWriter(key, defaults)
             let old = Adjustments.read(key, defaults: defaults)
             let encoded = try JSONEncoder().encode(edit)
             guard old != edit else {
@@ -223,6 +289,9 @@ enum EditHistory {
             }
             let value = photoKey == nil ? Adjustments().colors(from: edit) : edit
             list.append(EditVersion(edit: value, origin: photoKey == nil ? .preset : .bookmark, name: name))
+            // A named version can exist before the first adjustment.
+            try checkWriter(key, defaults)
+            if let scope = owner(key, defaults) { defaults.set(scope.uuidString, forKey: "owner." + key) }
             try write(list, key, defaults)
         }
     }

@@ -299,6 +299,8 @@ test('upgrading a populated mobile catalog keeps edits, playback positions, layo
   const {db, data} = setup(t);
   // Recreate the previous mobile_state shape in this test's in-memory catalog.
   db.exec(`DROP TRIGGER lumina_catalog_source_update;
+    DROP TRIGGER lumina_catalog_face_sources;
+    DROP TRIGGER lumina_catalog_merge_metadata;
     ALTER TABLE mobile_state DROP COLUMN source_revision;
     ALTER TABLE mobile_state DROP COLUMN content_key;
     ALTER TABLE media DROP COLUMN source_epoch;
@@ -318,6 +320,9 @@ test('upgrading a populated mobile catalog keeps edits, playback positions, layo
   initSchema(db);
   initSchema(db);
   assert.ok(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='lumina_catalog_source_update'").get());
+  for (const name of ['lumina_catalog_face_sources', 'lumina_catalog_merge_metadata']) {
+    assert.ok(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name=?").get(name), name);
+  }
   const initial = await data('mobile/sync');
   assert.deepEqual(initial.changes, expected);
   assert.equal(initial.photos[0].contentKey, photo + ':' + motion);
@@ -489,6 +494,19 @@ test('estimated periods appear in every matching year and never leak into exact 
   assert.equal((await data('mobile/overview?year=2025')).months.reduce((n:number,m:{count:number})=>n+m.count,0),3);
 });
 
+test('night search discards accumulated IDs after a folder locks between pages', async t => {
+  const { db, add, get, lock } = setup(t);
+  for (let i = 5; i <= 1025; i++) add(i, 1);
+  const prepare = db.prepare.bind(db);
+  t.mock.method(db, 'prepare', (sql: string) => {
+    if (sql.includes('AND m.id > ? ORDER BY m.id LIMIT 1024')) queueMicrotask(lock);
+    return prepare(sql);
+  });
+  const result = await get('mobile/search-conditions?night=1&timeZone=UTC');
+  assert.equal(result.statusCode, 403);
+  assert.equal(result.json().ids, undefined);
+});
+
 test('组合搜索按当前图库、相册、有效人脸、夜间时区、大小和截图来源取交集', async t => {
   const { db, send, get, data, lock, as } = setup(t);
   const find = (q: string) => data('mobile/search-conditions?' + q).then(r => r.ids);
@@ -561,6 +579,12 @@ test('lightbox reads only a current visible adjustment and checks the editor rev
   assert.equal((await update(0.1)).statusCode, 400);
   assert.equal((await update(0.4)).statusCode, 200);
   assert.equal((await data('mobile/adjust/1')).entry.payload, change.payload);
+  const expanded = JSON.stringify({ flipV: false, shadows: 0, ...edit, contrast: 1, saturation: 1 });
+  const revision = (await data('mobile/adjust/1')).entry.revision;
+  for (const baseRevision of [0, revision]) {
+    const res = await send('mobile/sync', {changes: [{...change, revision: baseRevision, payload: expanded}]});
+    assert.deepEqual(res.json().result, [{kind:'adjust', item:1, conflict:false, revision}]);
+  }
   assert.equal((await update(0.5)).json().result[0].conflict, true);
   as(2);
   assert.equal((await data('mobile/adjust/1')).entry, undefined);

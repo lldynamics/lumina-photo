@@ -562,7 +562,7 @@ final class GalleryUITests: XCTestCase {
     }
 
     @MainActor func testBackupHealthLinksToReceiptReview() throws {
-        try run("-BackupHealth") { app in
+        try run("-BackupHealth", options: ["-lumina.transfer.endpoint.v1", "https://synthetic.invalid/backup"]) { app in
             XCTAssertTrue(app.navigationBars["备份"].waitForExistence(timeout: 7))
             let health = app.buttons["backup.health"].firstMatch
             reveal(health, app)

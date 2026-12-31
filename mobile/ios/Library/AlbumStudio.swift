@@ -14,6 +14,7 @@ struct AlbumStudio: View {
     @State private var inspected: String?
     @State private var duplicates = 0
     @State private var owner: UUID?
+    @State private var access: UUID?
     @State private var previewError: String?
     @State private var retry = 0
     private var previewTarget: AlbumLink? {
@@ -32,7 +33,7 @@ struct AlbumStudio: View {
     }
     private var valid: Bool {
         if !items.isEmpty && !items.allSatisfy({ nas ? $0.remote != nil : $0.local != nil }) { return false }
-        if nas && (store.api == nil || store.offline) { return false }
+        if nas && (store.api?.session.isReadOnly != false || store.api?.session.isLocked != false || store.offline) { return false }
         if !nas && !store.canRead { return false }
         if let previewTarget {
             guard !previewTarget.locked, inspected == inspectionID, duplicates < items.count else { return false }
@@ -47,7 +48,7 @@ struct AlbumStudio: View {
                     if original == nil && destination == nil {
                         Picker("位置", selection: $nas) {
                             Text("系统相册").tag(false)
-                            if store.api != nil { Text("NAS").tag(true) }
+                            if store.api?.session.isReadOnly == false { Text("NAS").tag(true) }
                         }.pickerStyle(.segmented).onChange(of: nas) { _, _ in target = "" }
                     }
                     if let original {
@@ -84,6 +85,7 @@ struct AlbumStudio: View {
             .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
             .task(id: inspectionID) { await inspect() }
             .onChange(of: store.visibleScope) { _, _ in dismiss() }
+            .onChange(of: store.api?.unlockEpoch) { dismiss() }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
                 ToolbarItem(placement: .confirmationAction) {
@@ -92,6 +94,7 @@ struct AlbumStudio: View {
             }.interactiveDismissDisabled(busy)
             .onAppear {
                 owner = store.visibleScope
+                access = store.api?.unlockEpoch
                 name = original?.title ?? ""
                 nas =
                     (original ?? destination)?.filter["albumId"] != nil
@@ -123,6 +126,7 @@ struct AlbumStudio: View {
             } else {
                 guard let api = store.api, !store.offline, link.filter["albumId"] != nil else { throw TransferError.unavailable }
                 let page = try await api.selection(link.filter.merging(["includeSubAlbums": "0"]) { _, value in value })
+                guard api.matchesAccess(store.api) else { return }
                 let ids = Set(items.compactMap { $0.remote?.id })
                 count = ids.intersection(page.ids).count
             }
@@ -136,7 +140,7 @@ struct AlbumStudio: View {
     }
 
     private func save() async {
-        guard valid, !busy, store.visibleScope == owner else { return }
+        guard valid, !busy, store.visibleScope == owner, access == store.api?.unlockEpoch else { return }
         busy = true
         defer { busy = false }
         let api = store.api
@@ -147,7 +151,7 @@ struct AlbumStudio: View {
                 var pages: [String]?
                 if !items.isEmpty {
                     pages = try await api.checkMetadataTargets(items.compactMap(\.remote))
-                    guard api.session == store.api?.session, valid else { throw GalleryError.mismatch }
+                    guard api.matchesAccess(store.api), valid else { throw GalleryError.mismatch }
                 }
                 var ids = items.compactMap { $0.remote?.id }
                 if let id = original?.filter["albumId"], !merging {
@@ -156,19 +160,32 @@ struct AlbumStudio: View {
                 } else {
                     if merging, let original {
                         ids = try await api.selection(original.filter.merging(["includeSubAlbums": "0"]) { _, b in b }).ids
+                        guard api.matchesAccess(store.api), valid else { throw GalleryError.expired }
                     }
-                    var id = destination?.filter["albumId"]
-                    if id == nil {
-                        struct Created: Decodable { let id: Int }
-                        let data = try await api.mutate("albums", ["name": clean])
-                        id = String(try JSONDecoder().decode(Created.self, from: data).id)
-                    }
-                    if let id, !ids.isEmpty {
-                        guard api.session == store.api?.session, !store.offline else { throw GalleryError.expired }
-                        try await api.batchAlbum(id, mediaIds: ids, removing: false, expectedEditPages: pages)
+                    if let destination {
+                        guard let id = destination.filter["albumId"] else { throw GalleryError.mismatch }
+                        if !ids.isEmpty {
+                            try await api.batchAlbum(id, mediaIds: ids, removing: false, expectedEditPages: pages)
+                        }
+                    } else if ids.isEmpty {
+                        _ = try await api.mutate("albums", ["name": clean])
+                    } else {
+                        struct Create: Encodable {
+                            let name: String
+                            let mediaIds: [Int]
+                            let expectedEditPages: [String]?
+                            let requireAll = true
+                        }
+                        struct Created: Decodable { let id: Int; let addedCount: Int }
+                        let payload = Create(name: clean, mediaIds: ids, expectedEditPages: pages)
+                        let data = try await api.mutate("albums", payload)
+                        let result = try JSONDecoder().decode(Created.self, from: data)
+                        guard result.id > 0, result.addedCount == ids.count else { throw GalleryError.mismatch }
                     }
                 }
+                guard api.matchesAccess(store.api) else { return }
                 await store.refreshRemote()
+                guard api.matchesAccess(store.api) else { return }
             } else {
                 let old = original?.localID.flatMap {
                     PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [$0], options: nil).firstObject
@@ -208,6 +225,12 @@ struct AlbumStudio: View {
 }
 
 struct OrganizeBrowser: View {
+    private struct Query: Equatable {
+        let retry: Int
+        let session: GallerySession?
+        let unlockEpoch: UUID?
+    }
+
     enum Kind: String, CaseIterable, Identifiable {
         case duplicates = "重复照片"
         case similar = "相似照片"
@@ -276,17 +299,20 @@ struct OrganizeBrowser: View {
                     }
                 }
                 .navigationTitle(kind.rawValue)
-                .task(id: retry) {
-                    guard let api = store.api else { return }
+                .task(id: Query(retry: retry, session: store.api?.session, unlockEpoch: store.api?.unlockEpoch)) {
+                    links = []
+                    shares = []
+                    guard let api = store.api, !api.session.isLocked else { loading = false; return }
                     loading = true
                     issue = nil
-                    defer { loading = false }
+                    defer { if !Task.isCancelled && api.matchesAccess(store.api) { loading = false } }
                     do {
                         switch kind {
                         case .shared: break
                         case .large:
                             let filter = ["minFileSizeBytes": "104857600"]
                             let page = try await api.selection(filter)
+                            guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
                             links = [
                                 AlbumLink(
                                     id: "large", title: "100 MB 及以上", count: page.ids.count, symbol: kind.icon, filter: filter,
@@ -295,6 +321,7 @@ struct OrganizeBrowser: View {
                         case .similar, .duplicates:
                             let result: Groups = try await api.get(
                                 "timeline/" + (kind == .similar ? "similar" : "duplicates"), ["limit": "200"])
+                            guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
                             links = result.groups.enumerated().map { i, group in
                                 AlbumLink(
                                     id: "group-\(i)", title: kind.rawValue + " \(i+1)", count: group.items.count,
@@ -302,6 +329,7 @@ struct OrganizeBrowser: View {
                             }
                         }
                     } catch {
+                        guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
                         issue = error.localizedDescription
                         await store.handle(error, scope: api.session.scope)
                     }
@@ -337,7 +365,7 @@ struct CoverPicker: View {
                                     defer { working = false }
                                     do {
                                         let selection = try await api.selection(link.filter)
-                                        guard selection.ids.contains(remote.id), store.visibleScope == api.session.scope else {
+                                        guard selection.ids.contains(remote.id), api.matchesAccess(store.api) else {
                                             issue = "请先将照片加入此相册。"; return
                                         }
                                         set(link)
@@ -379,14 +407,16 @@ struct CoverPicker: View {
             if let albumID = link.filter["albumId"].flatMap(Int.init) {
                 Task {
                     struct PatchCover: Encodable { let coverMediaId: Int }
+                    guard api.matchesAccess(store.api) else { return }
                     _ = try? await api.mutate("albums/\(albumID)", PatchCover(coverMediaId: remoteID), method: "PATCH")
-                    await store.refreshRemote()
+                    if api.matchesAccess(store.api) { await store.refreshRemote() }
                 }
             } else if let libID = link.filter["libraryId"].flatMap(Int.init) {
                 let path = link.filter["folderPath"] ?? ""
                 Task {
+                    guard api.matchesAccess(store.api) else { return }
                     try? await api.setFolderCover(libraryId: libID, folderPath: path, coverMediaId: remoteID)
-                    await store.refreshRemote()
+                    if api.matchesAccess(store.api) { await store.refreshRemote() }
                 }
             }
         }

@@ -4,6 +4,25 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { ImportSource } from '../src/media/importSource.js';
+import { darwinVolume } from '../src/media/atomicFile.js';
+
+test('private import stages use the volume of the pinned directory even with mount-like path text', async t => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-stage-'));
+  t.after(() => fs.rm(tmp,{recursive:true,force:true}));
+  const parent = path.join(tmp,'share on ','drive (exfat, local)');
+  await fs.mkdir(parent,{recursive:true});
+  await using source = new ImportSource(parent);
+  const {directory,stage} = await source.createStage(parent);
+  try {
+    assert.equal((await fs.lstat(directory,{bigint:true})).ino,stage.identity.ino);
+    if (process.platform === 'darwin') {
+      const volume = await darwinVolume(tmp);
+      assert.deepEqual(await darwinVolume(stage.path),volume);
+      if (volume.type === 'apfs') assert.equal(stage.identity.mode & 0o077n,0n);
+    }
+  } finally { await stage.close(); }
+  await fs.rmdir(directory);
+});
 
 test('a later import step accepts the selected folder and rejects its replacement', async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lumina-inbox-binding-'));

@@ -23,6 +23,8 @@ extension GalleryStore {
             let session = book.sessions[index]
             if UserDefaults.standard.bool(forKey: "gallery.locked." + session.scope.uuidString) {
                 book.sessions[index] = session.locked
+            } else if let live = profiles.sessions.first(where: { $0.matchesStoredVersion(session) }) {
+                book.sessions[index] = live
             }
         }
         return book
@@ -45,7 +47,7 @@ extension GalleryStore {
         let prefs = UserDefaults.standard
         let enabled = prefs.string(forKey: "gallery.offline") == session.scope.uuidString ||
             prefs.bool(forKey: "gallery.offline." + session.scope.uuidString)
-        cache = GalleryCache(scope: session.scope, enabled: enabled)
+        cache = GalleryCache(scope: session.scope, enabled: enabled && OfflineFiles.privacyReview(session.scope) == nil)
         cacheEnabled = enabled
         api = GalleryAPI(session: session)
         sync.attach(session.scope)
@@ -62,6 +64,28 @@ extension GalleryStore {
         for session in profiles.sessions where !session.cookie.isEmpty && session.expires <= Date() {
             await forget(session, expired: true)
         }
+        if !accounts.keychainPending {
+            for raw in UserDefaults.standard.stringArray(forKey: "studio.pendingErasure") ?? [] {
+                guard let scope = UUID(uuidString: raw), !profiles.sessions.contains(where: { $0.scope == scope }) else { continue }
+                await eraseStudioData(scope)
+            }
+        }
+    }
+
+    private func eraseStudioData(_ scope: UUID) async {
+        let key = "studio.pendingErasure"
+        let prefs = UserDefaults.standard
+        var failed = false
+        do { try await Task.detached(priority: .utility) { try EditHistory.erase(scope: scope) }.value }
+        catch { failed = true }
+        do { try await StudioArchive.shared.erase(scope) }
+        catch { failed = true }
+        var pending = Set(prefs.stringArray(forKey: key) ?? [])
+        if failed {
+            pending.insert(scope.uuidString)
+            message = String(localized: "部分编辑记录或草稿暂时无法清除，解锁设备后将重试。")
+        } else { pending.remove(scope.uuidString) }
+        prefs.set(Array(pending), forKey: key)
     }
 
     func login(address: String, username: String, passcode: String) async {
@@ -95,7 +119,7 @@ extension GalleryStore {
     }
 
     func renew(_ session: GallerySession, passcode: String) async throws {
-        guard !signingIn, profiles.sessions.contains(session) else { throw GalleryError.expired }
+        guard !signingIn, profiles.sessions.contains(where: { $0.matchesStoredVersion(session) }) else { throw GalleryError.expired }
         accounts.signingIn = true
         defer { accounts.signingIn = false }
         try await renewCredentials(session, passcode: passcode)
@@ -107,8 +131,20 @@ extension GalleryStore {
     func updateAlternateOrigin(_ rawAddress: String, for session: GallerySession) async throws {
         let trimmed = rawAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         let target: URL? = trimmed.isEmpty ? nil : try GallerySession.origin(trimmed)
+        guard !signingIn, !session.isLocked, profiles.sessions.contains(session) else { throw GalleryError.expired }
+        let primary: NASAccess?
+        if let target, target != session.origin {
+            // Never use a candidate or previously selected alternate to decide
+            // where the primary gallery's credentials may be sent.
+            primary = try await GalleryAPI(session: session.withActiveOrigin(nil)).get("auth/status")
+        } else {
+            primary = nil
+        }
+        try Task.checkCancellation()
         var book = try readProfiles()
-        let updated = try book.updateAlternateOrigin(target, for: session.scope)
+        guard !signingIn, !session.isLocked, book.sessions.contains(where: { $0.matchesStoredVersion(session) })
+        else { throw GalleryError.expired }
+        let updated = try book.updateAlternateOrigin(target, for: session.scope, approvedBy: primary)
         try GalleryKeychain.save(book)
         accounts.profiles = book
         accounts.keychainPending = false
@@ -126,8 +162,7 @@ extension GalleryStore {
         guard let current = api, !current.session.isLocked, current.session.alternateOrigin != nil else { return false }
         let session = current.session
         guard let chosen = await GalleryAPI.resolveReachableOrigin(for: session),
-              !Task.isCancelled, let latest = api, latest.session.scope == session.scope,
-              latest.session.alternateOrigin == session.alternateOrigin else { return false }
+              !Task.isCancelled, let latest = api, current.matchesAccess(latest) else { return false }
         guard chosen != latest.session.effectiveOrigin else { return false }
         let updated = latest.session.withActiveOrigin(chosen)
         _ = accounts.profiles.setActiveOrigin(chosen, for: session.scope)
@@ -182,8 +217,13 @@ extension GalleryStore {
         var old = session
         var confirmed = session.account
         if !session.isLocked {
+            if session.alternateOrigin != nil, let route = await GalleryAPI.resolveReachableOrigin(for: session) {
+                old = session.withActiveOrigin(route)
+            }
+            try Task.checkCancellation()
+            guard profiles.sessions.contains(where: { $0.matchesStoredVersion(old) }) else { throw GalleryError.expired }
             do {
-                let access: NASAccess = try await GalleryAPI(session: session).get("auth/status")
+                let access: NASAccess = try await GalleryAPI(session: old).get("auth/status")
                 guard access.authenticated else { throw GalleryError.loginRejected(session.scope, session.expires) }
                 confirmed = access.currentUser
             } catch where session.invalidated(by: error) {
@@ -194,10 +234,13 @@ extension GalleryStore {
             await forget(session, expired: true)
             old = session.locked
         }
-        guard profiles.sessions.contains(old), let account = confirmed, let username = account.username,
+        old = await GalleryAPI.loginRoute(for: old)
+        try Task.checkCancellation()
+        guard profiles.sessions.contains(where: { $0.matchesStoredVersion(old) }), let account = confirmed, let username = account.username,
               username == old.username, account.role == old.role,
               old.account?.corresponds(to: account) != false else { throw GalleryError.differentAccount }
-        let fresh = try await GalleryAPI.login(address: old.origin.absoluteString, username: username, passcode: passcode)
+        let fresh = try await GalleryAPI.login(address: old.effectiveOrigin.absoluteString, username: username,
+                                               passcode: passcode, renewing: old)
         try await installCredentials(old, confirmed: account, fresh: fresh)
         if !old.isLocked && old.cookie != fresh.cookie { await GalleryAPI(session: old).logout() }
     }
@@ -206,7 +249,8 @@ extension GalleryStore {
         do {
             try Task.checkCancellation()
             var probeBook = try readProfiles()
-            guard profiles.sessions.contains(session), let account = confirmed else { throw GalleryError.expired }
+            guard profiles.sessions.contains(where: { $0.matchesStoredVersion(session) }),
+                  let account = confirmed else { throw GalleryError.expired }
             _ = try session.cookie.isEmpty ? probeBook.unlock(session, fresh: fresh)
                 : probeBook.renew(session, confirmed: account, fresh: fresh)
             let albums = try await OfflineFiles.shared.list(session.scope)
@@ -217,13 +261,14 @@ extension GalleryStore {
                 inaccessibleOffline = ids.subtracting(Set(allowed.ids))
             }
             try Task.checkCancellation()
-            var book = try readProfiles()
-            guard profiles.sessions.contains(session) else { throw GalleryError.expired }
-            let updated = try session.cookie.isEmpty ? book.unlock(session, fresh: fresh)
-                : book.renew(session, confirmed: account, fresh: fresh)
             if !inaccessibleOffline.isEmpty {
+                guard profiles.sessions.contains(where: { $0.matchesStoredVersion(session) }) else { throw GalleryError.expired }
                 try await OfflineFiles.shared.prune(inaccessible: inaccessibleOffline, scope: session.scope)
             }
+            var book = try readProfiles()
+            guard profiles.sessions.contains(where: { $0.matchesStoredVersion(session) }) else { throw GalleryError.expired }
+            let updated = try session.cookie.isEmpty ? book.unlock(session, fresh: fresh)
+                : book.renew(session, confirmed: account, fresh: fresh)
             try GalleryKeychain.save(book)
             accounts.profiles = book
             accounts.keychainPending = false
@@ -258,7 +303,7 @@ extension GalleryStore {
     private func switchTo(_ session: GallerySession, checkExpiry: Bool = false) async throws {
         guard !session.isLocked else { throw GalleryError.expired }
         var book = try readProfiles()
-        guard !book.sessions.contains(where: { $0.scope == session.scope && $0 != session }) else { throw GalleryError.expired }
+        guard !book.sessions.contains(where: { $0.scope == session.scope && !$0.matchesStoredVersion(session) }) else { throw GalleryError.expired }
         book.activate(session)
         try GalleryKeychain.save(book)
         accounts.profiles = book
@@ -267,7 +312,8 @@ extension GalleryStore {
             resetRemoteForProfileChange()
             connect(session)
         }
-        if checkExpiry, let source = api, source.session == session {
+        if checkExpiry, session.alternateOrigin != nil { _ = await resolveActiveOriginIfNeeded() }
+        if checkExpiry, let source = api, source.session.matchesStoredVersion(session) {
             let before = version
             await renewCurrentProfileIfNeeded()
             guard before == version, source.matchesAccess(api) else { return }
@@ -276,20 +322,20 @@ extension GalleryStore {
     }
 
     func forget(_ session: GallerySession, expired: Bool = false) async {
-        guard profiles.sessions.contains(session) else { return }
+        guard let index = profiles.sessions.firstIndex(where: { $0.matchesStoredVersion(session) }) else { return }
         let scope = session.scope
         let active = scope == visibleScope
         if expired {
             guard !session.cookie.isEmpty else { return }
             if active { resetRemoteForProfileChange() }
+            else if DailyCards.filter.scope == scope { DailyCards.clearNAS() }
             // Keep the identity and storage scope, never a usable credential.
-            guard let index = profiles.sessions.firstIndex(of: session) else { return }
             accounts.profiles.sessions[index] = session.locked
             UserDefaults.standard.set(true, forKey: "gallery.locked." + scope.uuidString)
             if active { message = GalleryError.expired.localizedDescription }
             do {
                 var book = try GalleryKeychain.read()
-                guard let i = book.sessions.firstIndex(of: session) else { throw GalleryError.expired }
+                guard let i = book.sessions.firstIndex(where: { $0.matchesStoredVersion(session) }) else { throw GalleryError.expired }
                 book.sessions[i] = session.locked
                 try GalleryKeychain.save(book)
             } catch { message = "NAS 已锁定，无法更新钥匙串，请解锁设备后重试。" }
@@ -299,7 +345,7 @@ extension GalleryStore {
         let oldCache = active ? cache : GalleryCache(scope: scope, enabled: false)
         do {
             var next = try readProfiles()
-            guard next.sessions.contains(session) else { throw GalleryError.expired }
+            guard next.sessions.contains(where: { $0.matchesStoredVersion(session) }) else { throw GalleryError.expired }
             next.remove(scope)
             try GalleryKeychain.save(next)
             accounts.profiles = next
@@ -327,18 +373,18 @@ extension GalleryStore {
         catch { message = "该账号的挑片和旅行草稿清除失败，请检查设备存储。" }
         do { try RuleBook.erase(scope) }
         catch { message = "当前账号的动态搜索清除失败，请检查本机存储。" }
+        await eraseStudioData(scope)
         favorites.forget(scope)
         for suffix in ["", ".start", ".end"] {
             prefs.removeObject(forKey: "travelPack." + scope.uuidString + suffix)
         }
-        do { try await StudioArchive.shared.erase(scope) }
-        catch { message = "该账号的创作记录清除失败，请检查设备存储。" }
         if prefs.string(forKey: "gallery.offline") == scope.uuidString { prefs.removeObject(forKey: "gallery.offline") }
         for prefix in ["gallery.offline.", "gallery.pins.", "library.update.", "sync.enabled.", "sync.picks.", "sync.last.", "sync.edited.", "sync.wall."] {
             prefs.removeObject(forKey: prefix + scope.uuidString)
         }
         for key in prefs.dictionaryRepresentation().keys
-        where key.hasPrefix("family.read." + scope.uuidString + ".") || key.hasPrefix("wall." + scope.uuidString + ".") {
+        where key.hasPrefix("family.read." + scope.uuidString + ".") || key.hasPrefix("wall." + scope.uuidString + ".")
+            || key.hasPrefix("gallery." + scope.uuidString + ".") {
             prefs.removeObject(forKey: key)
         }
         lastLibraryUpdate[scope] = nil

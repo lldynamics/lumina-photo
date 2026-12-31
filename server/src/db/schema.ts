@@ -10,7 +10,7 @@ const pendingGeocode = 'gps_lat IS NOT NULL AND gps_lng IS NOT NULL AND location
 let ftsTrigramEnabled = true;
 export const isFtsTrigramEnabled = () => ftsTrigramEnabled;
 
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 export function getSchemaVersion(db: DatabaseSync): number {
   return toNumber((db.prepare('PRAGMA user_version').get() as { user_version?: number | bigint } | undefined)?.user_version);
@@ -108,7 +108,22 @@ export function initSchema(db: DatabaseSync): void {
     return;
   }
 
-  const newDatabase = existingVersion === 0 && !db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get();
+  if (existingVersion === 0 && !db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get()) {
+    // A crash must leave either a completely empty database or a usable
+    // enrollment record. Recheck under the writer lock before granting setup.
+    withTransaction(db, () => {
+      if (getSchemaVersion(db) !== 0 || db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get()) {
+        throw new Error('数据库正在初始化，请稍后重试');
+      }
+      migrateSchema(db, existingVersion, true);
+    });
+    return;
+  }
+  migrateSchema(db, existingVersion, false);
+}
+
+function migrateSchema(db: DatabaseSync, existingVersion: number, newDatabase: boolean) {
+  const migrate = (step: () => void) => newDatabase ? step() : withTransaction(db, step);
   if (existingVersion < 1) {
     db.exec(`
     CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -237,7 +252,7 @@ export function initSchema(db: DatabaseSync): void {
   `);
 
   migrateSharesTableIfNeeded(db);
-  withTransaction(db, () => {
+  migrate(() => {
     // Migrate old destructive account and guest-role triggers together, once.
     if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='protect_family_owner'").get()) {
       db.exec(`DROP TRIGGER IF EXISTS family_admin_vote_removed;
@@ -536,25 +551,32 @@ export function initSchema(db: DatabaseSync): void {
     addColumn('users', 'session_epoch', 'INTEGER NOT NULL DEFAULT 0');
     addColumn('pick_drafts', 'item_count', 'INTEGER');
     addColumn('pick_drafts', 'seen_count', 'INTEGER');
-    initCatalogRevisions(db);
     initShortSearchIndex(db);
     db.exec('PRAGMA user_version = 1');
   });
   } // end migration v1
   if (getSchemaVersion(db) < 2) {
-    withTransaction(db, () => {
+    migrate(() => {
       applyMigrationV2(db);
       db.exec('PRAGMA user_version = 2');
     });
   }
   if (getSchemaVersion(db) < 3) {
-    withTransaction(db, () => {
+    migrate(() => {
       applyMigrationV3(db);
       db.exec('PRAGMA user_version = 3');
     });
   }
+  if (getSchemaVersion(db) < 4) {
+    migrate(() => {
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_media_reconnect ON media(library_id, (deleted_at IS NOT NULL), id)
+        WHERE quick_hash IS NOT NULL AND missing_since IS NULL`);
+      initCatalogRevisions(db);
+      db.exec('PRAGMA user_version = 4');
+    });
+  }
   backfillOfflineLocationsIfNeeded(db);
-  withTransaction(db, () => migrateFtsTableIfNeeded(db));
+  migrate(() => migrateFtsTableIfNeeded(db));
   seedDefaultSmartAlbumsIfNeeded(db);
   // Only a brand new database may enter enrollment. Never infer it from an empty password.
   if (newDatabase) {

@@ -61,7 +61,7 @@ struct AlbumDropZone: ViewModifier {
     @State private var hovered = false
 
     @ViewBuilder func body(content: Content) -> some View {
-        if album.acceptsDrop(online: store.api != nil && !store.offline) {
+        if album.acceptsDrop(online: store.api?.session.isReadOnly == false && !store.offline) {
             content
                 .contentShape(Rectangle())
                 .background(hovered ? Color.accentColor.opacity(0.16) : .clear, in: .rect(cornerRadius: 10))
@@ -271,6 +271,7 @@ struct IndependentPhoto: View {
     var body: some View {
         Group {
             if let id, let entry = PhotoWindows.shared.entries[id], entry.scope == store.visibleScope,
+               entry.item.remote == nil || store.api?.session.isLocked == false,
                entry.item.local == nil || store.canRead {
                 GalleryViewer(selection: ViewerSelection(id: entry.item.id, items: [entry.item], index: 0),
                               album: entry.album, closeWindow: close, moved: { _ in })
@@ -287,9 +288,17 @@ struct IndependentPhoto: View {
             .onChange(of: id, initial: true) { _, value in lifetime.id = value }
             .onChange(of: store.visibleScope) { _, _ in close() }
             .onChange(of: store.status) { _, _ in close() }
-            .onChange(of: phase) { _, scene in
-                guard scene == .active, let id, let local = PhotoWindows.shared.entries[id]?.item.local else { return }
-                if !available(local) { close() }
+            .task(id: phase) {
+                guard phase == .active, let id, let entry = PhotoWindows.shared.entries[id] else { return }
+                if let local = entry.item.local, !available(local) { close(); return }
+                guard entry.item.remote != nil else { return }
+                guard let session = store.api?.session, session.scope == entry.scope else { close(); return }
+                if session.isLocked {
+                    close()
+                    await store.forget(session, expired: true)
+                    return
+                }
+                await store.renewIfNeeded()
             }
             .onChange(of: store.localGeneration) { _, _ in
                 guard let id, let local = PhotoWindows.shared.entries[id]?.item.local else { return }
@@ -424,8 +433,13 @@ private struct BatchHandle: UIViewRepresentable {
         let batch: ShareBatch
         init(_ batch: ShareBatch) { self.batch = batch }
         func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: UIDragSession) -> [UIDragItem] {
-            batch.files.compactMap { url in
-                guard let provider = NSItemProvider(contentsOf: url) else { return nil }
+            batch.files.map { url in
+                let type = UTType(filenameExtension: url.pathExtension) ?? .data
+                let provider = NSItemProvider()
+                provider.registerFileRepresentation(forTypeIdentifier: type.identifier, fileOptions: [], visibility: .all) { [lease = batch.lease] completion in
+                    withExtendedLifetime(lease) { completion(url, false, nil) }
+                    return nil
+                }
                 provider.suggestedName = url.lastPathComponent
                 return UIDragItem(itemProvider: provider)
             }

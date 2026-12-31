@@ -118,12 +118,7 @@ export function assertPersonMutable(
   if (!visible) throw new AiPermissionError('人物不存在', 404);
   if (hasUnauthorizedLinkedMedia(db, 'media_faces', 'person_id', [personId], allowedLibraryIds ?? null, unlockedKeys) ||
       hasUnauthorizedLinkedMedia(db, 'edit_face_origins', 'person_id', [personId], allowedLibraryIds ?? null, unlockedKeys)) {
-    throw new AiPermissionError(
-      allowedLibraryIds == null
-        ? '该人物关联了已上锁的文件夹中的照片，请先解锁对应文件夹后再修改或合并'
-        : '该人物关联了无权访问图库或已上锁的文件夹中的照片，仅管理员解锁后可修改或合并',
-      403,
-    );
+    throw new AiPermissionError('无法修改该人物，请确认当前访问权限', 403);
   }
 }
 
@@ -330,6 +325,23 @@ export function getFaceMediaId(db: DatabaseSync, faceId: number): number | null 
   return row ? toNumber(row.media_id) : null;
 }
 
+let activeFaceThumbs = 0;
+const waitingFaceThumbs: Array<() => void> = [];
+
+async function withFaceThumbSlot<T>(work: () => Promise<T>): Promise<T> {
+  if (activeFaceThumbs < 4) activeFaceThumbs++;
+  else {
+    if (waitingFaceThumbs.length >= 240) throw new AiPermissionError('人脸预览繁忙，请稍后重试', 429);
+    await new Promise<void>(resolve => waitingFaceThumbs.push(resolve));
+  }
+  try { return await work(); }
+  finally {
+    const next = waitingFaceThumbs.shift();
+    if (next) next();
+    else activeFaceThumbs--;
+  }
+}
+
 export async function ensureFaceThumb(
   db: DatabaseSync,
   facesCacheDir: string,
@@ -339,25 +351,32 @@ export async function ensureFaceThumb(
   allowedLibraryIds?: number[] | null,
   unlockedKeys?: ReadonlySet<string>,
 ): Promise<string | null> {
-  const row = db
+  const readFace = db
     .prepare(
       `SELECT mf.id, mf.media_id, mf.box_x, mf.box_y, mf.box_w, mf.box_h,
+              mf.created_at, m.indexed_file_revision, m.source_epoch, m.file_size, m.mtime_ms,
               m.library_id, l.root_path, l.root_identity, m.rel_path, m.ext, m.media_type, m.duration_ms
        FROM media_faces mf JOIN media m ON m.id = mf.media_id JOIN libraries l ON l.id = m.library_id
        WHERE mf.id = ? AND m.deleted_at IS NULL`,
-    )
-    .get(faceId) as Record<string, unknown> | undefined;
+    );
+  const row = readFace.get(faceId);
   if (!row) return null;
   if (Array.isArray(allowedLibraryIds) && !allowedLibraryIds.includes(toNumber(row.library_id))) return null;
   const mediaId = toNumber(row.media_id);
   if (isMediaIdLockedForRequest(db, mediaId, unlockedKeys)) return null;
+  const current = () => {
+    const latest = readFace.get(faceId);
+    return !!latest && Object.keys(row).every(key => latest[key] === row[key]) &&
+      !isMediaIdLockedForRequest(db, mediaId, unlockedKeys);
+  };
 
   const outPath = path.join(facesCacheDir, `${faceId}.webp`);
-  if (await fs.promises.access(outPath).then(() => true, () => false)) return outPath;
+  if (await fs.promises.access(outPath).then(() => true, () => false)) return current() ? outPath : null;
   const existing = inFlight.get(faceId);
-  if (existing) return existing;
+  if (existing) return await existing && current() ? outPath : null;
 
-  const task = (async () => {
+  const task = withFaceThumbSlot(async () => {
+    if (!current()) return null;
     const source = await resolveSource(
       {
         id: mediaId,
@@ -377,12 +396,13 @@ export async function ensureFaceThumb(
         source.filePath,
         { boxX: Number(row.box_x), boxY: Number(row.box_y), boxW: Number(row.box_w), boxH: Number(row.box_h) },
         outPath,
+        current,
       );
     } finally {
       await source.cleanup().catch(() => debugFallback('peopleService.cleanUpSource'));
     }
-    return outPath;
-  })().finally(() => {
+    return current() ? outPath : null;
+  }).finally(() => {
     if (inFlight.get(faceId) === task) inFlight.delete(faceId);
   });
 

@@ -34,7 +34,10 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
                 retryAttempt = 0
                 problem = nil
                 interrupted = false
-                if autoRunning { work.pause() }
+                if autoRunning {
+                    automaticJob?.cancel()
+                    work.pause()
+                }
             }
             if oldValue.automatic != rules.automatic || oldValue.suspended != rules.suspended ||
                 oldValue.useMobile != rules.useMobile || oldValue.night != rules.night ||
@@ -74,6 +77,7 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
     // Only the first short retry may inherit an existing foreground grant.
     // Never renew a grant from the background or hold it across longer backoff.
     var automaticActivity: ChunkUploadActivity?
+    var automaticJob: Task<Bool, Never>?
 
     @Published var diagnostics = ""
     @Published var pendingShares = [URL]()
@@ -125,7 +129,7 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
 
     func enterBackground() {
         if work.running && !autoRunning && manualActivity == nil {
-            manualActivity = ChunkUploadActivity(name: "手动照片上传") { [weak self] in
+            manualActivity = ChunkUploadActivity(name: "手动照片上传", allowBackground: true) { [weak self] in
                 self?.work.pause()
                 self?.manualActivity = nil
             }
@@ -141,6 +145,7 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
     func activate() {
         guard !started else { return }
         started = true
+        BackupSample.prepareForUse()
         location.delegate = self
         BackgroundUploadRunner.shared.reconcile()
         if !work.running {
@@ -326,6 +331,7 @@ final class TransferAutomation: NSObject, ObservableObject, PHPhotoLibraryChange
             connection = reason ?? (ethernet ? "以太网已连接" : work.isOnWiFi ? "Wi-Fi 已连接" : "蜂窝网络已连接")
             if autoRunning, reason != nil {
                 interrupted = true
+                automaticJob?.cancel()
                 work.pause()
             }
             if reason == nil && !autoRunning && (problem == nil || work.queue.isEmpty) { enqueueAutomatic(delay: 3) }
@@ -412,7 +418,6 @@ final class TransferAppDelegate: NSObject, UIApplicationDelegate {
                 }
                 task.expirationHandler = {
                     job.cancel()
-                    Task { @MainActor in if manager.autoRunning { manager.work.pause() } }
                 }
             }
         }

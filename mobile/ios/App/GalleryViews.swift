@@ -439,7 +439,14 @@ struct AlbumPhotos: View {
     private var rows: [GalleryItem] { grid.items }
     @State private var page: GalleryPage?
     @State private var loading = true
+    @State private var generation = 0
+    @State private var request: Task<Void, Never>?
     @State private var problem: String?
+
+    private var nextPage: (@MainActor () async -> Void)? {
+        guard (page?.remaining ?? 0) > 0 else { return nil }
+        return { await load(more: true) }
+    }
 
     var body: some View {
         GalleryWall(grid: grid, album: link, paging: ViewerPaging(snapshot: { grid }, available: { previous in
@@ -450,15 +457,15 @@ struct AlbumPhotos: View {
             if let page {
                 guard let api = store.api, !store.offline else { throw TransferError.unavailable }
                 let all = try await api.complete(page, progress: progress)
-                guard store.visibleScope == api.session.scope else { throw GalleryError.expired }
-                return try await Task.detached { [local = store.local, link] in
+                guard api.matchesAccess(store.api) else { throw GalleryError.expired }
+                let selected = try await Task.detached { [local = store.local, link] in
                     try span.filter(link.gallery(local: local, remote: all))
                 }.value
+                guard api.matchesAccess(store.api) else { throw GalleryError.expired }
+                return selected
             }
             return try await Task.detached { [rows] in try span.filter(rows) }.value
-        }, nextPage: (page?.remaining ?? 0) > 0 ? {
-            if !loading { Task { await load(more: true) } }
-        } : nil) {
+        }, nextPage: nextPage) {
             if let problem {
                 ContentUnavailableView {
                     Label("无法打开相册", systemImage: "wifi.exclamationmark")
@@ -493,10 +500,24 @@ struct AlbumPhotos: View {
     }
 
     private func load(more: Bool = false, newer: Bool = false) async {
-        if more && loading { return }
+        guard !Task.isCancelled, !(more && loading) else { return }
+        request?.cancel()
+        generation &+= 1
+        let token = generation
         loading = true; problem = nil
-        defer { loading = false }
+        let task = Task { @MainActor in await fetch(more: more, newer: newer, token: token) }
+        request = task
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        if token == generation { loading = false; request = nil }
+    }
+
+    private func fetch(more: Bool, newer: Bool, token: Int) async {
         let api = store.api
+        func isCurrent() -> Bool {
+            token == generation && !Task.isCancelled && api?.session.scope == store.visibleScope &&
+            api?.matchesAccess(store.api) != false
+        }
+        guard isCurrent() else { return }
         do {
             if let rule = link.smart {
                 let topics = Dictionary(uniqueKeysWithValues: store.intelligence.localTopics.map { ($0.topic, $0.link.members ?? []) })
@@ -505,13 +526,13 @@ struct AlbumPhotos: View {
                     let ids = rule.matches(local, topics: topics, index: index, membership: membership)
                     return GridSnapshot(GalleryItem.merged(local: local, remote: remote).filter { ids.contains($0.id) })
                 }.value
-                try Task.checkCancellation()
+                guard isCurrent() else { return }
                 grid = result
             } else if let ids = link.members {
                 let snapshot = await Task.detached { [local = store.local, remote = store.remote] in
                     GridSnapshot(GalleryItem.merged(local: local, remote: remote).filter { ids.contains($0.id) })
                 }.value
-                try Task.checkCancellation()
+                guard isCurrent() else { return }
                 grid = snapshot
             } else if let subset = link.subset, link.filter.isEmpty {
                 let snapshot = await Task.detached { [local = store.local, remote = store.remote] in
@@ -519,7 +540,7 @@ struct AlbumPhotos: View {
                         item.local.map { subset.includes($0) } ?? false
                     })
                 }.value
-                try Task.checkCancellation()
+                guard isCurrent() else { return }
                 grid = snapshot
             } else if let id = link.localID {
                 let ids = await Task.detached {
@@ -529,11 +550,11 @@ struct AlbumPhotos: View {
                     assets.enumerateObjects { asset, _, _ in ids.insert(asset.localIdentifier) }
                     return ids
                 }.value
-                try Task.checkCancellation()
+                guard isCurrent() else { return }
                 let snapshot = await Task.detached { [local = store.local, remote = store.remote] in
                     GridSnapshot(GalleryItem.merged(local: local, remote: remote).filter { ids.contains($0.local?.id ?? "") })
                 }.value
-                try Task.checkCancellation()
+                guard isCurrent() else { return }
                 grid = snapshot
             } else if let preview = link.preview {
                 grid = GridSnapshot(preview.filter { !store.trashedIDs.contains($0.id) }.map { GalleryItem(local: nil, remote: $0) })
@@ -542,25 +563,24 @@ struct AlbumPhotos: View {
                 if more, let page { next = page }
                 else if let ids = link.ids { next = GalleryPage(ids: ids, filter: [:]) }
                 else { next = try await api.selection(link.filter) }
+                guard isCurrent() else { return }
                 if !more {
                     let key = "wall." + (store.visibleScope?.uuidString ?? "device") + ".album." + link.id
                     next.center(on: UserDefaults.standard.object(forKey: key + ".remote") as? Int)
                 }
                 let request = newer ? next.newer : next
                 let batch = try await api.items(request)
-                try Task.checkCancellation()
-                guard store.api?.session.scope == api.session.scope else { return }
+                guard isCurrent() else { return }
                 let photos = try next.merge(batch, with: more ? rows.compactMap(\.remote) : [], newer: newer)
                 let snapshot = await Task.detached { [local = store.local, link] in
                     GridSnapshot(link.gallery(local: local, remote: photos))
                 }.value
-                try Task.checkCancellation()
-                guard store.api?.session == api.session else { return }
+                guard isCurrent() else { return }
                 page = next
                 grid = snapshot
             } else { page = nil; grid = GridSnapshot() }
         } catch {
-            if Task.isCancelled { return }
+            guard isCurrent() else { return }
             problem = error.localizedDescription
             if !more { page = nil; grid = GridSnapshot() }
             if let api { await store.handle(error, scope: api.session.scope) }

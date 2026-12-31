@@ -5,7 +5,7 @@ import type { ReceiverSetup } from '../lib/types';
 import { BTN_SECONDARY, Notice } from './shared/ui';
 
 const messages = {
-  unavailable: '请确认规则已启用，源目录和目标图库在线，服务账号能读写共享目录。',
+  unavailable: '请确认规则已启用，源目录和目标图库在线，服务账号能读写共享目录，并核对两端的 LUMINA_TRANSFER_INBOX_KEY 是否一致。',
   unseen: '未看到接收端状态。请在手机测试连接，核对两个服务是否挂载了同一收件箱。',
   unbound: '接收端未绑定目标。请配置配对页生成的 LUMINA_TRANSFER_TARGET_ID。',
   mismatch: '接收端绑定的是其他入库目标。请更新目标标识并重新配对。',

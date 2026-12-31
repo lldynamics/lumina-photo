@@ -86,6 +86,10 @@ struct Receipt: Identifiable, Codable, Sendable {
     var resourceCount: Int?
     var automaticID: String?
     var omitHidden: Bool?
+    // Older receipts have no proof of a bound, export-aware verification.
+    var releaseProofAt: Date?
+    // Public device ID from the pairing. Never store its credential or signature.
+    var pairingOwner: String?
     // Subtract from the declared total so a damaged row cannot overflow a sum.
     var hasConsistentSizes: Bool {
         guard totalBytes > 0 else { return false }
@@ -168,6 +172,7 @@ struct Receipt: Identifiable, Codable, Sendable {
         value.reused = true
         value.backupVerified = false
         value.serverEligible = false
+        value.releaseProofAt = nil
         return value
     }
 }
@@ -178,6 +183,10 @@ struct CachedSyncRecord: Codable, Sendable {
     var favorite: Bool
     var syncedAt: Date
     var receipt: Receipt
+
+    // The same receiver and target can outlive a pairing. A device credential
+    // must recheck legacy rows that predate ownership tracking.
+    func isFromPairing(_ owner: String?) -> Bool { receipt.pairingOwner == owner }
 
     func matches(time: TimeInterval?, paths: [String], favorite: Bool, scope: String) -> Bool {
         guard let time, modificationTime == time, self.favorite == favorite,

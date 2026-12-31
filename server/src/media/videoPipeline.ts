@@ -59,7 +59,7 @@ import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { createAccessGuardTransform } from './accessGuard.js';
+import { checkStreamAccess, createAccessGuardTransform } from './accessGuard.js';
 import { pipeline } from 'node:stream/promises';
 
 import type { FastifyReply, FastifyRequest } from 'fastify';
@@ -466,6 +466,49 @@ export async function ensureVideoHoverPreview(
 
 const TRANSCODE_STALL_TIMEOUT_MS = 60_000;
 
+// Streams can stop calling transform() while the receiver is paused.
+// Only actual output resets the deadline, never a backpressure probe.
+export function watchTranscodeProgress(
+  paused: () => boolean,
+  checkAccess: VideoAccess['checkAccess'],
+  stop: () => void,
+) {
+  let deadline: NodeJS.Timeout;
+  let checking = false;
+  let stopped = false;
+  let progressed = false;
+  const clear = () => {
+    stopped = true;
+    clearTimeout(deadline);
+    clearInterval(poll);
+  };
+  const expire = () => {
+    if (stopped) return;
+    clear();
+    stop();
+  };
+  const poll = setInterval(async () => {
+    const idle = !progressed;
+    progressed = false;
+    if (!idle || checking || !checkAccess) return;
+    checking = true;
+    try { await checkStreamAccess(checkAccess); }
+    catch { expire(); }
+    finally { checking = false; }
+  }, 5_000).unref();
+  const progress = () => {
+    if (stopped) return;
+    progressed = true;
+    clearTimeout(deadline);
+    deadline = setTimeout(() => {
+      if (paused()) deadline = setTimeout(expire, TRANSCODE_STALL_TIMEOUT_MS).unref();
+      else expire();
+    }, TRANSCODE_STALL_TIMEOUT_MS).unref();
+  };
+  progress();
+  return { clear, progress };
+}
+
 export async function streamTranscodedVideo(
   req: FastifyRequest,
   reply: FastifyReply,
@@ -600,38 +643,23 @@ export async function streamTranscodedVideo(
     throw err;
   }
 
-  let stallTimer: NodeJS.Timeout | null = null;
-  const clearStallTimer = () => {
-    if (stallTimer) {
-      clearTimeout(stallTimer);
-      stallTimer = null;
-    }
-  };
   let finalized = false;
   const cleanup = () => {
-    clearStallTimer();
+    watch.clear();
     try { proc.stdout?.destroy(); } catch { debugFallback('videoPipeline.destroyOutput'); }
     try { proc.stderr?.destroy(); } catch { debugFallback('videoPipeline.destroyDiagnostics'); }
     try { if (!proc.killed) proc.kill('SIGKILL'); } catch { debugFallback('videoPipeline.stopTranscoder'); }
   };
-  const resetStallTimer = () => {
-    clearStallTimer();
-    stallTimer = setTimeout(() => {
-      if (reply.raw.writableNeedDrain || guarded.writableNeedDrain || proc.stdout?.isPaused()) {
-        resetStallTimer();
-        return;
-      }
-      cleanup();
-      guarded.destroy();
-    }, TRANSCODE_STALL_TIMEOUT_MS);
-    stallTimer.unref();
-  };
-
-  const guarded = createAccessGuardTransform(access.checkAccess, cleanup, resetStallTimer);
+  const guarded = createAccessGuardTransform(access.checkAccess, cleanup, () => watch.progress());
+  const watch = watchTranscodeProgress(
+    () => reply.raw.writableNeedDrain || guarded.writableNeedDrain || Boolean(proc.stdout?.isPaused()),
+    access.checkAccess,
+    () => { cleanup(); guarded.destroy(); },
+  );
   const finalize = () => {
     if (finalized) return;
     finalized = true;
-    clearStallTimer();
+    watch.clear();
     releaseSlot();
     reply.raw.off('close', cleanup);
     guarded.off('close', cleanup);
@@ -642,7 +670,7 @@ export async function streamTranscodedVideo(
   proc.once('exit', finalize);
   proc.once('close', finalize);
   proc.once('error', (error) => {
-    clearStallTimer();
+    watch.clear();
     guarded.destroy(error);
   });
 
@@ -651,7 +679,6 @@ export async function streamTranscodedVideo(
     guarded.destroy();
     return reply;
   }
-  resetStallTimer();
   guarded.write(firstChunk);
   proc.stdout!.pipe(guarded);
   proc.stdout!.resume();

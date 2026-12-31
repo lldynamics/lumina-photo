@@ -205,19 +205,26 @@ struct FamilyActivity: View {
                 if let action {
                     let command = Command(kind: action, mediaId: mediaId, message: action == "comment" ? message : nil)
                     _ = try await api.mutate(path, command)
+                    guard api.matchesAccess(store.api) else { return }
                     if action == "comment" { message = "" }
                     if action == "cover", store.visibleScope == api.session.scope { store.familyCovers[album.id] = mediaId }
                 }
             }
             if next, let last = events.last { query["before"] = String(last.id) }
             let result: Activity = try await api.get(path, query)
-            guard store.visibleScope == api.session.scope else { return }
+            guard api.matchesAccess(store.api), !Task.isCancelled else { return }
             feed = result
             events = next ? events + result.events : result.events
         } catch {
-            guard !Task.isCancelled else { return }
-            events = []
-            feed = nil
+            guard !Task.isCancelled, api.matchesAccess(store.api) else { return }
+            let revoked: Bool
+            if case GalleryError.access = error { revoked = true }
+            else { revoked = api.session.invalidated(by: error) || [401, 403, 404].contains(error.luminaStatusCode ?? 0) }
+            if revoked || feed == nil {
+                events = []
+                feed = nil
+                if revoked { message = "" }
+            }
             issue = error.localizedDescription
             await store.handle(error, scope: api.session.scope)
         }

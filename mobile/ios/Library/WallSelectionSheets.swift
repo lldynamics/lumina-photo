@@ -117,7 +117,7 @@ struct WallSelectionSheets: ViewModifier {
                 } else {
                     NavigationStack {
                         List(Period.make(rows, scale:.day)) { day in
-                            Button("\(day.id.wallLabel(.day)) · \(day.range.count) 项") {
+                            Button("\(day.date.wallLabel(.day)) · \(day.range.count) 项") {
                                 chosen.formUnion(rows[day.range].map(\.id)); sheets.chooseDay = false
                             }
                         }.navigationTitle("按日选择已加载的照片")
@@ -149,7 +149,7 @@ struct WallFavoritePrompt: ViewModifier {
                 if sheets.confirmFavorites {
                     let selectedItems = selection()
                     let local = selectedItems.filter { $0.local != nil }
-                    let nas = selectedItems.filter { $0.remote != nil && $0.remote?.isMissing != true }
+                    let nas = selectedItems.filter { store.api?.session.isReadOnly == false && $0.remote != nil && $0.remote?.isMissing != true }
                     if !local.isEmpty && !nas.isEmpty {
                         Button("两端 · 本机 \(local.count) 项、NAS \(nas.count) 项") {
                             actions.favorite(selection(), value: sheets.markFavorite, store: store, work: work, both: true)

@@ -5,25 +5,28 @@ import Photos
 
 extension UploadModel {
     static func refreshReceiptWindow(_ rows: [Receipt], client: NASClient, status: ServerStatus) async throws -> [Receipt] {
+        let client = try client.boundForWriting(status)
         let scope = client.scope(for: status)
+        guard scope.stable, rows.allSatisfy({ $0.scope == scope.key }) else { throw TransferError.wrongReceipt }
+        let proofStarted = Date()
         let verdicts = try await client.verifyBatch(rows.map(\.parts), supported: status.verifyBatchSupported == true)
         guard verdicts.count == rows.count else { throw TransferError.wrongReceipt }
         let states = try await client.fetchReceiptStatuses(rows.compactMap(\.receiptId), supported: status.receiptBatchSupported == true)
-        return try zip(rows, verdicts).map { original, verdict in
+        return zip(rows, verdicts).map { original, verdict in
             var receipt = original
             let present = verdict.complete && verdict.items.allSatisfy(\.present)
             receipt.backupVerified = present && verdict.backupVerified && verdict.items.allSatisfy(\.backed)
             receipt.syntheticOnly = status.syntheticOnly || verdict.syntheticOnly
             receipt.ingestStatus = present ? (receipt.receiptId.flatMap { states[$0] } ?? "unknown") : "failed"
-            let expectedID = try status.targetId.map {
-                try PhotoReleasePlan.receiptID(target: $0, device: NASClient.deviceId, parts: receipt.parts)
-            }
-            receipt.serverEligible = scope.stable && receipt.scope == scope.key && verdict.cleanupEligible &&
+            let matchesID = status.targetId.map { client.acceptsReceipt(receipt, target: $0) } == true
+            receipt.serverEligible = status.readyForRelease && verdict.confirmsCatalog(exportEnabled: status.exportEnabled) &&
+                verdict.cleanupEligible &&
                 receipt.backupVerified && receipt.cleanupAllowedByAsset && receipt.hasCompleteInventory &&
-                status.backupMounted && !receipt.syntheticOnly && expectedID != nil && expectedID == receipt.receiptId &&
+                status.backupMounted && !receipt.syntheticOnly && matchesID &&
                 status.exportEnabled.map { isValidIngest(receipt.ingestStatus, exportEnabled: $0) } == true
             receipt.remoteChecked = true
             receipt.lastVerified = Date()
+            receipt.releaseProofAt = receipt.verifiedBackup ? proofStarted : nil
             return receipt
         }
     }
@@ -95,11 +98,11 @@ extension UploadModel {
         }
     }
 
-    func releaseTarget(_ client: NASClient, generation: UUID, scope: String?) async throws -> ServerStatus {
+    func releaseTarget(_ client: NASClient, generation: UUID, scope: String?) async throws -> (ServerStatus, NASClient) {
         try Task.checkCancellation()
         let status = try await client.fetchStatus()
         let current = client.scope(for: status)
-        guard status.ok, !status.syntheticOnly, status.backupMounted, status.exportEnabled != nil, current.stable else {
+        guard status.readyForRelease, current.stable else {
             throw PhotoReleaseError.unavailable
         }
         guard scope == nil || scope == current.key, generation == queueGeneration,
@@ -108,7 +111,7 @@ extension UploadModel {
         guard [.authorized, .limited].contains(PHPhotoLibrary.authorizationStatus(for: .readWrite)) else {
             throw TransferError.permission
         }
-        return status
+        return (status, try client.boundForWriting(status))
     }
 
     func releaseAsset(_ record: CachedSyncRecord, cutoff: Date?, keepFavorites: Bool = false) throws -> PHAsset {
@@ -141,7 +144,7 @@ extension UploadModel {
         guard !ids.isEmpty, ids.count == receipts.count, receipts.allSatisfy(\.verifiedBackup),
               let scope = receipts.first?.scope else { throw PhotoReleaseError.changed }
         let generation = queueGeneration
-        let status = try await releaseTarget(client, generation: generation, scope: scope)
+        let (status, client) = try await releaseTarget(client, generation: generation, scope: scope)
         guard let target = status.targetId, let exports = status.exportEnabled else { throw PhotoReleaseError.changed }
         let filter = SpaceReleaseFilter(retention: keepRecent ? .days30 : .unlimited)
         let candidates = try receipts.map { receipt -> SpaceReleaseCandidate in

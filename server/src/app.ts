@@ -157,9 +157,8 @@ export async function buildApp(
     }
   }
 
-  const original = cfg;
-  cfg = await configureAdminCredential(cfg, db);
-  const space = diskSpace(cfg, original);
+  await configureAdminCredential(cfg, db);
+  const space = diskSpace(cfg);
   await space.check(true);
   for (const libraryId of await recoverFolderMoves(db)) await scanner.queueLibraryScan(libraryId);
   const aiManager = ai ?? new AiManager(db, cfg);
@@ -225,7 +224,21 @@ export async function buildApp(
       reply.removeHeader('content-length');
       const existingEtag = reply.getHeader('etag');
       if (typeof existingEtag === 'string' && existingEtag.startsWith('"')) reply.header('ETag', `W/${existingEtag}`);
-      payload.on('error', (err) => compressor.destroy(err));
+      const stop = () => {
+        if (!payload.destroyed && !payload.readableEnded) payload.destroy();
+        if (!compressor.destroyed) compressor.destroy();
+      };
+      payload.once('error', (err) => compressor.destroy(err));
+      compressor.once('error', stop);
+      compressor.once('close', () => {
+        reply.raw.off('close', stop);
+        stop();
+      });
+      reply.raw.once('close', stop);
+      if (reply.raw.destroyed || reply.raw.closed) {
+        stop();
+        return compressor;
+      }
       return payload.pipe(compressor);
     }
     const raw = Buffer.isBuffer(payload) ? payload : typeof payload === 'string' ? Buffer.from(payload, 'utf8') : null;
@@ -449,11 +462,11 @@ export async function buildApp(
   registerTimelineRoutes(app, db, scanner, searchAccessCurrent, importTargetStillCurrent);
   registerMediaRoutes(app, cfg, db, scanner, aiManager, mediaAccessStillCurrent, filterStillAccessibleMediaIds, sessionStillCurrent, readCurrentUnlocks);
   registerAlbumRoutes(app, db);
-  registerFamilyAlbums(app, db);
+  registerFamilyAlbums(app, db, cfg);
   registerSearchConditions(app, db, searchAccessCurrent);
   registerMobileLibrary(app, db, cfg.dataDir);
   registerSmartAlbumRoutes(app, db);
-  registerTagRoutes(app, db);
+  registerTagRoutes(app, db, cfg);
 
   await app.register(async (shares) => {
     shares.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
@@ -500,7 +513,7 @@ export async function buildApp(
   app.get<{ Params: { '*': string } }>('/assets/*', (req, reply) =>
     reply.sendFile(req.params['*'], assetsDir, { maxAge: '1y', immutable: true }),
   );
-  for (const file of ['icon.svg', 'favicon.svg', 'icon-maskable.svg', 'manifest.webmanifest', 'sw.js']) {
+  for (const file of ['icon.svg', 'favicon.svg', 'icon-maskable.svg', 'manifest.webmanifest', 'sw.js', 'theme-init.js']) {
     app.get(`/${file}`, (_req, reply) => reply.sendFile(file));
   }
   for (const page of ['/s', '/s/']) {

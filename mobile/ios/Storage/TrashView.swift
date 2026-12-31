@@ -75,9 +75,13 @@ private struct NASTrash: View {
                 Section {
                     Label(
                         "已清理 \(purged.purgedCount) 项，移入系统废纸篓 \(formatByteSize(purged.freedBytes))",
-                        systemImage: purged.errors.isEmpty ? "checkmark.circle" : "exclamationmark.triangle"
+                        systemImage: purged.errors.isEmpty && (purged.retainedBytes ?? 0) == 0 ? "checkmark.circle" : "exclamationmark.triangle"
                     )
                     .font(.subheadline)
+                    if let retained = purged.retainedBytes, retained > 0 {
+                        Text("仍有 \(formatByteSize(retained)) 原件作为安全留底保留在磁盘上，未释放这部分空间。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if !purged.errors.isEmpty {
                         ForEach(Array(purged.errors.prefix(5).enumerated()), id: \.offset) { _, err in
                             Text(err).font(.caption).foregroundStyle(.orange)

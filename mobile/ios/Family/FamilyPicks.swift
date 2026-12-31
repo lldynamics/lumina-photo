@@ -105,7 +105,7 @@ struct FamilyPicks: View {
         Section {
             ForEach(FamilyBallot.Kind.allCases) { kind in
                 let value = ballot.project(kind, album: album.name)
-                if ballot.restricted.contains(kind) {
+                if ballot.restricted.contains(kind) || (ballot.rebuild?[kind.id] != nil && value.rebuildStamp == nil) {
                     Label(kind.title + "含不可见项目", systemImage: "lock")
                         .foregroundStyle(.secondary)
                 } else if ballot.edit || value.version > 0 {
@@ -113,7 +113,8 @@ struct FamilyPicks: View {
                         HStack {
                             Label(kind.title, systemImage: kind.icon)
                             Spacer()
-                            Text(value.version > 0 ? "\(value.ids.count) 项 · 第 \(value.version) 版" : "用选片新建")
+                            Text(value.rebuildStamp != nil ? "用可见选片重建" :
+                                (value.version > 0 ? "\(value.ids.count) 项 · 第 \(value.version) 版" : "用选片新建"))
                                 .font(.subheadline).foregroundStyle(.secondary)
                             Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
                         }
@@ -185,7 +186,7 @@ struct FamilyPicks: View {
         } catch {
             guard store.visibleScope == api.session.scope, !Task.isCancelled else { return }
             data = nil
-            if case GalleryError.unavailable(409) = error { issue = "选片已截止或设置发生了变化，请刷新结果。" }
+            if error.luminaStatusCode == 409 { issue = String(localized: "选片已截止或设置发生了变化，请刷新结果。") }
             else { issue = error.localizedDescription }
             await store.handle(error, scope: api.session.scope)
         }

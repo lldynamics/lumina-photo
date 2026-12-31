@@ -23,7 +23,9 @@ import {
   updateIndexedLiveSplit,
 } from '../db/queries.js';
 import { matchBackupLibraries, matchBackupMedia, snapshotFingerprints } from '../db/restoreIdentity.js';
-import { computeDirectorySize, invalidateFolderTreeCache, normalizeFolderPath } from '../media/folderAlbums.js';
+import { aggregateBackupCounts } from '../db/backupHealth.mjs';
+import { cachedDirectorySize } from './directoryUsage.js';
+import { invalidateFolderTreeCache, normalizeFolderPath } from '../media/folderAlbums.js';
 import { canonicalizeLibraryFolderPathById, isLibraryCaseInsensitive } from '../media/folderPrivacy.js';
 import { classifyFile } from '../media/formats.js';
 import { computeQuickHash, fileIdentity, fileMtimeMs, fileRevision } from '../media/hash.js';
@@ -115,36 +117,50 @@ async function listBackupArchives(cfg: AppConfig): Promise<BackupArchiveItem[]> 
   return items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
+type BackupCounts = Record<string, number | bigint>;
+const summaries = new WeakMap<DatabaseSync, { revision: string; until: number; counts: Promise<BackupCounts> }>();
+
+function backupCounts(db: DatabaseSync): Promise<BackupCounts> {
+  if (db.isTransaction) return Promise.resolve(aggregateBackupCounts(db) as BackupCounts);
+  const revision = catalogRevision(db, ['media','albums','tags','people','smartAlbums','backupMerge']);
+  const cached = summaries.get(db);
+  if (cached && cached.revision === revision && cached.until > Date.now()) return cached.counts;
+  if (cached?.until === Infinity) {
+    // Keep a single reader per catalog during scans. Once it settles, waiters
+    // recheck the latest revision and share the same follow-up query.
+    const refresh = () => backupCounts(db);
+    return cached.counts.then(refresh, refresh);
+  }
+  const healthDatabase = db.prepare('PRAGMA database_list').all().find(row => row.name === 'main')?.file;
+  if (!healthDatabase) return Promise.resolve(aggregateBackupCounts(db) as BackupCounts);
+  const counts = new Promise<BackupCounts>((resolve, reject) => {
+    const worker = new Worker(new URL('../db/backupHealth.mjs', import.meta.url), {
+      workerData: { healthDatabase, summary: true },
+    });
+    worker.once('message', resolve);
+    worker.once('error', reject);
+    worker.once('exit', () => reject(new Error('未获取到备份统计')));
+  });
+  const entry = { revision, until: Infinity, counts };
+  summaries.set(db, entry);
+  counts.then(() => { entry.until = Date.now() + 30_000; }, () => {
+    if (summaries.get(db) === entry) summaries.delete(db);
+  });
+  return counts;
+}
+
 export async function getBackupSummary(cfg: AppConfig, db: DatabaseSync): Promise<BackupSummaryResponse> {
-  const [dbStat, walStat, thumbsSm, thumbsLg, faces, videoPreviews, aiModels, backups] = await Promise.all([
+  const [dbStat, walStat, thumbsSm, thumbsLg, faces, videoPreviews, aiModels, backups, countsRow] = await Promise.all([
     fsPromises.stat(cfg.dbPath).catch(() => null),
     fsPromises.stat(`${cfg.dbPath}-wal`).catch(() => null),
-    computeDirectorySize(cfg.thumbsSmDir),
-    computeDirectorySize(cfg.thumbsLgDir),
-    computeDirectorySize(cfg.facesCacheDir),
-    computeDirectorySize(cfg.videoPreviewsDir),
-    computeDirectorySize(cfg.aiModelsDir),
+    cachedDirectorySize(db, cfg.thumbsSmDir),
+    cachedDirectorySize(db, cfg.thumbsLgDir),
+    cachedDirectorySize(db, cfg.facesCacheDir),
+    cachedDirectorySize(db, cfg.videoPreviewsDir),
+    cachedDirectorySize(db, cfg.aiModelsDir),
     listBackupArchives(cfg),
+    backupCounts(db),
   ]);
-
-  const countsRow = db
-    .prepare(
-      `
-      SELECT
-        (SELECT COUNT(*) FROM media WHERE deleted_at IS NULL) AS total_media,
-        (SELECT COUNT(*) FROM media WHERE deleted_at IS NULL AND is_favorite = 1) AS favorites,
-        (SELECT COUNT(*) FROM media WHERE deleted_at IS NULL AND rating > 0) AS rated,
-        (SELECT COUNT(*) FROM albums) AS albums,
-        (SELECT COUNT(*) FROM smart_albums) AS smart_albums,
-        (SELECT COUNT(*) FROM tags) AS tags,
-        (SELECT COUNT(DISTINCT p.id) FROM people p
-         JOIN media_faces mf ON mf.person_id = p.id
-         JOIN media m ON m.id = mf.media_id WHERE m.deleted_at IS NULL) AS people,
-        (SELECT COUNT(*) FROM media_ai_state WHERE ocr_text IS NOT NULL AND TRIM(ocr_text) != '') AS ocr_text_cnt,
-        (SELECT COUNT(*) FROM users) AS users
-      `,
-    )
-    .get() as Record<string, number | bigint>;
 
   return {
     dbBytes: (dbStat?.size ?? 0) + (walStat?.size ?? 0),
@@ -165,7 +181,7 @@ export async function getBackupSummary(cfg: AppConfig, db: DatabaseSync): Promis
       tags: toNumber(countsRow.tags),
       people: toNumber(countsRow.people),
       ocrWithText: toNumber(countsRow.ocr_text_cnt),
-      users: toNumber(countsRow.users),
+      users: toNumber(db.prepare('SELECT COUNT(*) AS n FROM users').get()?.n),
     },
     backups,
   };
@@ -460,6 +476,7 @@ function applyLiveSplitPlans(
       plan.meta,
       null,
       null,
+      movieStat,
     );
     insertedMotions.set(-info.id, newId);
     touchedMediaIds.add(newId);
@@ -769,10 +786,14 @@ function restoreSmartAlbums(
 export class MergeConflict extends Error {}
 const mergePlans = previewPlans();
 
+function mergeRevision(db: DatabaseSync) {
+  return catalogRevision(db, ['media','libraries','albums','tags','people','privacy','smartAlbums','backupMerge']);
+}
+
 function mergeFingerprint(db: DatabaseSync, archive: string, matches: Map<number, number>, decisions: unknown[]) {
   const digest = crypto.createHash('sha256');
   const add = (value: unknown) => digest.update(JSON.stringify(value,(_k,v) => typeof v === 'bigint' ? String(v) : v));
-  add([archive,catalogRevision(db,['media','libraries','albums','tags','people','privacy','smartAlbums']),decisions]);
+  add([archive,mergeRevision(db),decisions]);
   add([...matches]);
   // Some edits (e.g. notes and OCR) do not affect the timeline revision.
   // Stream their values in a deterministic order instead of holding a second
@@ -841,9 +862,9 @@ export async function restoreFromBackupZipFile(
     const runMerge = async (): Promise<BackupRestoreResult> => {
     options.signal?.throwIfAborted();
     options.assertAllowed?.();
-    // Separate commits and writes made through this connection both matter.
-    const revision = db.prepare("SELECT total_changes() AS local, data_version AS external FROM pragma_data_version");
-    const before = revision.get()!;
+    // Audit and session writes on the application connection do not change
+    // merge decisions. Catalog triggers also cover notes, OCR and geometry.
+    const before = mergeRevision(db);
     safetyBackup = options.preview
       ? null
       : await createBackupArchive(cfg, db, 'pre-restore', {
@@ -939,8 +960,7 @@ export async function restoreFromBackupZipFile(
       [...peoplePlan.conflicts],[...peoplePlan.conflictingPeople],
       [...peoplePlan.matches].map(([,live]) => [live.oldId,live.id,live.person_id]),
     ]);
-    const checked = revision.get()!;
-    if (checked.local !== before.local || checked.external !== before.external) {
+    if (mergeRevision(db) !== before) {
       throw new MergeConflict('核对期间图库发生变化，已保留最新修改，请重新预览');
     }
     if (!options.preview && !mergePlans.consume(db,options.planId,fingerprint)) {
@@ -959,8 +979,7 @@ export async function restoreFromBackupZipFile(
     options.assertAllowed?.();
     if (!options.preview) withTransaction(db, () => {
       options.assertAllowed?.();
-      const now = revision.get()!;
-      if (before.local !== now.local || before.external !== now.external) {
+      if (mergeRevision(db) !== before) {
         throw new MergeConflict('合并期间图库发生变化，已停止合并并保留最新修改。请等待扫描和编辑结束后重试。');
       }
       const bind = db.prepare('INSERT INTO edit_originals VALUES (?, ?, ?, ?, ?)');

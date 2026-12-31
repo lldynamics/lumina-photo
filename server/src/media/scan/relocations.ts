@@ -12,7 +12,7 @@ import {
   fileRevision,
 } from '../hash.js';
 import { mapWithConcurrency } from '../libraryWalk.js';
-import { resolveSafeMediaPath } from '../osTrash.js';
+import { resolveSafeMediaPath, UnsafePathError } from '../osTrash.js';
 import type { MissingMedia } from './catalog.js';
 import type {
   ExistingMediaSummary,
@@ -120,7 +120,13 @@ async function applyMoves(
   const moveStats = await mapWithConcurrency(moveEntries, 16, async ([id, entry]) => {
     const st = await fsPromises.lstat(entry.file.absPath, { bigint: true }).catch(() => null);
     if (entry.file.livePhotoRelPath) {
-      const movie = resolveSafeMediaPath(rootPath, entry.file.livePhotoRelPath);
+      let movie: string;
+      try {
+        movie = resolveSafeMediaPath(rootPath, entry.file.livePhotoRelPath);
+      } catch (error) {
+        if (error instanceof UnsafePathError) return null;
+        throw error;
+      }
       const live = await fsPromises.lstat(movie, { bigint: true }).catch(() => null);
       if (!live?.isFile() || fileRevision(live) !== entry.file.motionRevision) return null;
     }

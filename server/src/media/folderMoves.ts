@@ -10,7 +10,7 @@ import {
 import { debugFallback } from '../services/logger.js';
 import { indexedSourceHash, snapshotPrimaryHash } from '../db/restoreIdentity.js';
 import { mobileMoveBinder } from '../db/mobileVersion.js';
-import { privacyCaseFold, privacyExactPath, replaceFolderPrefix } from '../db/privacyCaseFold.js';
+import { filesystemCaseFold, privacyExactPath, replaceFolderPrefix } from '../db/privacyCaseFold.js';
 import { fileIdentity, fileMtimeMs, fileRevision } from './hash.js';
 import { folderMoveJournal } from './folderMoveRecovery.js';
 import { retainedFileLookup, rootAvailable } from './libraryRoots.js';
@@ -87,7 +87,7 @@ async function relocateFolder(
   const isCaseOnlyRename = Boolean(
     sourceId === targetId &&
       source !== target &&
-      privacyCaseFold(source) === privacyCaseFold(target) &&
+      filesystemCaseFold(source) === filesystemCaseFold(target) &&
       destStat &&
       destStat.dev === srcStat.dev &&
       destStat.ino === srcStat.ino,
@@ -119,7 +119,7 @@ async function relocateFolder(
   };
   checkTarget();
   const fold = pathSql(from.rootPath);
-  const normalize = fold === 'lumina_privacy_fold' ? privacyCaseFold : privacyExactPath;
+  const normalize = fold === 'lumina_path_fold' ? filesystemCaseFold : privacyExactPath;
   const srcMatchCond = subtreeSql(fold);
   const copied = new Map<string, { key: string; revision: string; mtime: number; hash?: string }>();
   const originalDirs = new Set<string>();

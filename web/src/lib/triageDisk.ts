@@ -23,8 +23,19 @@ export class PickDisk {
 
   constructor(private scope: string) {}
 
-  async read(): Promise<LocalPick | null> {
-    await this.queue;
+  // Reads also publish a revision token. Only the caller of a failed operation
+  // should see its error, so another read can recover from a stale token.
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(operation);
+    this.queue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  read(): Promise<LocalPick | null> {
+    return this.enqueue(() => this.load());
+  }
+
+  private async load(): Promise<LocalPick | null> {
     const db = await openDatabase();
     try {
       return await new Promise<LocalPick | null>((resolve,reject) => {
@@ -47,9 +58,7 @@ export class PickDisk {
   }
 
   save(next: LocalPick | null): Promise<void> {
-    const write = () => this.commit(next);
-    this.queue = this.queue.then(write,write);
-    return this.queue;
+    return this.enqueue(() => this.commit(next));
   }
 
   private async commit(next: LocalPick | null) {

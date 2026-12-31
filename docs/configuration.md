@@ -9,7 +9,8 @@
 | `PORT` | `3840` | Web 服务监听端口 |
 | `HOST` | `127.0.0.1` | 默认仅本机访问；监听非本机地址需要配置 HTTPS，或显式允许明文 HTTP |
 | `LUMINA_TLS_CERT` / `LUMINA_TLS_KEY` | 空 | 同时设置 PEM 证书链和私钥文件路径以启用内置 HTTPS（TLS 1.2 及以上）；配置不完整或无效时拒绝启动 |
-| `LUMINA_PUBLIC_ORIGIN` | 空 | 可选的 HTTPS 访问源地址，如 `https://photos.example:3840`；用于访问向导及分享二维码 |
+| `LUMINA_PUBLIC_ORIGIN` | 空 | 可选的 HTTPS 访问源地址，如 `https://photos.example:3840`。用于访问向导及分享二维码，也可作为已授权的相册备用地址 |
+| `LUMINA_TRUSTED_GALLERY_ORIGINS` | 空 | 同一主相册的其他 HTTPS 地址，以逗号分隔。iOS 可向这些地址发送登录凭据。见[配置和迁移步骤](gallery-origins.md) |
 | `LUMINA_ALLOW_INSECURE_LAN` | 空 | 设为 `1` 才允许非本机 HTTP；仅在已经确认传输层受到保护时使用 |
 | `LUMINA_DATA_DIR` | `~/.lumina-photo` | SQLite 数据库、缩略图缓存、离线模型与备份存放目录 |
 | `LUMINA_LG_CACHE_MB` | `4096` | 1800px 高清预览图 LRU 磁盘缓存上限（MB） |
@@ -67,6 +68,7 @@
 | `LUMINA_TRANSFER_BACKUP` | 必填 | 独立备份根目录，须与主存储位于不同挂载文件系统，目录不能互相包含。须先挂载根目录。首次启动通过检查后可创建 `objects/`，已有只读副本目录可沿用。另行配置独立备份任务复制原件 |
 | `LUMINA_TRANSFER_EXPORT_DIR` | 空 | 需要入库时填写配对页生成的自动收件箱路径。与主存储、备份及正式图库分开，主服务和接收器都需要读写其中的 `.lumina-transfer` |
 | `LUMINA_TRANSFER_TARGET_ID` | 空 | 配对页生成的 64 位小写十六进制目标标识。必须与导出目录同时设置或同时留空，改绑后重新生成配置 |
+| `LUMINA_TRANSFER_INBOX_KEY` | 自动入库必填 | 主相册与接收器共同使用的独立密钥，32 至 256 位不含空格的可打印 ASCII。用于验证入库清单、回执与实时证明。请按[升级步骤](nas.md#自动入库)配置，勿写入收件箱或配对码 |
 | `LUMINA_TRANSFER_TRUST_PROXY` | 关闭 | 仅在回环代理会覆盖 `X-Forwarded-For` 时设置为 `1`。接收器取最右侧地址用于限流，地址无效时回退到直连地址。与主服务的 `LUMINA_TRUST_PROXY` 分开设置 |
 | `LUMINA_CATALOG_INDEX` | 空 | 可信流程生成的已有照片索引目录，包含按 SHA-256 命名的 JSON 文件，禁止普通图库账号写入 |
 | `LUMINA_CATALOG_ORIGINALS` | 空 | 索引中 `original` 相对路径对应的原件根目录 |

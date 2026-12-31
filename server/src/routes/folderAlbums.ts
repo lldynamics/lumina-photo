@@ -31,7 +31,7 @@ import {
   revokeFolderUnlocks,
   setRequestUnlockedFolders,
 } from '../media/folderPrivacy.js';
-import { getAllowedLibraryIds, getRequestAuth, isLibraryAllowed, isSecureRequest } from './auth.js';
+import { getAllowedLibraryIds, getRequestAuth, isGlobalAdmin, isLibraryAllowed, isSecureRequest } from './auth.js';
 import { filterIdsToAllowedLibraries, requirePositiveId, resolveScopedMediaIds, writeFolderUnlockCookie } from './routeUtils.js';
 
 export function registerFolderAlbumRoutes(
@@ -49,7 +49,7 @@ export function registerFolderAlbumRoutes(
   const getScopedTrees = (req: FastifyRequest) => buildFolderAlbumTrees(db, () => {
     if (sessionStillCurrent && !sessionStillCurrent(req)) throw new FolderOperationError('访问权限已变化，请重新登录', 401);
     return readCurrentUnlocks(req);
-  }, getAllowedLibraryIds(req));
+  }, getAllowedLibraryIds(req), isGlobalAdmin(req));
 
   const assertFolderAccess = (req: FastifyRequest, libraryId: number, folderPath: string, wholeTree = false) => {
     const unlocked = readCurrentUnlocks(req);
@@ -300,7 +300,7 @@ export function registerFolderAlbumRoutes(
       const matchesSnapshot = (ids: number[]) => {
         if (expected === undefined) return true;
         const rows = getMediaItemsByIds(db, ids, {
-          allowedLibraryIds: allowed ?? undefined, unlockedFolderKeys: [...auth.unlocked], includeUnlockedForSync: true,
+          allowedLibraryIds: allowed ?? undefined, unlockedFolderKeys: [...readCurrentUnlocks(req)], includeExcludedForVerify: true,
         }, true);
         return rows.length === ids.length && rows.every(row => {
           const key = row.sourceVersion || row.contentKey;

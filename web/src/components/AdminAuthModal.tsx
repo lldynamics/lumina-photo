@@ -29,7 +29,7 @@ const LibraryRestrictionPicker: React.FC<{
   onChangeSelected: (next: number[]) => void;
   label: string;
 }> = ({ libraries, restrict, onToggleRestrict, selectedIds, onChangeSelected, label }) =>
-  libraries.length === 0 ? null : (
+  libraries.length === 0 && !restrict ? null : (
     <div className="space-y-1.5">
       <label className="flex items-center gap-2 cursor-pointer">
         <input type="checkbox" checked={restrict} onChange={(e) => onToggleRestrict(e.target.checked)} />
@@ -65,6 +65,8 @@ export const AdminSecurityModal: React.FC<{
   embedded?: boolean;
 }> = ({ open, authStatus, libraries = [], onLogout, onOpenAiSettings, onClose, onUpdated, embedded = false }) => {
   const ask = useConfirm(open);
+  const availableLibraries = new Set(libraries.map(library => library.id));
+  const validLibraryIds = (ids: number[]) => ids.filter(id => availableLibraries.has(id));
   const [tab, setTab] = useState<'passcode' | 'users' | 'sessions' | 'audit'>('passcode');
   const [currentPasscode, setCurrentPasscode] = useState('');
   const [newPasscode, setNewPasscode] = useState('');
@@ -164,7 +166,8 @@ export const AdminSecurityModal: React.FC<{
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (restrictLibs && selectedLibIds.length === 0) {
+    const allowed = validLibraryIds(selectedLibIds);
+    if (restrictLibs && allowed.length === 0) {
       act.setError('请至少勾选一个允许该成员访问的图库目录');
       return;
     }
@@ -175,7 +178,7 @@ export const AdminSecurityModal: React.FC<{
         displayName: newDisplayName.trim() || newUsername.trim(),
         role: newRole,
         passcode: newUserPasscode.trim(),
-        allowedLibraryIds: restrictLibs ? selectedLibIds : null,
+        allowedLibraryIds: restrictLibs ? allowed : null,
       });
       await loadUsers();
       await refreshAuth();
@@ -341,7 +344,7 @@ export const AdminSecurityModal: React.FC<{
                                 if (isEditing) { setEditingUserId(null); setEditPasscode(""); return; }
                                 setEditingUserId(u.id); setEditDisplayName(u.displayName); setEditRole(u.role);
                                 setEditPasscode(''); setEditRestrictLibs(u.allowedLibraryIds !== null);
-                                setEditSelectedLibIds(u.allowedLibraryIds ?? []);
+                                setEditSelectedLibIds(validLibraryIds(u.allowedLibraryIds ?? []));
                                 clearError(); clearEditError(); setSuccess(null);
                               }}
                             >
@@ -378,7 +381,8 @@ export const AdminSecurityModal: React.FC<{
                           <form
                             onSubmit={async (e) => {
                               e.preventDefault();
-                              if (editRestrictLibs && editSelectedLibIds.length === 0) {
+                              const allowed = validLibraryIds(editSelectedLibIds);
+                              if (editRestrictLibs && allowed.length === 0) {
                                 editAct.setError('请至少勾选一个允许该成员访问的图库目录');
                                 return;
                               }
@@ -388,7 +392,7 @@ export const AdminSecurityModal: React.FC<{
                                   displayName: editDisplayName.trim() || u.username,
                                   role: editRole,
                                   passcode: editPasscode.trim() || undefined,
-                                  allowedLibraryIds: editRestrictLibs ? editSelectedLibIds : null,
+                                  allowedLibraryIds: editRestrictLibs ? allowed : null,
                                 });
                                 await loadUsers();
                                 await refreshAuth();

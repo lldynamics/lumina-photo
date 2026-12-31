@@ -483,7 +483,7 @@ describe('Security Hardening, Scoped Isolation, AI & Media Pipeline Regressions'
           payload: { path: '恶意标签' },
         })
       ).statusCode,
-      403,
+      404,
     );
     assert.equal(
       (
@@ -493,7 +493,7 @@ describe('Security Hardening, Scoped Isolation, AI & Media Pipeline Regressions'
           headers: { cookie: mCookie },
         })
       ).statusCode,
-      403,
+      404,
     );
     assert.equal(
       (
@@ -1065,29 +1065,14 @@ describe('Security Hardening, Scoped Isolation, AI & Media Pipeline Regressions'
       ).statusCode,
       403,
     );
-    assert.equal(
-      (await app.inject({ method: 'GET', url: `/api/media/${secretId}` }))
-        .statusCode,
-      403,
-    );
-    assert.equal(
-      (
-        await app.inject({
-          method: 'GET',
-          url: `/api/media/${secretId}/thumb/sm`,
-        })
-      ).statusCode,
-      403,
-    );
-    assert.equal(
-      (
-        await app.inject({
-          method: 'GET',
-          url: `/api/media/${secretId}/original`,
-        })
-      ).statusCode,
-      403,
-    );
+    for (const suffix of ['', '/thumb/sm', '/original']) {
+      const locked = await app.inject({ method: 'GET', url: `/api/media/${secretId}${suffix}` });
+      const missing = await app.inject({ method: 'GET', url: `/api/media/99999999${suffix}` });
+      assert.equal(locked.statusCode, 404);
+      assert.equal(missing.statusCode, 404);
+      assert.deepEqual(locked.json(), missing.json());
+      assert.equal(locked.json().folderLocked, undefined);
+    }
     assert.equal(
       (
         await app.inject({
@@ -1194,16 +1179,13 @@ describe('Security Hardening, Scoped Isolation, AI & Media Pipeline Regressions'
       },
     });
     assert.equal(changePwRes.statusCode, 200);
-    assert.equal(
-      (
-        await app.inject({
-          method: 'GET',
-          url: `/api/media/${secretId}`,
-          headers: { cookie: unlockCookie },
-        })
-      ).statusCode,
-      403,
-    );
+    const expiredUnlock = await app.inject({
+      method: 'GET',
+      url: `/api/media/${secretId}`,
+      headers: { cookie: unlockCookie },
+    });
+    assert.equal(expiredUnlock.statusCode, 404);
+    assert.deepEqual(expiredUnlock.json(), { error: '未找到媒体记录' });
 
     // 5. Cleanup rules
     await app.inject({

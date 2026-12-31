@@ -52,7 +52,7 @@ struct SelectionTools: View {
             }
             Button("加入私密相册", systemImage: "lock.fill") { perform(.vault) }
                 .disabled(selection.unavailable > 0)
-            if canRemoveFromAlbum && (!nasReadOnly || hasLocal) {
+            if canRemoveFromAlbum {
                 Divider()
                 Button("从本相册移出", systemImage: "rectangle.stack.badge.minus", role: .destructive) {
                     perform(.removeFromAlbum)

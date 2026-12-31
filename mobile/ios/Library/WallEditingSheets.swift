@@ -61,7 +61,7 @@ struct WallEditingSheets: ViewModifier {
                 Button("完成", role: .cancel) { batchReceipt = nil }
                 if let receipt = batchReceipt, receipt.count > 0 {
                     Button("撤销批量调整") {
-                        do { try receipt.undo(); store.sync.track(available.stills); store.editGeneration += 1 }
+                        do { try receipt.undo(); store.sync.track(available.stills, access: store.api); store.editGeneration += 1 }
                         catch { actions.message = error.localizedDescription }
                         batchReceipt = nil
                     }

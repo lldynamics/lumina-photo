@@ -35,6 +35,7 @@ test('a running server serves assets from the current web build and returns 404 
     await fs.writeFile(path.join(destination, 'assets', '.internal'), 'internal');
     await fs.writeFile(path.join(destination, 'manifest.webmanifest'), '{}');
     await fs.writeFile(path.join(destination, 'sw.js'), `const hash = '${hash}';`);
+    await fs.writeFile(path.join(destination, 'theme-init.js'), `const hash = '${hash}';`);
   }
 
   assert.match((await app.inject('/')).body, /前端尚未构建/);
@@ -85,6 +86,9 @@ test('a running server serves assets from the current web build and returns 404 
   assert.equal(head.statusCode, 200);
   assert.equal(head.body, '');
   assert.match((await app.inject('/sw.js')).body, /current/);
+  const theme = await app.inject('/theme-init.js');
+  assert.match(theme.body, /current/);
+  assert.match(String(theme.headers['content-type']), /javascript/);
   assert.equal((await app.inject('/manifest.webmanifest')).statusCode, 200);
 
   for (const url of ['/assets/index-previous.js', '/assets/.internal', '/not-a-route', '/s/token/extra', '/api/missing', '/missing.js']) {

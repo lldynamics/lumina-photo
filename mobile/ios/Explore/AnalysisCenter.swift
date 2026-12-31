@@ -82,9 +82,13 @@ struct IndexTotals: Sendable {
                 do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
             }
             guard !Task.isCancelled, generation == token else { return }
-            let again = fresh
+            let completed = await store.insights.run(store.local, again: fresh, sceneLabels: sceneLabels)
+            guard !Task.isCancelled, generation == token, blocked == nil else { return }
+            guard completed else {
+                if store.insights.problem != nil { paused = true }
+                return
+            }
             fresh = false
-            await store.insights.run(store.local, again: again, sceneLabels: sceneLabels)
         }
         guard !Task.isCancelled, token == generation, blocked == nil else { return }
         if request == .combined || request == .match {

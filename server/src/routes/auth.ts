@@ -75,6 +75,7 @@ import { parsePositiveId, writeFolderUnlockCookie } from './routeUtils.js';
 import {
   extractClientIp,
   rateLimitAddress,
+  signTokenHmac,
   hashSecretAsync,
   safeCompareHex,
   SlidingWindowRateLimiter,
@@ -95,13 +96,19 @@ export function registerAuthRoutes(
   const loginLimiter = new SlidingWindowRateLimiter(8, 5 * 60_000);
   const loginIpLimiter = new SlidingWindowRateLimiter(24, 5 * 60_000);
   const passcodeChangeLimiter = new SlidingWindowRateLimiter(8, 5 * 60_000);
+  const trustedGalleryOrigins = [...new Set([
+    ...(cfg.publicOrigin ? [cfg.publicOrigin] : []), ...(cfg.trustedGalleryOrigins ?? []),
+  ])];
 
   const revokePriorSessionsAndUnlocks = (
     req: FastifyRequest,
     reply: FastifyReply,
     secure: boolean,
     clearCookieNames: Array<typeof ADMIN_COOKIE_NAME | typeof USER_COOKIE_NAME>,
-    opts?: { fingerprint?: string | null; subjectOverride?: number | null; revokeUnlock?: boolean },
+    opts?: {
+      fingerprint?: string | null; subjectOverride?: number | null; revokeUnlock?: boolean;
+      replacement?: { token: string; user: ReturnType<typeof adminSummary>; exp?: number };
+    },
   ) => {
     const prevAdminToken = req.cookies?.[ADMIN_COOKIE_NAME];
     const prevUserToken = req.cookies?.[USER_COOKIE_NAME];
@@ -130,12 +137,14 @@ export function registerAuthRoutes(
       }
     }
     // Keep the client credentials intact until all revocations are durable.
-    if (unlockSubject || prevAdminSession.valid || prevUserSession) {
+    if (unlockSubject || prevAdminSession.valid || prevUserSession || opts?.replacement) {
       try {
         withTransaction(db, () => {
           if (unlockSubject) revokeFolderUnlocks(db, unlockSubject);
           revokeSessionToken(db, prevAdminToken, prevAdminSession.exp);
           revokeSessionToken(db, prevUserToken, prevUserSession?.exp);
+          const next = opts?.replacement;
+          if (next) recordActiveSession(db, req, cfg, next.token, next.user, next.exp);
         });
       } catch (cause) {
         if (isDiskFull(cause)) throw cause;
@@ -154,7 +163,8 @@ export function registerAuthRoutes(
   app.get('/api/auth/status', { config: { minRole: 'public' } }, async req => {
     const status = clientStatus(evaluateAdminAuth(req, cfg, db, adminSecret));
     const setupRequired = !cfg.adminPasscodeEnv && setupPending(db);
-    return { ...status, setupRequired, setupAllowed: setupRequired && allowSetup(req, cfg, status.isLoopback) };
+    return { ...status, setupRequired, setupAllowed: setupRequired && allowSetup(req, cfg, status.isLoopback),
+      ...(status.authenticated ? { trustedGalleryOrigins } : {}) };
   });
 
   app.post<{ Body: { username?: string; passcode?: string } }>(
@@ -175,6 +185,7 @@ export function registerAuthRoutes(
         return reply.code(400).send({ error: '密码需为 8 至 256 个字符，首尾不能有空格' });
       }
       const hash = await hashSecretAsync(passcode);
+      const issued = signAdminSessionToken(computePasscodeFingerprint(cfg, hash, adminSecret)!, adminSecret);
       const saved = withTransaction(db, () => {
         if (!setupPending(db)) return false;
         setSetting(db, 'admin_username', username);
@@ -182,17 +193,15 @@ export function registerAuthRoutes(
         setSetting(db, 'admin_passcode_hash', hash);
         setSetting(db, 'admin_require_on_loopback', '1');
         setSetting(db, 'local_owner_session_epoch', crypto.randomUUID());
+        recordActiveSession(db, req, cfg, issued.token, adminSummary(db), issued.exp);
         return true;
       });
       if (!saved) return conflict();
       release();
       const opts = cookieOptions(req, cfg);
-      const fp = computePasscodeFingerprint(cfg, hash, adminSecret)!;
       revokePriorSessionsAndUnlocks(req, reply, opts.secure, [USER_COOKIE_NAME]);
-      const issued = signAdminSessionToken(fp, adminSecret);
       setSessionCookie(reply, ADMIN_COOKIE_NAME, issued.token, opts, adminSecret);
       const ownerUser = adminSummary(db);
-      recordActiveSession(db, req, cfg, issued.token, ownerUser);
       recordAuditLog(db, {
         actorUserId: null,
         actorUsername: ownerUser.username,
@@ -219,25 +228,21 @@ export function registerAuthRoutes(
       const releaseIpAttempt = loginIpLimiter.reserve(`login-ip:${clientIp}`);
       if (!releaseIpAttempt) return reply.code(429).send({ error: '口令尝试次数过多，请 5 分钟后再试' });
       if (rawUsername.length > 64) {
-        releaseIpAttempt();
         return reply.code(401).send({ error: '用户名或访问口令不正确' });
       }
 
       const memberLogin = (!rawUsername && requireName) || (!!rawUsername && rawUsername.toLowerCase() !== (adminName ?? 'admin').toLowerCase());
-      const userRow = memberLogin ? db.prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?) AND is_active = 1')
-        .get(rawUsername) : undefined;
-      // Unknown names share the address budget and never consume real account slots.
-      const accountKey = !memberLogin ? 'admin' : userRow ? 'user-' + String(userRow.id) : 'unknown';
+      // Reserve both budgets before looking up a name. The legacy unnamed login
+      // and its explicit owner name must share the same budget.
+      const normalized = (memberLogin ? rawUsername : adminName ?? 'admin').toLowerCase();
+      const accountKey = signTokenHmac('login:' + normalized, adminSecret);
       const releaseLoginAttempt = loginLimiter.reserve(`login:${accountKey}:${clientIp}`);
       if (!releaseLoginAttempt) {
-        releaseIpAttempt();
         return reply.code(429).send({ error: '口令尝试次数过多，请 5 分钟后再试' });
       }
 
-      const releaseAccountAttempt = accountKey === 'unknown' ? () => {} : accountLimiter.reserve(accountKey, true);
+      const releaseAccountAttempt = accountLimiter.reserve(accountKey, true);
       if (!releaseAccountAttempt) {
-        releaseLoginAttempt();
-        releaseIpAttempt();
         return reply.code(429).send({ error: '口令尝试次数过多，请 5 分钟后再试' });
       }
       const input = req.body?.passcode?.trim() ?? '';
@@ -245,6 +250,7 @@ export function registerAuthRoutes(
       const cOpts = cookieOptions(req, cfg);
 
       if (memberLogin) {
+        const userRow = db.prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?) AND is_active = 1').get(rawUsername);
         const validUser = await verifySecretAsync(input, userRow ? String(userRow.passcode_hash) : DUMMY_PASSCODE_HASH);
         const currentUser = userRow && db.prepare('SELECT * FROM users WHERE id = ? AND is_active = 1').get(toNumber(userRow.id));
         if (!validUser || !currentUser || currentUser.passcode_hash !== userRow?.passcode_hash) {
@@ -263,10 +269,9 @@ export function registerAuthRoutes(
         releaseIpAttempt();
         const mapped = mapUserRow(currentUser);
         const token = signUserSessionToken(mapped.id, String(currentUser.passcode_hash), toNumber(currentUser.session_epoch), adminSecret);
-        revokePriorSessionsAndUnlocks(req, reply, cOpts.secure, [ADMIN_COOKIE_NAME]);
-        setSessionCookie(reply, USER_COOKIE_NAME, token, cOpts, adminSecret);
         const sessionUser = toSessionUser(mapped);
-        recordActiveSession(db, req, cfg, token, sessionUser);
+        revokePriorSessionsAndUnlocks(req, reply, cOpts.secure, [ADMIN_COOKIE_NAME], { replacement: { token, user: sessionUser } });
+        setSessionCookie(reply, USER_COOKIE_NAME, token, cOpts, adminSecret);
         recordAuditLog(db, {
           actorUserId: sessionUser.id,
           actorUsername: sessionUser.username,
@@ -277,12 +282,18 @@ export function registerAuthRoutes(
         return { ok: true, status: { ...evaluateAdminAuth(req, cfg, db, adminSecret), authenticated: true, currentUser: sessionUser } };
       }
 
+      // Named attempts should do the same password work even if the owner
+      // credential lives outside SQLite or the owner has disabled remote login.
+      if (rawUsername && (cfg.adminPasscodeEnv || !getSetting(db, 'admin_passcode_hash'))) {
+        await verifySecretAsync(input, DUMMY_PASSCODE_HASH);
+      }
       const storedHash = getSetting(db, 'admin_passcode_hash');
       const fingerprint = computePasscodeFingerprint(cfg, storedHash, adminSecret);
       const owner = ownerCredentials.get(cfg);
       const ownerLogin = !fingerprint && owner && evaluateAdminAuth(req, cfg, db, adminSecret).isLoopback;
       const sessionFingerprint = fingerprint ?? (ownerLogin ? localOwnerFingerprint(cfg, db, adminSecret) : null);
       if (!sessionFingerprint) {
+        if (rawUsername) return reply.code(401).send({ error: '用户名或访问口令不正确' });
         return reply.code(400).send({ error: '请在相册主机上设置管理员口令，或使用成员账号登录' });
       }
 
@@ -299,17 +310,18 @@ export function registerAuthRoutes(
           action: 'auth.login_failed',
           ip: extractClientIp(req, cfg),
         });
-        return reply.code(401).send({ error: requireName ? '用户名或访问口令不正确' : '管理员访问口令不正确' });
+        return reply.code(401).send({ error: rawUsername ? '用户名或访问口令不正确' : '管理员访问口令不正确' });
       }
 
       releaseAccountAttempt();
       releaseLoginAttempt();
       releaseIpAttempt();
-      const { token: adminToken } = signAdminSessionToken(sessionFingerprint, adminSecret);
-      revokePriorSessionsAndUnlocks(req, reply, cOpts.secure, [USER_COOKIE_NAME], { fingerprint: sessionFingerprint });
-      setSessionCookie(reply, ADMIN_COOKIE_NAME, adminToken, cOpts, adminSecret);
+      const issued = signAdminSessionToken(sessionFingerprint, adminSecret);
       const ownerUser = adminSummary(db);
-      recordActiveSession(db, req, cfg, adminToken, ownerUser);
+      revokePriorSessionsAndUnlocks(req, reply, cOpts.secure, [USER_COOKIE_NAME], {
+        fingerprint: sessionFingerprint, replacement: { ...issued, user: ownerUser },
+      });
+      setSessionCookie(reply, ADMIN_COOKIE_NAME, issued.token, cOpts, adminSecret);
       recordAuditLog(db, {
         actorUserId: null,
         actorUsername: ownerUser.username,
@@ -341,9 +353,8 @@ export function registerAuthRoutes(
     const claims = user ? { uid: previous.uid, h: previous.h, e: previous.e } : { r: 'admin', fp: previous.fp };
     const next = signSignedToken(prefix, { ...claims, renewed: true }, adminSecret);
     const options = cookieOptions(req, cfg);
-    revokePriorSessionsAndUnlocks(req, reply, options.secure, []);
+    revokePriorSessionsAndUnlocks(req, reply, options.secure, [], { replacement: { ...next, user: status.currentUser } });
     setSessionCookie(reply, user ? USER_COOKIE_NAME : ADMIN_COOKIE_NAME, next.token, options, adminSecret);
-    recordActiveSession(db, req, cfg, next.token, status.currentUser);
     reply.header('Cache-Control', 'no-store');
     return { ok: true, status: clientStatus(status) };
   });
@@ -532,39 +543,50 @@ export function registerAuthRoutes(
         return reply.code(409).send({ error: '管理员权限或口令已变化，请重试' });
       }
 
-      // Commit the epoch, loopback policy and credential together. A failed
-      // revocation must not leave an otherwise unchanged account half-updated.
+      const oldFingerprint = computePasscodeFingerprint(cfg, storedHash, adminSecret) ??
+        localOwnerFingerprint(cfg, db, adminSecret);
+      const nextFingerprint = curStatus.currentUser.id === null && (newHash || (body.requireOnLoopback && newHash === undefined))
+        ? computePasscodeFingerprint(cfg, newHash ?? storedHash, adminSecret) : null;
+      const replacement = nextFingerprint ? signAdminSessionToken(nextFingerprint, adminSecret) : null;
+
+      // Rotate the policy, credential and session together. Even when the
+      // fingerprint is unchanged, a replaced cookie must no longer be usable.
       withTransaction(db, () => {
         if (body.requireOnLoopback !== undefined) {
           setSetting(db, 'admin_require_on_loopback', body.requireOnLoopback ? '1' : '0');
         }
-        if (newHash === undefined) return;
-        setSetting(db, SETUP_PENDING, null);
-        setSetting(db, 'local_owner_session_epoch', crypto.randomUUID());
-        if (newHash === null) {
+        if (newHash !== undefined || replacement) {
           const token = req.cookies?.[ADMIN_COOKIE_NAME];
-          const fp = computePasscodeFingerprint(cfg, storedHash, adminSecret);
-          revokeSessionToken(db, token, verifyAdminSessionToken(token, fp, db, adminSecret).exp);
-          setSetting(db, 'admin_require_on_loopback', '0');
+          revokeSessionToken(db, token, verifyAdminSessionToken(token, oldFingerprint, db, adminSecret).exp);
         }
-        setSetting(db, 'admin_passcode_hash', newHash);
+        if (newHash !== undefined) {
+          setSetting(db, SETUP_PENDING, null);
+          setSetting(db, 'local_owner_session_epoch', crypto.randomUUID());
+          if (newHash === null) setSetting(db, 'admin_require_on_loopback', '0');
+          setSetting(db, 'admin_passcode_hash', newHash);
+          db.prepare('DELETE FROM user_sessions WHERE user_id IS NULL').run();
+        }
+        if (replacement) recordActiveSession(db, req, cfg, replacement.token, adminSummary(db), replacement.exp);
+      });
+      recordAuditLog(db, {
+        actorUserId: curStatus.currentUser.id,
+        actorUsername: curStatus.currentUser.username,
+        actorRole: curStatus.currentUser.role,
+        action: 'auth.passcode',
+        ip: extractClientIp(req, cfg),
+        detail: { changed: newHash !== undefined, cleared: newHash === null, requireOnLoopback: body.requireOnLoopback },
       });
 
       const cOpts = cookieOptions(req, cfg);
       const clearedAdminCookie = newHash === null;
-      let issuedAdminCookie = false;
       if (clearedAdminCookie) {
         reply.clearCookie(ADMIN_COOKIE_NAME, { path: '/', secure: cOpts.secure });
-      } else if (curStatus.currentUser.id === null && (newHash || (body.requireOnLoopback && storedHash))) {
-        const fp = computePasscodeFingerprint(cfg, newHash ?? storedHash, adminSecret);
-        if (fp) {
-          setSessionCookie(reply, ADMIN_COOKIE_NAME, signAdminSessionToken(fp, adminSecret).token, cOpts, adminSecret);
-          issuedAdminCookie = true;
-        }
+      } else if (replacement) {
+        setSessionCookie(reply, ADMIN_COOKIE_NAME, replacement.token, cOpts, adminSecret);
       }
 
       const updatedStatus = evaluateAdminAuth(req, cfg, db, adminSecret);
-      if (issuedAdminCookie) {
+      if (replacement) {
         return { ok: true, status: clientStatus({ ...updatedStatus, authenticated: true, currentUser: curStatus.currentUser ?? adminSummary(db) }) };
       }
       if (clearedAdminCookie && !updatedStatus.isLoopback && !updatedStatus.currentUser) {

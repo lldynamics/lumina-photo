@@ -4,7 +4,8 @@ import { buildScopedMediaFilter } from '../db/queries.js';
 import { randomUUID } from 'node:crypto';
 import { catalogSummaryCache } from '../db/catalogRevisions.js';
 import { withTransaction } from '../db/connection.js';
-import { SlidingWindowRateLimiter } from '../services/cryptoAuth.js';
+import { extractClientIp, rateLimitAddress, SlidingWindowRateLimiter } from '../services/cryptoAuth.js';
+import type { AppConfig } from '../config.js';
 import { adminSummary, getAllowedLibraryIds, getRequestAuth } from './auth.js';
 import { registerFamilyPicks } from './familyPicks.js';
 import { editPages, editSelectionChanged } from './mediaEdits.js';
@@ -12,9 +13,11 @@ import { parsePositiveIdArray } from './routeUtils.js';
 
 // Family membership grants access to the collection only. Library and folder
 // permissions still apply to each photo, including after membership changes.
-export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync) {
+export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync, cfg: Pick<AppConfig, 'trustProxy' | 'proxyIpHeader' | 'trustedProxyIps'> = { trustProxy: false }) {
   const creationLimit = new SlidingWindowRateLimiter(30, 60_000);
   const commentLimit = new SlidingWindowRateLimiter(120, 60_000);
+  const memberLimit = new SlidingWindowRateLimiter(30, 5 * 60_000);
+  const memberIpLimit = new SlidingWindowRateLimiter(90, 5 * 60_000);
   const account = (req: FastifyRequest) => {
     const auth = getRequestAuth(req);
     const user = auth?.currentUser;
@@ -187,13 +190,16 @@ export function registerFamilyAlbums(app: FastifyInstance, db: DatabaseSync) {
     const {username, role} = req.body ?? {};
     if (typeof username !== 'string' || (role !== 'read' && role !== 'add' && role !== 'remove'))
       return reply.code(400).send({error:'请指定成员和权限'});
+    const ip = rateLimitAddress(extractClientIp(req, cfg));
+    if (!memberIpLimit.reserve(ip) || !memberLimit.reserve(String(user.id)))
+      return reply.code(429).send({error:'成员操作过于频繁，请稍后重试'});
     const targetName = username.trim();
     const target = targetName.toLowerCase() === adminSummary(db).username.toLowerCase()
       ? { id: 0, role: 'admin', is_active: 1 }
       : db.prepare('SELECT id, role, is_active FROM users WHERE username=? COLLATE NOCASE').get(targetName);
-    if (!target || target.id === user.id || (!target.is_active && role !== 'remove'))
-      return reply.code(404).send({error:'请选择其他有效成员'});
-    if (role === 'add' && target.role === 'viewer') return reply.code(403).send({error:'该账号只读'});
+    if (role === 'remove' && (!target || target.id === user.id)) return {ok:true};
+    if (!target || target.id === user.id || (!target.is_active && role !== 'remove') ||
+        (role === 'add' && target.role === 'viewer')) return reply.code(403).send({error:'无法授予该成员所选权限'});
     if (target.id === 0) {
       if (role === 'remove') db.prepare('DELETE FROM family_admin_roles WHERE album=?').run(album);
       else db.prepare(`INSERT INTO family_admin_roles(album,role) VALUES(?,?)

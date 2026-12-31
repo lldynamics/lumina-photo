@@ -28,9 +28,30 @@ test('batch date and purge requests submit the exact checks returned by each pre
   await api.purgeMedia({ mediaIds: 'all_trashed', confirm: true, planId: purge.planId });
   assert.deepEqual(calls, [
     ['/api/media/batch-date/preview', { mediaIds }],
-    ['/api/media/batch-date', { mediaIds, mode: 'offset', offsetMinutes: 60, expectedEditPages, requireAll: true }],
+    ['/api/media/batch-date', { mediaIds, mode: 'offset', offsetMinutes: 60, expectedEditPages, requireAll: true,
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }],
     ['/api/media/purge/preview', { mediaIds: 'all_trashed' }],
     ['/api/media/purge', { mediaIds: 'all_trashed', confirm: true, planId: 'receipt' }],
+  ]);
+});
+
+test('only capture date edits include the browser time zone', async t => {
+  const calls: unknown[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    calls.push(JSON.parse(String(init.body)));
+    return Response.json({ok:true});
+  });
+  const takenAt = '2025-12-31T16:01:00.000Z';
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const base = { mediaIds:[1], expectedEditPages:['b'.repeat(64)] };
+  await api.updateMedia(1, {takenAt});
+  await api.updateMedia(1, {rating:5});
+  await api.batchDate({...base,mode:'set',takenAt});
+  await api.batchDate({...base,mode:'keep',locationName:'杭州'});
+  assert.deepEqual(calls, [
+    {takenAt,timeZone}, {rating:5},
+    {...base,mode:'set',takenAt,timeZone,requireAll:true},
+    {...base,mode:'keep',locationName:'杭州',requireAll:true},
   ]);
 });
 

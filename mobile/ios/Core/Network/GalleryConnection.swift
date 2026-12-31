@@ -22,6 +22,7 @@ struct NASAccount: Codable, Equatable, Sendable {
 struct NASAccess: Decodable, Sendable {
     let authenticated: Bool
     let currentUser: NASAccount?
+    var trustedGalleryOrigins: [String]?
 }
 
 struct NASProfiles: Codable, Sendable {
@@ -55,7 +56,7 @@ struct NASProfiles: Codable, Sendable {
 
     private mutating func replace(_ old: GallerySession, confirmed: NASAccount, fresh: GallerySession,
                                   now: Date) throws -> GallerySession {
-        guard let index = sessions.firstIndex(of: old), fresh.expires > now,
+        guard let index = sessions.firstIndex(where: { $0.matchesStoredVersion(old) }), fresh.expires > now,
               !fresh.cookie.isEmpty, !fresh.proof.isEmpty else { throw GalleryError.expired }
         guard old.origin == fresh.origin, old.username == confirmed.username, old.role == confirmed.role,
               old.account?.corresponds(to: confirmed) != false,
@@ -71,15 +72,9 @@ struct NASProfiles: Codable, Sendable {
     }
 
     @discardableResult
-    mutating func updateAlternateOrigin(_ alternate: URL?, for scope: UUID) throws -> GallerySession {
+    mutating func updateAlternateOrigin(_ alternate: URL?, for scope: UUID, approvedBy primary: NASAccess?) throws -> GallerySession {
         guard let index = sessions.firstIndex(where: { $0.scope == scope }) else { throw GalleryError.expired }
-        let validated: URL?
-        if let alternate {
-            validated = try GallerySession.origin(alternate.absoluteString)
-        } else {
-            validated = nil
-        }
-        let updated = sessions[index].withAlternateOrigin(validated)
+        let updated = try sessions[index].withAlternateOrigin(alternate, approvedBy: primary)
         sessions[index] = updated
         return updated
     }

@@ -76,7 +76,7 @@ export default function TransferHistoryPanel({
   useEffect(() => {
     const controller = new AbortController();
     const query = new URLSearchParams({ source, device, user: isAdmin ? user.trim() : '' });
-    if (filterMode === 'errors') query.set('status', 'failed');
+    if (filterMode === 'errors') query.set('status', 'errors');
     else if (filterMode === 'cancelled') query.set('status', 'cancelled');
     else if (filterMode === 'verified') query.set('backup', 'verified');
     else if (filterMode === 'unverified') query.set('backup', 'unverified');

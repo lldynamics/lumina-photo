@@ -3,11 +3,12 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import type { TimelineInlineMutation } from '../components/VirtualTimeline';
 import { api, buildFilterQuery } from '../lib/api';
 import { createBatchLock, directAlbumRemoval } from '../lib/batchActions';
+import { checkedTrash, undoCheckedTrash, type CheckedResult } from '../lib/checkedTrash';
 import { batchCatalogChange } from '../lib/catalogRefresh';
 import { flattenFolderTrees } from '../lib/folderTree';
 import { formatTrashRestoreResult } from '../lib/format';
 import { completeSelectionRange, recordRecentFolderKey, type SelectionOrderLoader } from '../lib/mobileOrganize';
-import type { BatchActionResult, BatchActionType, DuplicateReview, MediaItem } from '../lib/types';
+import type { BatchActionType, DuplicateReview, MediaItem } from '../lib/types';
 import { useCatalog } from './CatalogContext';
 import { createAppContext } from './createAppContext';
 import { useNavigation } from './NavigationContext';
@@ -39,8 +40,8 @@ function useSelectionActionsController(deps: {
   setBatchBusy: React.Dispatch<React.SetStateAction<boolean>>;
   setInlineMutation: React.Dispatch<React.SetStateAction<TimelineInlineMutation | null>>;
 }) {
-  const ask = useConfirm();
   const catalog = useCatalog();
+  const ask = useConfirm(catalog.isCurrent);
   const nav = useNavigation();
   const latestRef = useRef({ catalog, nav });
   latestRef.current = { catalog, nav };
@@ -52,7 +53,7 @@ function useSelectionActionsController(deps: {
     return () => { mounted.current = false; };
   }, []);
   const filterKey = buildFilterQuery(nav.baseFilter);
-  useLayoutEffect(() => () => rangeRequest.current?.abort(), [filterKey, nav.section]);
+  useLayoutEffect(() => () => rangeRequest.current?.abort(), [filterKey, nav.section, catalog.privacyRefreshNonce]);
 
   return useMemo(() => {
     const withBatchLock = createBatchLock(deps.batchBusyRef, deps.setBatchBusy);
@@ -63,35 +64,38 @@ function useSelectionActionsController(deps: {
       deps.setMobileSelectMode(false);
     };
 
-    const showTrashRestoreResult = (result: BatchActionResult, selection = deps.selectedIdsRef.current) => {
-      if (result.restoreIssues?.length) {
+    const restoreMessage = (result: CheckedResult) =>
+      [formatTrashRestoreResult(result), result.warning].filter(Boolean).join('，');
+
+    const showTrashRestoreResult = (result: CheckedResult, selection = deps.selectedIdsRef.current) => {
+      if (result.restoreIssues?.length || result.warning) {
         const restored = new Set(result.restoredIds);
         deps.setSelectedIds(cur => cur === selection ? new Set([...cur].filter(id => !restored.has(id))) : cur);
       } else {
         clearIfUnchanged(selection);
       }
-      latestRef.current.catalog.showToast(formatTrashRestoreResult(result));
+      latestRef.current.catalog.showToast(restoreMessage(result));
     };
 
-    const showTrashUndo = (result: BatchActionResult, message: string, onRestored?: (ids: number[]) => void) => {
+    const showTrashUndo = (result: CheckedResult, message: string, onRestored?: (ids: number[]) => void) => {
       if (!mounted.current) return;
       const { catalog: cat, nav: atTrash } = latestRef.current;
-      const receipt = result.trashUndo;
-      if (!receipt?.mediaIds.length) {
+      const receipts = result.receipts ?? (result.trashUndo ? [result.trashUndo] : []);
+      if (!receipts.length) {
         cat.showToast(result.affected ? message : '没有新的项目移入回收站');
         return;
       }
-      if (atTrash.section === 'semantic') atTrash.removeSemanticMedia(receipt.mediaIds);
+      if (atTrash.section === 'semantic') atTrash.removeSemanticMedia(receipts.flatMap(r => r.mediaIds));
       let requested = false;
-      cat.showToast(message, {
+      cat.showToast([message, result.warning].filter(Boolean).join('，'), {
         action: { label: '撤销', shortcut: 'trashUndo', onClick: () => {
-          if (requested || !mounted.current) return;
+          if (requested || !mounted.current || !cat.isCurrent()) return;
           requested = true;
           void withBatchLock(async () => {
-            if (!mounted.current) return;
+            if (!mounted.current || !cat.isCurrent()) return;
             try {
-              const restored = await api.undoTrash(receipt);
-              if (!mounted.current) return;
+              const restored = await undoCheckedTrash(receipts, () => mounted.current && cat.isCurrent());
+              if (!mounted.current || !cat.isCurrent()) return;
               if (restored.restoredIds?.length) onRestored?.(restored.restoredIds);
               cat.setStats(restored.stats);
               cat.refreshCatalog('all', { updated: ['stats'] });
@@ -101,7 +105,7 @@ function useSelectionActionsController(deps: {
                 void current.runSemanticSearch(current.semanticSourceItem
                   ? { source: current.semanticSourceItem } : { query: current.semanticQuery });
               }
-              cat.showToast(formatTrashRestoreResult(restored));
+              cat.showToast(restoreMessage(restored));
             } catch (err) { if (mounted.current) cat.showToast((err as Error).message || '撤销失败'); }
           }, true);
         } },
@@ -121,15 +125,24 @@ function useSelectionActionsController(deps: {
             if (!extra?.albumId) throw new Error('请选择要移除项目的精选集');
             const { buckets } = await api.getTimelineSelection({ albumId: extra.albumId, includeSubAlbums: false });
             const plan = directAlbumRemoval(ids, buckets);
-            const isCurrent = () => mounted.current && cat.authScope === latestRef.current.catalog.authScope &&
+            const isCurrent = () => mounted.current && cat.isCurrent() &&
               selection === deps.selectedIdsRef.current;
             if (!isCurrent() || !await ask(plan.message, '确认移除') || !isCurrent()) return;
             request = plan.request;
           }
-          const res = await api.batchMedia({ ...request, action, ...extra });
+          const res: CheckedResult = action === 'trash' || action === 'restore'
+            ? await checkedTrash({
+                action, ids, filter: latestRef.current.nav.baseFilter, shown: new Map(deps.loadedItemMapRef.current),
+                current: () => mounted.current && cat.isCurrent() && selection === deps.selectedIdsRef.current,
+              })
+            : await api.batchMedia({ ...request, action, ...extra });
+          if (!mounted.current || !cat.isCurrent()) return;
           cat.setStats(res.stats);
           if (action === 'restore') showTrashRestoreResult(res, selection);
-          else clearIfUnchanged(selection);
+          else if (res.warning) {
+            const moved = new Set(res.receipts?.flatMap(r => r.mediaIds));
+            deps.setSelectedIds(cur => cur === selection ? new Set([...cur].filter(id => !moved.has(id))) : cur);
+          } else clearIfUnchanged(selection);
           cat.refreshCatalog(batchCatalogChange(action), { updated: ['stats'] });
           const msg = BATCH_TOAST[action]?.(ids.length, res.affected, extra);
           if (msg) {
@@ -150,6 +163,7 @@ function useSelectionActionsController(deps: {
       const { catalog: cat } = latestRef.current;
       try {
         const res = await api.moveMediaToFolder(mediaIds, targetLibraryId, targetFolderPath, mode);
+        if (!mounted.current || !cat.isCurrent()) return;
         cat.setFolderTrees(res.libraries);
         cat.setStats(res.stats);
         cat.refreshCatalog('all', { updated: ['folders', 'stats'] });
@@ -254,7 +268,7 @@ function useSelectionActionsController(deps: {
         rangeRequest.current = request;
         try {
           const range = await completeSelectionRange(deps.orderedIdsRef.current,selection,request.signal,orderLoader.current);
-          if (request.signal.aborted || selection !== deps.selectedIdsRef.current) return;
+          if (!cat.isCurrent() || request.signal.aborted || selection !== deps.selectedIdsRef.current) return;
           if (!range.length) { cat.showToast('请先选择区间首尾至少 2 张照片'); return; }
           const next = new Set(range);
           deps.setSelectedIds(current => current === selection ? next : current);
@@ -264,7 +278,12 @@ function useSelectionActionsController(deps: {
         } finally { if (rangeRequest.current === request) rangeRequest.current = null; }
       }),
       handleLoadedItemsChange: (items: MediaItem[]) => {
-        deps.loadedItemMapRef.current = new Map(items.map((it) => [it.id, it]));
+        const next = new Map(items.map((it) => [it.id, it]));
+        // Keep the displayed version of selected items after page eviction.
+        for (const [id, item] of deps.loadedItemMapRef.current) {
+          if (!next.has(id) && deps.selectedIdsRef.current.has(id)) next.set(id, item);
+        }
+        deps.loadedItemMapRef.current = next;
       },
       showTrashRestoreResult,
       showTrashUndo,
@@ -281,6 +300,7 @@ function useSelectionActionsController(deps: {
             const selection = deps.selectedIdsRef.current;
             if (!selection.size) return;
             const created = await api.createFolderAlbum(libId, parentPath, newName);
+            if (!mounted.current || !cat.isCurrent()) return;
             cat.setFolderTrees(created.libraries);
             await moveMediaToFolderInner([...selection], created.libraryId, created.folderPath, mode, false, selection);
           } catch (err) { cat.showToast((err as Error).message || '新建并移动失败'); }
@@ -304,9 +324,9 @@ function useSelectionActionsController(deps: {
           const message = count > 0
             ? `将「${folderPath}」及子目录中的 ${count} 项移入回收站？可从回收站恢复。若有其他文件，磁盘上的目录将保留。`
             : `删除空目录「${folderPath}」？若有其他文件，目录将保留。`;
-          if (!mounted.current || !await ask(message) || !mounted.current) return;
+          if (!mounted.current || !cat.isCurrent() || !await ask(message) || !mounted.current || !cat.isCurrent()) return;
           const res = await api.deleteFolderAlbum(libraryId, folderPath, count > 0 ? 'trash_contents' : 'empty_only', planId);
-          if (!mounted.current) return;
+          if (!mounted.current || !cat.isCurrent()) return;
           if (res.trashedMediaCount !== count || typeof res.removedDir !== 'boolean') {
             throw new Error('无法确认删除结果，请刷新图库并检查回收站');
           }
@@ -329,7 +349,7 @@ function useSelectionActionsController(deps: {
         const selection = deps.selectedIdsRef.current;
         if (!selection.size || !cat.canEdit || !name.trim()) return false;
         const res = await api.createAlbumFromSelection(name.trim(), Array.from(selection));
-        if (!mounted.current) return false;
+        if (!mounted.current || !cat.isCurrent()) return false;
         cat.setAlbums(res.albums);
         cat.refreshCatalog('albums', { updated: ['albums'] });
         if (res.addedCount !== selection.size) {
@@ -344,17 +364,23 @@ function useSelectionActionsController(deps: {
           const { catalog: cat } = latestRef.current;
           try {
             const selection = deps.selectedIdsRef.current;
-            cat.setAlbums((await api.addAlbumMedia(albumId, mediaIds)).albums);
+            const { albums } = await api.addAlbumMedia(albumId, mediaIds);
+            if (!mounted.current || !cat.isCurrent()) return;
+            cat.setAlbums(albums);
             clearIfUnchanged(selection);
             cat.refreshCatalog('albums', { updated: ['albums'] });
             cat.showToast(`已将 ${mediaIds.length} 项加入精选集`);
           } catch (err) { cat.showToast((err as Error).message); }
         });
       },
-      trashMediaIds: async (ids: number[], toastMessage: string, groups?: DuplicateReview[]) => {
+      trashMediaIds: async (ids: number[], toastMessage: string, shown: MediaItem[], groups?: DuplicateReview[]) => {
         const { catalog: cat } = latestRef.current;
         try {
-          const res = groups ? await api.trashDuplicates(ids,groups) : await api.batchMedia({ mediaIds: ids, action: 'trash' });
+          const res = groups ? await api.trashDuplicates(ids,groups) : await checkedTrash({
+            action: 'trash', ids, shown: new Map(shown.map(item => [item.id, item])), filter: {},
+            current: () => mounted.current && cat.isCurrent(),
+          });
+          if (!mounted.current || !cat.isCurrent()) return;
           cat.setStats(res.stats);
           cat.refreshCatalog('all', { updated: ['stats'] });
           showTrashUndo(res,res.affected === ids.length ? toastMessage : `已将 ${res.affected} 项移入回收站`);
@@ -365,7 +391,14 @@ function useSelectionActionsController(deps: {
           const { catalog: cat } = latestRef.current;
           try {
             const selection = deps.selectedIdsRef.current;
-            const res = await api.batchMedia({ mediaIds: 'all_trashed', action: 'restore' });
+            const filter = { trashedOnly: true };
+            const { buckets, selectionRevision } = await api.getPickSelection(filter);
+            const res = await checkedTrash({
+              action: 'restore', ids: buckets.flatMap(b => b.ids), filter, selectionRevision,
+              shown: new Map(deps.loadedItemMapRef.current),
+              current: () => mounted.current && cat.isCurrent() && selection === deps.selectedIdsRef.current,
+            });
+            if (!mounted.current || !cat.isCurrent()) return;
             cat.setStats(res.stats);
             cat.refreshCatalog('all', { updated: ['stats'] });
             showTrashRestoreResult(res, selection);

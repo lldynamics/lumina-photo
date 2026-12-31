@@ -21,10 +21,12 @@ enum UIBackgroundTaskIdentifier: Equatable { case invalid, grant(Int) }
     enum State { case active, background }
     var applicationState = State.active
     var grants = 0
+    var expireImmediately = false
     var active = [Int: () -> Void]()
     func beginBackgroundTask(withName: String, expirationHandler: @escaping () -> Void) -> UIBackgroundTaskIdentifier {
         grants += 1
         active[grants] = expirationHandler
+        if expireImmediately { expirationHandler() }
         return .grant(grants)
     }
     func endBackgroundTask(_ id: UIBackgroundTaskIdentifier) {
@@ -94,6 +96,7 @@ struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
     var queueGeneration=UUID(), checkingStatus=false
     var activeTask:Task<Void,Never>?
     var workers=[String:Task<Void,Never>]()
+    var activeBatchIDs = Set<String>()
     var queue = IndexedUploadQueue()
     var receiptCounts = ReceiptCounts()
     var history=[TransferHistory]()
@@ -140,6 +143,7 @@ struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
         precondition(item.scope == scope.key && status.targetId == "A")
         precondition(client.boundScope == scope.key && hub.client.boundScope == scope.key)
         workerTargets.append(item.id)
+        if mode == "discardWaiting", item.id == "one" { discard("two") }
         if mode == "reconnect" && workerTargets.count == 1 {
             PHAsset.visible["two"]?.albums = []
             networkGeneration += 1
@@ -185,6 +189,7 @@ struct VerificationHub: Sendable {let client:NASClient; let enabled:Bool}
     var retryAttempt=0
     var waitingForIdle = false
     var automaticActivity: ChunkUploadActivity?
+    var automaticJob: Task<Bool, Never>?
     var deferred: Task<Void,Never>?
     var networkBlock: String?
     func conditionsChanged(){}
@@ -467,6 +472,7 @@ struct TransferFixtures {
         let endpoint = CredentialStore.loadEndpoint()
         let scope = TransferScope(endpoint: endpoint, serverId: "S", targetId: "A").key
         let plan = BackupPlanSettings(identity: "test-plan", endpoint: endpoint, scope: scope, allLibrary: true)
+        try await cancellationAndProgress(plan)
         try await manualBinding(plan)
         try await resumedAlbum(plan)
         try await interruptedDispatch(plan)
@@ -549,6 +555,70 @@ struct TransferFixtures {
 }
 
 extension TransferFixtures {
+    @MainActor static func cancellationAndProgress(_ plan: BackupPlanSettings) async throws {
+        let app = UIApplication.shared
+        app.applicationState = .background
+        var expired = 0
+        var activity: ChunkUploadActivity?
+        activity = ChunkUploadActivity(name: "manual", allowBackground: true) {
+            precondition(app.active.isEmpty)
+            expired += 1
+            activity = nil
+        }
+        precondition(activity != nil && app.active.count == 1)
+        app.active.values.first?()
+        precondition(activity == nil && expired == 1 && app.active.isEmpty)
+        app.expireImmediately = true
+        let immediate = ChunkUploadActivity(name: "instant", allowBackground: true) { expired += 1 }
+        immediate.end()
+        precondition(expired == 2 && app.active.isEmpty)
+        app.expireImmediately = false
+        app.applicationState = .active
+
+        let auto = TransferAutomation()
+        auto.rules.automatic = plan
+        PHAsset.visible = ["photo": PHAsset(localIdentifier: "photo")]
+        NASClient.answers = ["A", "A"]
+        NASClient.duringProbe = { app.active.values.first?() }
+        auto.enqueueAutomatic(delay: 0)
+        await auto.deferred?.value
+        NASClient.duringProbe = nil
+        precondition(app.active.isEmpty && auto.work.workerTargets.isEmpty && auto.work.queue.isEmpty)
+        precondition(!auto.autoRunning && auto.automaticJob == nil)
+
+        let work = UploadModel()
+        work.mode = "discardWaiting"
+        work.transferRules.receiverScopes[plan.endpoint] = plan.scope
+        let client = try NASClient(endpoint: plan.endpoint, token: CredentialStore.loadToken())
+        let selected = ["one", "two"].map { AssetUploadTarget(id: $0, albumName: nil) }
+        NASClient.answers = ["A"]
+        await work.run(targets: selected, client: client)
+        precondition(work.workerTargets == ["one"] && work.queue.isEmpty)
+        precondition(work.progressDone == 1 && work.progressTotal == 1 && work.history.first?.completed == true)
+        precondition(work.activeBatchIDs.isEmpty)
+
+        let store = work.store
+        let row = QueueEntry(target: selected[0], label: "untouched")
+        try store.saveQueue([row], endpoint: plan.endpoint)
+        let (started, markStarted) = AsyncStream<Void>.makeStream()
+        let proceed = DispatchSemaphore(value: 0)
+        let attempt = Task {
+            try await TransferPreparation.perform {
+                markStarted.yield()
+                precondition(proceed.wait(timeout: .now() + 5) == .success)
+                try store.saveQueue([], endpoint: plan.endpoint)
+            }
+        }
+        for await _ in started { break }
+        attempt.cancel()
+        proceed.signal()
+        do { try await attempt.value; preconditionFailure("cancelled enqueue was committed") }
+        catch is CancellationError {}
+        let saved = try store.loadQueue(endpoint: plan.endpoint)
+        precondition(saved.map(\.id) == ["one"])
+        print("Background expiry, mid-run discard and cancelled queue replacement passed")
+    }
+
     // loadQueue deliberately converts active to waiting on restart. Inspect
     // the saved state before that recovery step can hide a stranded worker.
     static func persistedWaitingCount(_ url: URL) -> Int {

@@ -1,3 +1,4 @@
+import { useSessionProofVersion } from '../hooks/useSessionProofVersion';
 import React from 'react';
 import { Check, Cpu, Play, Sparkles, Video as VideoIcon, X } from 'lucide-react';
 import { formatDuration, mediaThumbSmUrl } from '../lib/format';
@@ -26,6 +27,7 @@ export const SemanticSearchView: React.FC<{
   query, similarSourceItem, result, loading, error, aiStatus, selectedIds, selectionModeOverride = false,
   onToggleSelect, onQuickQuery, onOpenLightbox, onContextMenuTile, onOpenAiModal, onClear,
 }) => {
+  useSessionProofVersion();
   const clipTask = aiStatus?.tasks.clip;
   const items = result?.items ?? [];
   const flatMedia = items.map((x) => x.media);

@@ -3,6 +3,26 @@ import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { CURRENT_SCHEMA_VERSION, getSchemaVersion, initSchema } from '../src/db/schema.js';
 
+test('interrupted first enrollment rolls back schema, metadata and version together', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const exec = db.exec.bind(db);
+  const fail = t.mock.method(db, 'exec', (sql: string) => {
+    if (sql.includes("VALUES ('admin_setup_pending'")) throw new Error('simulated interruption');
+    return exec(sql);
+  });
+  assert.throws(() => initSchema(db), /simulated interruption/);
+  fail.mock.restore();
+  assert.equal(getSchemaVersion(db), 0);
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' LIMIT 1").get(), undefined);
+  initSchema(db);
+  assert.equal(db.prepare("SELECT value FROM app_settings WHERE key='admin_setup_pending'").get()?.value, '1');
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM smart_albums').get()?.n, 3);
+  db.exec("DELETE FROM app_settings WHERE key='admin_setup_pending'; PRAGMA user_version=3");
+  initSchema(db);
+  assert.equal(db.prepare("SELECT value FROM app_settings WHERE key='admin_setup_pending'").get(), undefined);
+});
+
 test('initSchema stamps PRAGMA user_version, takes zero-DDL fast path, upgrades v1->v2 and blocks future downgrades', (t) => {
   const db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys = ON');

@@ -10,6 +10,7 @@ struct PhotoStudio: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicType
+    @Environment(\.scenePhase) private var scenePhase
     let item: GalleryItem
     var original = false
     var batch: [GalleryItem] = []
@@ -17,6 +18,34 @@ struct PhotoStudio: View {
     @State private var showingVersions = false
     @State private var editingKey: String?
     @State private var editingScope: UUID?
+    @State private var editingAccess: GalleryEditorAccess?
+    @State private var replacement: RemotePhoto?
+    @State private var adjustmentBase: ReplicaEntry?
+    @State private var checkedPhotoEdits = false
+
+    // When a paired original changes on the NAS, the local PhotoKit asset is
+    // still the unmodified original. Do not reuse its image or adjustment key.
+    private var activeItem: GalleryItem {
+        replacement.map { GalleryItem(local: nil, remote: $0) } ?? item
+    }
+
+    private var actionAccess: GalleryAPI? {
+        editingAccess?.forNewAction(store.api, relockID: store.relockID)
+    }
+
+    private var loadEpoch: UUID? {
+        item.remote == nil || scenePhase == .background ? nil : store.api?.unlockEpoch
+    }
+
+    private func canSaveCopy(_ api: GalleryAPI?) -> Bool {
+        activeItem.remote == nil || (api?.unlockCookie == nil && api?.session.isLocked == false
+            && api?.matchesAccess(store.api) == true)
+    }
+
+    private var waitingForSync: Bool {
+        adjustmentBase != nil && store.sync.enabled && store.sync.running
+    }
+
     @State private var includeFrame = false
     @State private var confirmBatch = false
     @State private var edit = Adjustments()
@@ -140,21 +169,21 @@ struct PhotoStudio: View {
             if batch.isEmpty {
                 Menu {
                     Button("另存副本到系统相册", systemImage: "square.and.arrow.down") {
-                        Task { await saveCopyToPhotos() }
-                    }
-                    if let remote = item.remote, store.api != nil, !store.offline, store.api?.session.isReadOnly != true {
+                        Task { [api = actionAccess] in await saveCopyToPhotos(api: api) }
+                    }.disabled(!canSaveCopy(actionAccess))
+                    if let remote = activeItem.remote, !store.offline, actionAccess?.session.isReadOnly == false {
                         Divider()
                         Button("写入 NAS 裁剪/旋转（另存副本）", systemImage: "doc.on.doc") {
                             confirmServerAction = .transformCopy
-                        }.disabled(!hasServerTransform)
+                        }.disabled(!hasServerTransform || !checkedPhotoEdits)
                         if !remote.hasLivePhoto {
                             Button("写入 NAS 裁剪/旋转（替换原图）", systemImage: "externaldrive.badge.checkmark") {
                                 confirmServerAction = .transformReplace
-                            }.disabled(!hasServerTransform)
+                            }.disabled(!hasServerTransform || !checkedPhotoEdits)
                         }
                         Button("恢复 NAS 原图备份", systemImage: "arrow.uturn.backward") {
                             confirmServerAction = .revertOriginal
-                        }.disabled(hasOriginalBackup == false)
+                        }.disabled(hasOriginalBackup != true || !checkedPhotoEdits)
                         if remote.hasLivePhoto {
                             Button("拆分 NAS 实况为静态与视频", systemImage: "livephoto.slash") {
                                 confirmServerAction = .splitLive
@@ -230,19 +259,22 @@ struct PhotoStudio: View {
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button(batch.isEmpty ? "完成" : "套用") {
-                            if batch.isEmpty { save() } else { confirmBatch = true }
-                        }.disabled(output == nil || rendering || issue != nil || exportingCopy)
+                            if batch.isEmpty { Task { [api = actionAccess] in await save(api: api) } }
+                            else { confirmBatch = true }
+                        }.disabled(output == nil || rendering || issue != nil || exportingCopy || waitingForSync)
                             .accessibilityIdentifier("studio.commit")
                     }
                 }
             }
+            .disabled(exportingCopy)
+            .interactiveDismissDisabled(exportingCopy)
             .galleryToast($toast)
             .sensoryFeedback(.selection, trigger: history.past.count)
             .confirmationDialog(confirmServerAction?.title ?? "",
                                 isPresented: Binding(get: { confirmServerAction != nil }, set: { if !$0 { confirmServerAction = nil } }),
                                 titleVisibility: .visible, presenting: confirmServerAction) { action in
                 Button("确认执行", role: action == .transformReplace ? .destructive : nil) {
-                    Task { await runServerAction(action) }
+                    Task { [api = actionAccess] in await runServerAction(action, api: api) }
                 }
                 Button("取消", role: .cancel) {}
             } message: { action in Text(action.detail) }
@@ -256,62 +288,15 @@ struct PhotoStudio: View {
             }
             .confirmationDialog("将\(includeFrame ? "调色和构图" : "调色")套用到 \(batch.count) 张照片？",
                                 isPresented: $confirmBatch, titleVisibility: .visible) {
-                Button("确认套用") { save() }
+                Button("确认套用") { Task { [api = actionAccess] in await save(api: api) } }
             } message: { Text("这会替换对应的 Lumina 调整，原件会保留。完成后可撤销本次批量调整。") }
-            .task {
-                do {
-                    if !original {
-                        let key = Adjustments.key(item, store.visibleScope, includeHistory: true)
-                        editingScope = store.visibleScope
-                        editingKey = key
-                        edit = Adjustments.read(key)
-                        if let remote = item.remote, let api = store.api, !store.offline {
-                            let localWasDefault = edit == Adjustments()
-                            Task {
-                                struct BackupMeta: Decodable { let hasOriginalBackup: Bool? }
-                                if let meta: BackupMeta = try? await api.get("media/\(remote.id)") {
-                                    hasOriginalBackup = meta.hasOriginalBackup ?? false
-                                }
-                                // Pull on-demand synced adjustment from server when no local edit exists yet.
-                                if localWasDefault, batch.isEmpty {
-                                    struct SyncedAdjustResponse: Decodable {
-                                        struct Entry: Decodable { let payload: String? }
-                                        let entry: Entry?
-                                    }
-                                    if let synced: SyncedAdjustResponse = try? await api.get("mobile/adjust/\(remote.id)"),
-                                       let raw = synced.entry?.payload,
-                                       let data = raw.data(using: .utf8),
-                                       let remoteEdit = try? JSONDecoder().decode(Adjustments.self, from: data),
-                                       edit == Adjustments() {
-                                        edit = remoteEdit
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if original {
-                        output = try await PictureSource.read(item, store: store, original: true, progress: progress.report)
-                    } else {
-                        if let id = item.local?.id, let photo = await PhoneMedia.image(id: id, large: true, cover: false) {
-                            input = await photo.byPreparingThumbnail(ofSize: CGSize(width: 1600, height: 1600)) ?? photo
-                        } else {
-                            let photo = try await PictureSource.read(item, store: store, original: false)
-                            input = await photo.byPreparingThumbnail(ofSize: CGSize(width: 1600, height: 1600)) ?? photo
-                        }
-                        if let base = input {
-                            Task { await generateFilterPreviews(from: base) }
-                        }
-                        #if targetEnvironment(simulator)
-                            if let tab = ProcessInfo.processInfo.environment["LUMINA_PREVIEW_TAB"], ["editor", "wipe"].contains(tab) {
-                                comparing = tab == "wipe"
-                                edit.ratio = "方形"
-                                edit.filter = "黑白"
-                            }
-                        #endif
-                    }
-                } catch { issue = error.localizedDescription }
+            .task(id: loadEpoch) { [api = store.api, relockID = store.relockID] in
+                await loadInput(api: api, relockID: relockID)
             }
-            .task(id: UncroppedKey(edit: editWithoutCrop, ready: input != nil, cropping: category == 2)) {
+            .task(id: ServerSettingsKey(key: editingKey, epoch: loadEpoch)) { [api = actionAccess] in
+                await loadServerSettings(api: api)
+            }
+            .task(id: UncroppedKey(edit: editWithoutCrop, ready: input.map(ObjectIdentifier.init), cropping: category == 2)) {
                 guard let input, category == 2 else { return }
                 do {
                     try await Task.sleep(for: .milliseconds(25))
@@ -323,7 +308,7 @@ struct PhotoStudio: View {
                     issue = nil
                 } catch { if !Task.isCancelled { issue = error.localizedDescription } }
             }
-            .task(id: PreviewKey(edit: edit, ready: input != nil, comparing: comparing, active: category != 2 || comparing || output == nil)) {
+            .task(id: PreviewKey(edit: edit, ready: input.map(ObjectIdentifier.init), comparing: comparing, active: category != 2 || comparing || output == nil)) {
                 guard let input, category != 2 || comparing || output == nil else { return }
                 rendering = true
                 defer { if !Task.isCancelled { rendering = false } }
@@ -359,6 +344,59 @@ struct PhotoStudio: View {
         }.preferredColorScheme(.dark).tint(Color(red: 0.29, green: 0.85, blue: 0.8))
     }
 
+    private func loadInput(api: GalleryAPI?, relockID: UUID) async {
+        do {
+            guard input == nil, output == nil, !Task.isCancelled else { return }
+            let item = activeItem
+            if editingAccess == nil {
+                editingAccess = GalleryEditorAccess(api: api, relockID: relockID)
+            }
+            if item.remote != nil, scenePhase != .background, actionAccess == nil {
+                issue = GalleryError.expired.localizedDescription
+                return
+            }
+            func current() -> Bool {
+                !Task.isCancelled && (item.remote == nil ||
+                    (scenePhase != .background && api?.matchesAccess(actionAccess) == true))
+            }
+            guard current() else { return }
+            if !original && editingKey == nil {
+                let key = Adjustments.key(item, store.visibleScope, includeHistory: true)
+                editingScope = store.visibleScope
+                editingKey = key
+                edit = Adjustments.read(key)
+            }
+            issue = nil
+            if original {
+                let photo = try await PictureSource.read(item, store: store, original: true, progress: progress.report)
+                guard current() else { return }
+                output = photo
+            } else {
+                let photo: UIImage
+                if let id = item.local?.id, let local = await PhoneMedia.image(id: id, large: true, cover: false) {
+                    photo = local
+                } else {
+                    guard current() else { return }
+                    photo = try await PictureSource.read(item, store: store, original: false, preferHDR: replacement == nil)
+                }
+                let base = await photo.byPreparingThumbnail(ofSize: CGSize(width: 1600, height: 1600)) ?? photo
+                guard current() else { return }
+                input = base
+                Task { await generateFilterPreviews(from: base) }
+                #if targetEnvironment(simulator)
+                    if let tab = ProcessInfo.processInfo.environment["LUMINA_PREVIEW_TAB"], ["editor", "wipe"].contains(tab) {
+                        comparing = tab == "wipe"
+                        edit.ratio = "方形"
+                        edit.filter = "黑白"
+                    }
+                #endif
+            }
+        } catch {
+            guard !Task.isCancelled, item.remote == nil || api?.matchesAccess(store.api) == true else { return }
+            issue = error.localizedDescription
+        }
+    }
+
     private func generateFilterPreviews(from source: UIImage) async {
         guard let thumb = await source.byPreparingThumbnail(ofSize: CGSize(width: 144, height: 144)) else { return }
         let names = ["原色", "黑白", "鲜明", "怀旧", "冷调"]
@@ -371,17 +409,46 @@ struct PhotoStudio: View {
                 built[name] = img
             }
         }
-        if !Task.isCancelled { filterPreviews = built }
+        if !Task.isCancelled, input === source { filterPreviews = built }
     }
 
-    private func saveCopyToPhotos() async {
-        guard !exportingCopy else { return }
+    private func loadServerSettings(api: GalleryAPI?) async {
+        guard !Task.isCancelled, scenePhase != .background,
+              let key = editingKey, let remote = activeItem.remote, let api, !store.offline,
+              api.matchesAccess(store.api), !api.session.isLocked, replacement == nil else { return }
+        struct BackupMeta: Decodable { let hasOriginalBackup: Bool?; let checkedPhotoEdits: Bool? }
+        if let meta: BackupMeta = try? await api.get("media/\(remote.id)") {
+            guard !Task.isCancelled, api.matchesAccess(store.api), !api.session.isLocked, key == editingKey else { return }
+            hasOriginalBackup = meta.hasOriginalBackup ?? false
+            checkedPhotoEdits = meta.checkedPhotoEdits == true && remote.sourceVersion?.isEmpty == false
+        }
+        struct SyncedAdjustResponse: Decodable {
+            let photo: RemotePhoto
+            let entry: ReplicaEntry?
+        }
+        guard !Task.isCancelled, api.matchesAccess(store.api), !api.session.isLocked, key == editingKey,
+              batch.isEmpty, api.unlockCookie == nil, edit == Adjustments(),
+              let synced: SyncedAdjustResponse = try? await api.get("mobile/adjust/\(remote.id)"),
+              let entry = synced.entry, entry.kind == "adjust", entry.item == remote.id,
+              remote.sameMetadata(as: synced.photo), remote.sourceVersion == synced.photo.sourceVersion,
+              let value: Adjustments = try? entry.value(), editingKey == key, !Task.isCancelled, !exportingCopy,
+              api.matchesAccess(store.api), !api.session.isLocked, edit == Adjustments(), history.past.isEmpty,
+              Adjustments.read(key) == Adjustments() else { return }
+        adjustmentBase = entry
+        edit = value
+    }
+
+    private func saveCopyToPhotos(api: GalleryAPI?) async {
+        guard !exportingCopy, canSaveCopy(api), !Task.isCancelled else { return }
+        let item = activeItem
         exportingCopy = true
         defer { exportingCopy = false }
         do {
             let permission = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             guard permission == .authorized || permission == .limited else { throw TransferError.permission }
-            let fullSource = try await PictureSource.read(item, store: store, original: false)
+            guard canSaveCopy(api), !Task.isCancelled else { throw GalleryError.expired }
+            let fullSource = try await PictureSource.read(item, store: store, original: false, preferHDR: false)
+            guard canSaveCopy(api), !Task.isCancelled else { throw GalleryError.expired }
             let dir = try mediaDirectory()
             defer { try? FileManager.default.removeItem(at: dir) }
             let dest = dir.appending(path: "Lumina-Edit.jpg")
@@ -393,23 +460,30 @@ struct PhotoStudio: View {
                 }
                 return nil
             }()
+            guard canSaveCopy(api), !Task.isCancelled else { throw GalleryError.expired }
             try await PHPhotoLibrary.shared().performChanges {
                 let request = PHAssetCreationRequest.forAsset()
                 request.addResource(with: .photo, fileURL: dest, options: nil)
                 if let captureDate { request.creationDate = captureDate }
                 if let captureLocation { request.location = captureLocation }
             }
+            guard canSaveCopy(api), !Task.isCancelled else { return }
             store.scheduleRefresh(work: TransferAutomation.shared.work)
             toast = "已另存副本到系统相册"
         } catch {
-            issue = error.localizedDescription
+            toast = error.localizedDescription
         }
     }
 
-    private func runServerAction(_ action: ServerAction) async {
-        guard let remote = item.remote, let api = store.api, !store.offline else { return }
+    private func runServerAction(_ action: ServerAction, api: GalleryAPI?) async {
+        guard !Task.isCancelled, !exportingCopy, let remote = activeItem.remote, let api, !store.offline,
+              !api.session.isReadOnly, !api.session.isLocked, api.matchesAccess(store.api), input != nil,
+              action == .splitLive || checkedPhotoEdits else { return }
         exportingCopy = true
         defer { exportingCopy = false }
+        func current() -> Bool {
+            !Task.isCancelled && api.matchesAccess(store.api) && !api.session.isLocked
+        }
         do {
             switch action {
             case .transformCopy, .transformReplace:
@@ -428,62 +502,120 @@ struct PhotoStudio: View {
                     flipH: edit.flipH,
                     flipV: edit.flipV,
                     crop: crop,
-                    saveMode: action == .transformCopy ? "copy" : "replace"
+                    saveMode: action == .transformCopy ? "copy" : "replace",
+                    expectedSourceVersion: remote.sourceVersion
                 )
-                try await api.transformPhoto(remote.id, payload: payload)
+                let fresh = try await api.transformPhoto(remote.id, payload: payload)
+                guard current() else { return }
                 if action == .transformReplace {
-                    hasOriginalBackup = true
-                    edit.turn = 0; edit.flipH = false; edit.flipV = false
-                    edit.crop = 1; edit.cropHeight = nil; edit.ratio = "原比例"; edit.x = 0.5; edit.y = 0.5
-                    if let key = editingKey { try? edit.store(key) }
-                    store.editGeneration += 1
-                    ThumbnailMemoryCache.shared.clearAll()
+                    try await reloadOriginal(fresh, previous: remote, api: api, hasBackup: true)
+                } else {
+                    await store.refreshRemote()
                 }
-                await store.refreshRemote()
+                guard current() else { return }
                 toast = action == .transformCopy ? "已在 NAS 另存变换副本" : "已写入 NAS 并保留原图备份"
             case .revertOriginal:
-                try await api.revertOriginalPhoto(remote.id)
-                hasOriginalBackup = false
-                ThumbnailMemoryCache.shared.clearAll()
-                store.editGeneration += 1
-                await store.refreshRemote()
+                guard let version = remote.sourceVersion else { throw GalleryError.mismatch }
+                let fresh = try await api.revertOriginalPhoto(remote.id, expectedSourceVersion: version)
+                try await reloadOriginal(fresh, previous: remote, api: api, hasBackup: false)
+                guard current() else { return }
                 toast = "已恢复 NAS 原图备份"
             case .splitLive:
                 try await api.splitLivePhoto(remote.id)
+                guard current() else { return }
                 await store.refreshRemote()
-                toast = "已拆分 NAS 实况照片"
+                guard current() else { return }
+                dismiss()
             }
         } catch {
+            guard current() else { return }
             await store.handle(error, scope: api.session.scope)
+            guard current() else { return }
             issue = error.localizedDescription
         }
     }
 
-    private func save() {
+    private func reloadOriginal(_ fresh: RemotePhoto, previous: RemotePhoto, api: GalleryAPI, hasBackup: Bool) async throws {
+        guard !Task.isCancelled, api.matchesAccess(store.api), !api.session.isLocked else { throw GalleryError.expired }
+        input = nil
+        output = nil
+        aligned = nil
+        uncroppedOutput = nil
+        filterPreviews = [:]
+        history = AdjustmentHistory()
+        adjustmentBase = nil
+        hasOriginalBackup = hasBackup
+        ThumbnailMemoryCache.shared.clearAll()
+        guard fresh.id == previous.id, previous.libraryId == nil || fresh.libraryId == previous.libraryId,
+              fresh.sourceVersion?.isEmpty == false, fresh.mediaType == "photo", fresh.isMissing != true,
+              fresh.deletedAt == nil else { throw GalleryError.mismatch }
+        replacement = fresh
+        let updated = GalleryItem(local: nil, remote: fresh)
+        let key = Adjustments.key(updated, api.session.scope, includeHistory: true)
+        editingKey = key
+        // Only the operations sent to the server were baked into the bytes.
+        edit.turn = 0
+        edit.flipH = false
+        edit.flipV = false
+        edit.crop = 1
+        edit.cropHeight = nil
+        edit.ratio = AdjustmentCropRatio.original.legacyValue
+        edit.x = 0.5
+        edit.y = 0.5
+        try edit.store(key)
+        store.editGeneration += 1
+        store.sync.track([updated], access: api)
+        await store.refreshRemote()
+        guard !Task.isCancelled, api.matchesAccess(store.api), !api.session.isLocked else { throw GalleryError.expired }
+        let source = try await PictureSource.read(updated, store: store, original: false, preferHDR: false)
+        let scaled = await source.byPreparingThumbnail(ofSize: CGSize(width: 1600, height: 1600)) ?? source
+        guard !Task.isCancelled, api.matchesAccess(store.api), !api.session.isLocked else { throw GalleryError.expired }
+        input = scaled
+        await generateFilterPreviews(from: scaled)
+    }
+
+    private func save(api: GalleryAPI?) async {
+        guard !Task.isCancelled, !exportingCopy, !waitingForSync else { return }
+        exportingCopy = true
+        defer { exportingCopy = false }
+        let item = activeItem
         do {
-            guard let editingKey, editingKey == Adjustments.key(item, store.visibleScope),
+            if item.remote != nil || batch.contains(where: { $0.remote != nil }) {
+                guard let api, api.matchesAccess(store.api), !api.session.isLocked else { throw GalleryError.expired }
+            }
+            guard let editingKey, editingKey == Adjustments.key(item, store.visibleScope, includeHistory: true),
                   editingScope == store.visibleScope || (item.local != nil && batch.allSatisfy({ $0.local != nil }))
             else { throw GalleryError.expired }
-            if batch.isEmpty { try edit.store(editingKey) }
-            else {
+            if batch.isEmpty {
+                if let base = adjustmentBase, let api, store.sync.enabled {
+                    guard api.matchesAccess(store.api), api.unlockCookie == nil, !api.session.isLocked,
+                          try await store.sync.recordAdjustmentBase(base, scope: api.session.scope),
+                          !Task.isCancelled, api.matchesAccess(store.api), !api.session.isLocked else { throw GalleryError.mismatch }
+                }
+                try edit.store(editingKey)
+            } else {
                 let receipt = try BatchAdjustments.apply(edit, to: batch, scope: store.visibleScope, framing: includeFrame)
                 applied(receipt)
             }
-            store.sync.track(batch.isEmpty ? [item] : batch)
+            store.sync.track(batch.isEmpty ? [item] : batch, access: api)
             store.remember(batch.isEmpty ? [item] : batch, editing: true)
             store.editGeneration += 1
             dismiss()
-        } catch { issue = error.localizedDescription }
+        } catch { toast = error.localizedDescription }
+    }
+    private struct ServerSettingsKey: Equatable {
+        let key: String?
+        let epoch: UUID?
     }
     struct PreviewKey: Equatable {
         let edit: Adjustments
-        let ready: Bool
+        let ready: ObjectIdentifier?
         let comparing: Bool
         let active: Bool
     }
     struct UncroppedKey: Equatable {
         let edit: Adjustments
-        let ready: Bool
+        let ready: ObjectIdentifier?
         let cropping: Bool
     }
 }

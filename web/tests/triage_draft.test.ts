@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { changeMarks, newTriage, pickAdvance, pickCounts, pickKey, pickPending, pickUndo, pickVersion, resolvePicks, scopeLabel, validTriage } from '../src/lib/triageDraft.ts';
+import { PickDisk } from '../src/lib/triageDisk.ts';
+import { changeMarks, newTriage, pickAdvance, pickCounts, pickKey, pickPending, pickUndo, pickVersion, requireRemotePickVersions, resolvePicks, scopeLabel, validTriage } from '../src/lib/triageDraft.ts';
 import type { MediaItem } from '../src/lib/types.ts';
 
 const photo = (id:number, sourceVersion = 'a'.repeat(64)) => ({ id, sourceVersion, filename:'hidden.jpg',
@@ -8,6 +9,59 @@ const photo = (id:number, sourceVersion = 'a'.repeat(64)) => ({ id, sourceVersio
 const load = async (ids:number[]) => ids.map(id => photo(id)).reverse();
 
 describe('saved picking sessions', () => {
+  it('requires authoritative versions for remote actions without invalidating lazy pages', () => {
+    const draft = newTriage([1, 2, 3]);
+    draft.versions[1] = 'a'.repeat(64);
+    assert.doesNotThrow(() => requireRemotePickVersions(draft));
+    assert.throws(() => requireRemotePickVersions(draft, [2]), /NAS 原件版本/);
+    assert.throws(() => requireRemotePickVersions({...draft, marks:'k'}), /NAS 原件版本/);
+    assert.throws(() => requireRemotePickVersions({...draft, preferred:3}), /NAS 原件版本/);
+    draft.versions[2] = pickVersion(photo(2, ''));
+    assert.throws(() => requireRemotePickVersions(draft), /NAS 原件版本/);
+    assert.throws(() => requireRemotePickVersions(draft, [2]), /NAS 原件版本/);
+    assert.doesNotThrow(() => requireRemotePickVersions(draft, [1]));
+    assert.throws(() => requireRemotePickVersions(newTriage(new Array(100001))), /10 万/);
+  });
+  it('serializes reads behind rejected and pending saves without poisoning the next transaction', async t => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+    t.after(() => {
+      if (original) Object.defineProperty(globalThis, 'indexedDB', original);
+      else Reflect.deleteProperty(globalThis, 'indexedDB');
+    });
+    let opens = 0;
+    const transactions: string[] = [];
+    let finishRead!: () => void;
+    const db = {
+      close() {},
+      transaction(_store: string, mode: string) {
+        transactions.push(mode);
+        const tx = {
+          objectStore: () => ({get: () => ({result: undefined})}),
+          oncomplete: () => {},
+        };
+        if (mode === 'readonly') finishRead = () => tx.oncomplete();
+        else queueMicrotask(() => tx.oncomplete());
+        return tx;
+      },
+    };
+    Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: {
+      open() {
+        const req = { result: db, error: new Error('first open failed'), onerror: () => {}, onsuccess: () => {} };
+        queueMicrotask(() => ++opens === 1 ? req.onerror() : req.onsuccess());
+        return req;
+      },
+    } });
+    const disk = new PickDisk('fixture');
+    await assert.rejects(disk.save(null), /first open failed/);
+    const read = disk.read();
+    const save = disk.save(null);
+    const result = Promise.all([read, save]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(transactions, ['readonly']);
+    finishRead();
+    assert.deepEqual(await result, [null, undefined]);
+    assert.deepEqual(transactions, ['readonly', 'readwrite']);
+  });
   it('persists ordered references and sanitized filter scope, never raw query or file names', async () => {
     const label = scopeLabel({inboxOnly:true, search:'a specific name', mediaType:'photo',location:'secret place'});
     assert.equal(label, '待整理 · 照片 · 关键词 · 地点');

@@ -1,7 +1,7 @@
 import { debugFallback } from '../services/logger.js';
 import fs from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
-import { toNumber } from '../db/connection.js';
+import { toNumber, withTransaction } from '../db/connection.js';
 import { buildScopedMediaFilter, mapMediaRow, MEDIA_ITEM_SELECT } from '../db/queries.js';
 import type {
   ClientDuplicateCheckItem,
@@ -42,6 +42,7 @@ export async function findDuplicateInLibrary(
   unlockedKeys?: ReadonlySet<string> | readonly string[],
   opts?: {
     skipFullHashIfNoCandidates?: boolean;
+    previewOnly?: boolean;
     precomputedFullHash?: string;
     precomputedLiveFullHash?: string;
   },
@@ -53,7 +54,7 @@ export async function findDuplicateInLibrary(
       `SELECT m.id, l.name AS library_name, l.root_path, l.root_identity, m.rel_path, m.folder_path, m.filename, m.full_hash, m.indexed_file_revision, m.live_photo_rel_path, m.live_photo_size, lf.motion_hash, lf.mtime_ms AS motion_mtime, lf.file_revision AS motion_revision
        FROM media m JOIN libraries l ON l.id = m.library_id
        LEFT JOIN live_fingerprints lf ON lf.media_id = m.id
-       WHERE m.deleted_at IS NULL AND m.file_size = ? AND m.quick_hash = ?
+       WHERE m.deleted_at IS NULL AND m.missing_since IS NULL AND m.file_size = ? AND m.quick_hash = ?
          AND (m.live_photo_rel_path IS NOT NULL) = ? ${scope.andSql}`,
     )
     .all(fileSize, quickHash, liveFile ? 1 : 0, ...scope.params);
@@ -71,6 +72,7 @@ export async function findDuplicateInLibrary(
     if (liveFullHash && row.motion_hash && String(row.motion_hash).toLowerCase() !== liveFullHash) continue;
     const identity = await storedIdentity(row, { allowRevisionFastPath: true });
     if (identity?.key === contentKey) {
+      if (row.indexed_file_revision && !backfillIdentity(db, row, identity, opts?.previewOnly)) continue;
       return {
         isDuplicate: true,
         quickHash,
@@ -164,12 +166,18 @@ async function storedIdentity(
         motionHash = verifiedMotion.hash;
         motionStat = verifiedMotion.stat;
       }
+      // The motion read may have taken minutes. Never bind it to a replaced still.
+      if (fileRevision(await fs.lstat(primaryPath, { bigint: true })) !== fileRevision(stat)) return null;
     }
     return {
       key: motionHash ? `${hash}:${motionHash}` : hash,
       physical: motionStat ? `${stat.dev}:${stat.ino}/${motionStat.dev}:${motionStat.ino}` : `${stat.dev}:${stat.ino}`,
       backfillHash: freshlyHashed ? hash : null,
       backfillRevision: freshlyHashed ? fileRevision(stat) : null,
+      revision: fileRevision(stat),
+      motion: motionStat && motionHash ? {
+        hash: motionHash, revision: fileRevision(motionStat), mtime: fileMtimeMs(motionStat), bytes: Number(motionStat.size),
+      } : null,
     };
   } catch (err) {
     if (opts?.signal?.aborted) throw err;
@@ -177,27 +185,78 @@ async function storedIdentity(
   }
 }
 
+type StoredIdentity = NonNullable<Awaited<ReturnType<typeof storedIdentity>>>;
+
+// Another verifier may have filled one or both missing digests while we
+// read the files. Only that exact transition leaves this snapshot valid.
+function matchesSnapshot(
+  row: Record<string, unknown>, current: Record<string, unknown> | undefined, identity: StoredIdentity,
+): boolean {
+  if (!current) return false;
+  const expected = { ...row };
+  if (row.full_hash == null && current.full_hash != null && identity.backfillHash) {
+    expected.full_hash = identity.backfillHash;
+  }
+  if (row.motion_hash == null && current.motion_hash != null && identity.motion) {
+    expected.motion_hash = identity.motion.hash;
+    expected.motion_revision ??= identity.motion.revision;
+  }
+  return Object.keys(current).every(key => current[key] === expected[key]);
+}
+
+// Scanner rows may have only a quick hash. Fill both parts from this one
+// verified snapshot, without overwriting another scan or a known digest.
+function backfillIdentity(
+  db: DatabaseSync, row: Record<string, unknown>, identity: StoredIdentity,
+  previewOnly = false,
+): boolean {
+  const motion = identity.motion;
+  if (!identity.backfillHash && (!motion || row.motion_hash)) return true;
+  if (row.indexed_file_revision !== identity.revision ||
+      (motion && (row.live_photo_size !== motion.bytes || (row.motion_revision && row.motion_revision !== motion.revision)))) return false;
+  if (previewOnly) return true;
+  const id = toNumber(row.id);
+  try {
+    return withTransaction(db, () => {
+      const current = db.prepare(`SELECT m.rel_path,m.indexed_file_revision,m.full_hash,m.live_photo_rel_path,
+          m.live_photo_size,lf.motion_hash,lf.file_revision AS motion_revision,l.root_path,l.root_identity
+        FROM media m JOIN libraries l ON l.id=m.library_id LEFT JOIN live_fingerprints lf ON lf.media_id=m.id
+        WHERE m.id=? AND m.deleted_at IS NULL AND m.missing_since IS NULL`).get(id);
+      if (!current || !matchesSnapshot(row, current, identity)) return false;
+      if (identity.backfillHash && current.full_hash == null) {
+        db.prepare('UPDATE media SET full_hash=? WHERE id=? AND full_hash IS NULL').run(identity.backfillHash,id);
+      }
+      if (motion && !current.motion_hash) {
+        db.prepare('INSERT INTO live_fingerprints(media_id,motion_hash,mtime_ms,file_revision) VALUES(?,?,?,?)')
+          .run(id,motion.hash,motion.mtime,motion.revision);
+      }
+      return true;
+    });
+  } catch {
+    // A read-only catalog can still return a byte-verified identity. Callers
+    // that need a durable binding recheck the stored hashes before committing.
+    debugFallback('dedup.updateDigest');
+    return true;
+  }
+}
+
 // Call only after resolving the ID within the requesting account or watcher's scope.
 // Reuse the duplicate checker's file validation and backfill only an unchanged scan revision.
-export async function verifyMediaIdentity(db: DatabaseSync, id: number, signal?: AbortSignal, onMismatch?: DigestMismatch) {
+export async function verifyMediaIdentity(
+  db: DatabaseSync, id: number, signal?: AbortSignal, onMismatch?: DigestMismatch, expectedKey?: string,
+) {
   const select = db.prepare(`SELECT m.id, m.library_id, m.rel_path, m.indexed_file_revision, m.full_hash,
-      m.live_photo_rel_path, m.live_photo_size, lf.motion_hash, l.root_path, l.root_identity
+      m.live_photo_rel_path, m.live_photo_size, lf.motion_hash, lf.file_revision AS motion_revision, l.root_path, l.root_identity
     FROM media m JOIN libraries l ON l.id=m.library_id
     LEFT JOIN live_fingerprints lf ON lf.media_id=m.id
     WHERE m.id=? AND m.deleted_at IS NULL AND m.missing_since IS NULL`);
   const row = select.get(id);
   if (!row?.indexed_file_revision) return null;
   const identity = await storedIdentity(row, { signal, onMismatch });
-  if (!identity || signal?.aborted || (identity.backfillRevision && row.indexed_file_revision !== identity.backfillRevision)) return null;
+  if (!identity || signal?.aborted || (expectedKey !== undefined && identity.key !== expectedKey)) return null;
   const current = select.get(id);
-  if (!current || Object.keys(row).some(k => row[k] !== current[k])) return null;
-  if (identity.backfillHash) {
-    try {
-      db.prepare('UPDATE media SET full_hash=? WHERE id=? AND indexed_file_revision=? AND full_hash IS NULL')
-        .run(identity.backfillHash, id, row.indexed_file_revision);
-    } catch { /* A read-only catalog can still return the verified result. */ debugFallback('dedup.updateDigest'); }
-  }
-  return identity.key;
+  if (!matchesSnapshot(row, current, identity)) return null;
+  return backfillIdentity(db, row, identity) ? identity.key : null;
 }
 
 const QUICK_HASH_RE = /^\d+:[0-9a-f]{32}$/;

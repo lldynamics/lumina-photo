@@ -1,3 +1,4 @@
+import { useSessionProofVersion } from '../../hooks/useSessionProofVersion';
 import { useMemo, useState } from 'react';
 import { ChevronRight, Images, LayoutList, MonitorSmartphone, Play, Plus } from 'lucide-react';
 import { useCatalog } from '../../context/CatalogContext';
@@ -25,7 +26,8 @@ function describe(entry: Entry) {
   }
 }
 
-export function SyncPanel({ replica, reload }: { replica: Replica; reload: () => void }) {
+export function SyncPanel({ replica, reload, loading }: { replica: Replica; reload: () => void; loading: boolean }) {
+  useSessionProofVersion();
   const { canEdit } = useCatalog();
   const { toolDialog, setToolDialog, openLightbox } = useOverlay();
   const [filter, setFilter] = useState('');
@@ -46,7 +48,7 @@ export function SyncPanel({ replica, reload }: { replica: Replica; reload: () =>
         <p className="tool-muted flex-1 min-w-[10rem]">
           {readonly ? '当前账号只读，可查看同步内容。' : '仅同步到当前账号。手机开启同步后，下一次同步时会接收修改。原文件保持不变。'}
         </p>
-        {!readonly && <button type="button" className="tool-primary" onClick={() => setToolDialog({ kind: 'syncPicker' })}>
+        {!readonly && <button type="button" disabled={loading} className="tool-primary" onClick={() => setToolDialog({ kind: 'syncPicker' })}>
           <Plus />选择照片或视频
         </button>}
       </div>
@@ -57,11 +59,11 @@ export function SyncPanel({ replica, reload }: { replica: Replica; reload: () =>
               onClick={() => openLightbox(bookmark, [bookmark], { boundary: false })}>
               <img src={mediaThumbSmUrl(bookmark.id, undefined, bookmark.mtimeMs)} alt="" className="size-16 rounded-xl object-cover" />
             </button>
-            <button type="button" className="min-w-0 flex-1 text-left" onClick={() => setToolDialog({ kind: 'syncItem', item: bookmark, tab: 'wall' })}>
+            <button type="button" disabled={loading} className="min-w-0 flex-1 text-left" onClick={() => setToolDialog({ kind: 'syncItem', item: bookmark, tab: 'wall' })}>
               <span className="block font-medium text-sm">上次浏览 · {describe(wall)}</span>
               <span className="tool-muted block truncate">{bookmark.filename}</span>
             </button>
-            <button type="button" className="tool-icon" aria-label="接着查看"
+            <button type="button" className="tool-icon" disabled={loading} aria-label="接着查看"
               onClick={() => bookmark.mediaType === 'video' ? setToolDialog({ kind: 'syncItem', item: bookmark, tab: 'progress' }) :
                 openLightbox(bookmark, [bookmark], { boundary: false })}><Play /></button>
           </> : <>
@@ -70,7 +72,7 @@ export function SyncPanel({ replica, reload }: { replica: Replica; reload: () =>
               <p className="tool-muted">{readonly ? '暂无浏览记录' : '选择一项，设置下次接着看的位置。'}</p></div>
           </>}
         </div>
-        <button type="button" className="tool-card p-3 flex items-center gap-3 text-left hover:border-blue-400" onClick={() => setToolDialog({ kind: 'syncLayout' })}>
+        <button type="button" disabled={loading} className="tool-card p-3 flex items-center gap-3 text-left hover:border-blue-400" onClick={() => setToolDialog({ kind: 'syncLayout' })}>
           <LayoutList className="size-12 rounded-xl shrink-0 p-3 bg-violet-50 text-violet-600 dark:bg-violet-950 dark:text-violet-300" />
           <span className="flex-1">
             <span className="font-medium text-sm block">相册布局</span>
@@ -96,7 +98,7 @@ export function SyncPanel({ replica, reload }: { replica: Replica; reload: () =>
             {records.slice(0, limit).map(e => {
               const item = replica.photos.get(e.item)!;
               return (
-                <button type="button" key={e.revision} className="w-full text-left flex gap-3 items-center py-2.5 group"
+                <button type="button" disabled={loading} key={e.revision} className="w-full text-left flex gap-3 items-center py-2.5 group"
                   onClick={() => setToolDialog({ kind: 'syncItem', item, tab: e.kind as ItemKind })}>
                   <img src={mediaThumbSmUrl(item.id, undefined, item.mtimeMs)} className="size-14 rounded-lg object-cover" loading="lazy" alt="" />
                   <span className="flex-1 min-w-0">
@@ -120,7 +122,7 @@ export function SyncPanel({ replica, reload }: { replica: Replica; reload: () =>
         <MediaPicker title="选择要同步的项目" onChoose={item => setToolDialog({ kind: 'syncItem', item })} />
       )}
       {(layoutOpen || target) && (
-        <SyncEditor key={target?.item.id ?? 'layout'} item={target?.item ?? null}
+        <SyncEditor key={target?.item.id ?? 'layout'} item={target?.item ?? null} loading={loading}
           initialKind={layoutOpen ? 'layout' : target?.tab ?? 'wall'} replica={replica} readonly={readonly} reload={reload} />
       )}
     </div>

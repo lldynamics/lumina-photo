@@ -19,7 +19,7 @@ import { captureImportEntry, ImportSource, type ImportPin } from './importSource
 import { canonicalTarget, canonicalTargetBestEffort } from './canonicalPath.js';
 import { retainedFileLookup, rootAttachment, rootAvailable } from './libraryRoots.js';
 import { extractMediaMetadata, isLikelyLivePhotoPair } from './metadata.js';
-import { isPathWithinAllowedRoots, trashCapturedImport } from './osTrash.js';
+import { appStorageExclusion, isPathWithinAllowedRoots, trashCapturedImport } from './osTrash.js';
 import type { ScanManager } from './scanner.js';
 
 const DISCOVER_STAT_CONCURRENCY = 16;
@@ -196,8 +196,8 @@ export async function discoverUnitsInDirectory(
       byStem.set(key, list);
     }
     const consumed = new Set<string>();
-    for (const group of byStem.values()) {
-      const pair = group.length >= 2 ? livePairCandidates(group) : null;
+    for (const [key, group] of byStem) {
+      const pair = group.length >= 2 ? livePairCandidates(group, undefined, key.startsWith('manifest:')) : null;
       if (!pair) continue;
       const { photo, mov } = pair;
       const pairUnit: StagedMediaUnit = {
@@ -231,6 +231,9 @@ export async function discoverUnitsInDirectory(
         }
       } catch (err) {
         errors.push(`${photo.relPath} — ${(err as Error).message}`);
+        consumed.add(photo.relPath);
+        consumed.add(mov.relPath);
+        continue;
       }
       if (paired) {
         consumed.add(mov.relPath);
@@ -303,6 +306,11 @@ async function acquireImport(db: DatabaseSync, quickHash: string) {
   };
 }
 
+function containsDirectory(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child);
+  return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
+}
+
 export function assertNotOverlappingRegisteredLibraries(db: DatabaseSync, candidatePath: string, actionLabel = '外部目录'): void {
   const candReal = canonicalTarget(candidatePath);
   const libs = db.prepare('SELECT id, name, root_path FROM libraries').all() as Array<{ id: number | bigint; name: string; root_path: string }>;
@@ -311,7 +319,7 @@ export function assertNotOverlappingRegisteredLibraries(db: DatabaseSync, candid
     const fold = isCaseInsensitiveDirectory(libReal) || isCaseInsensitiveDirectory(candReal);
     const lhs = fold ? privacyCaseFold(candReal) : candReal;
     const rhs = fold ? privacyCaseFold(libReal) : libReal;
-    if (lhs === rhs || lhs.startsWith(rhs + path.sep) || rhs.startsWith(lhs + path.sep)) {
+    if (containsDirectory(lhs, rhs) || containsDirectory(rhs, lhs)) {
       throw new FolderOperationError(
         `${actionLabel}与已登记图库「${lib.name}」存在重叠或包含关系，请改用图库内移动/复制或选择图库外的独立目录`,
         403,
@@ -320,17 +328,28 @@ export function assertNotOverlappingRegisteredLibraries(db: DatabaseSync, candid
   }
 }
 
-export function resolveImportTargetLibrary(db: DatabaseSync, libraryId: number, targetFolderPath: string, unlockedKeys?: ReadonlySet<string>) {
+export function resolveImportTargetLibrary(db: DatabaseSync, cfg: AppConfig, libraryId: number, targetFolderPath: string, unlockedKeys?: ReadonlySet<string>) {
   const libRow = db.prepare('SELECT id, name, root_path, root_identity FROM libraries WHERE id = ?').get(libraryId) as
     | { id: number | bigint; name: string; root_path: string; root_identity: string | null }
     | undefined;
   if (!libRow) throw new FolderOperationError('目标图库目录不存在', 404);
   if (!rootAvailable(libRow.root_path, libRow.root_identity)) throw new FolderOperationError('图库原磁盘未连接', 409);
   const baseTargetFolder = targetFolderPath ? directLibraryFolderPath(libRow.root_path, targetFolderPath) : '';
+  const reserved = appStorageExclusion(libRow.root_path, cfg);
+  const assertWritable = (folder: string) => {
+    if (reserved?.(folder)) throw new FolderOperationError('不能导入到应用数据或回收目录', 403);
+  };
+  assertWritable(baseTargetFolder);
   if (getBlockingLockForFolder(db, libraryId, baseTargetFolder, unlockedKeys)) {
     throw new FolderOperationError('目标文件夹已上锁，请先解锁后再导入照片', 403);
   }
-  return { libRow, baseTargetFolder };
+  return { libRow, baseTargetFolder, assertWritable };
+}
+
+export function assertOutsideAppStorage(directory: string, cfg: AppConfig) {
+  if (appStorageExclusion(directory, cfg)) {
+    throw new FolderOperationError('来源目录与应用数据或保留目录重叠，请选择独立的目录', 403);
+  }
 }
 
 export async function validateLocalImportSource(db: DatabaseSync, sourcePathRaw: string, allowedRoots: string[], missingMsg: string) {
@@ -346,6 +365,7 @@ export async function validateLocalImportSource(db: DatabaseSync, sourcePathRaw:
 
 function resolveArchiveDestFolder(
   db: DatabaseSync,
+  assertWritable: (folder: string) => void,
   libraryId: number,
   rootPath: string,
   baseTargetFolder: string,
@@ -365,6 +385,7 @@ function resolveArchiveDestFolder(
   if (sub) {
     destFolder = directLibraryFolderPath(rootPath, destFolder ? `${destFolder}/${sub}` : sub);
   }
+  assertWritable(destFolder);
   if (getBlockingLockForFolder(db, libraryId, destFolder, unlockedKeys)) {
     throw new Error(`目标归档子目录「${destFolder}」已上锁，请先解锁`);
   }
@@ -519,7 +540,7 @@ export async function importStagedUploads(
     assertTargetAllowed?: (folder: string) => void;
   },
 ): Promise<ImportResult> {
-  const { libRow, baseTargetFolder } = resolveImportTargetLibrary(db, opts.libraryId, opts.targetFolderPath, opts.unlockedFolderKeys);
+  const { libRow, baseTargetFolder, assertWritable } = resolveImportTargetLibrary(db, cfg, opts.libraryId, opts.targetFolderPath, opts.unlockedFolderKeys);
   const { units, unsupportedCount, unsupportedFiles, errors } = await discoverUnitsInDirectory(opts.stagingDir);
   // Link each result to the server-chosen staging path. Filenames alone are not unique.
   const indexByPath = new Map(opts.multipartFiles?.map((item, index) => [item.path, index]));
@@ -601,7 +622,7 @@ export async function importStagedUploads(
 
           const meta = await extractMediaMetadata(unit.absPath, unit.classified.ext, unit.classified.mediaType, unit.stat, unit.filename);
           const destFolder = resolveArchiveDestFolder(
-            db, opts.libraryId, libRow.root_path, baseTargetFolder, structureMode, unit.relPath, meta.monthBucket, opts.unlockedFolderKeys,
+            db, assertWritable, opts.libraryId, libRow.root_path, baseTargetFolder, structureMode, unit.relPath, meta.monthBucket, opts.unlockedFolderKeys,
           );
           const index = indexByPath.get(unit.absPath);
           const originalName = index === undefined ? undefined : opts.multipartFiles?.[index]?.filename;
@@ -671,13 +692,15 @@ export async function importStagedUploads(
 export async function previewLocalImport(
   db: DatabaseSync,
   sourcePathRaw: string,
-  allowedRoots: string[] = [],
+  cfg: AppConfig,
   unlockedFolderKeys?: ReadonlySet<string>,
   duplicateStillVisible?: (id: number) => boolean,
 ): Promise<LocalImportPreview> {
+  const { allowedRoots } = cfg;
   const sourcePath = await validateLocalImportSource(db, sourcePathRaw, allowedRoots, '待导入目录不存在或不可读取');
   await using source = new ImportSource(sourcePath);
   if (!isPathWithinAllowedRoots(source.root, allowedRoots)) throw new FolderOperationError('来源目录已变化', 403);
+  assertOutsideAppStorage(source.root, cfg);
   assertNotOverlappingRegisteredLibraries(db, source.root, '本地导入来源目录');
   const { units, unsupportedCount, unsupportedFiles, errors } = await discoverUnitsInDirectory(sourcePath, source);
 
@@ -703,7 +726,7 @@ export async function previewLocalImport(
           results[idx] = {
             ok: true,
             unit,
-            dedup: await findDuplicateInLibrary(db, unit.absPath, unit.stat.size, undefined, unit.liveAbsPath, undefined, unlockedFolderKeys, { skipFullHashIfNoCandidates: uniqueInBatch }),
+            dedup: await findDuplicateInLibrary(db, unit.absPath, unit.stat.size, undefined, unit.liveAbsPath, undefined, unlockedFolderKeys, { skipFullHashIfNoCandidates: uniqueInBatch, previewOnly: true }),
           };
         } catch (err) {
           if (err instanceof FolderPrivacyUnavailableError) throw err;
@@ -755,6 +778,7 @@ export async function executeLocalImport(
   scanner: ScanManager,
   opts: {
     sourcePath: string;
+    expectedSourceRoot?: string;
     source?: ImportSource;
     targetLibraryId: number;
     targetFolderPath: string;
@@ -789,10 +813,10 @@ export async function executeLocalImport(
     currentFile: null,
   });
   const sourcePath = await validateLocalImportSource(db, opts.sourcePath, cfg.allowedRoots, '待导入目录不存在');
-  const { libRow, baseTargetFolder } = resolveImportTargetLibrary(db, opts.targetLibraryId, opts.targetFolderPath, opts.unlockedFolderKeys);
+  const { libRow, baseTargetFolder, assertWritable } = resolveImportTargetLibrary(db, cfg, opts.targetLibraryId, opts.targetFolderPath, opts.unlockedFolderKeys);
   opts.assertTargetAllowed?.(baseTargetFolder);
   const baseDestDir = resolveSafeFolderDir(libRow.root_path, baseTargetFolder);
-  if (baseDestDir === sourcePath || baseDestDir.startsWith(sourcePath + path.sep) || sourcePath.startsWith(baseDestDir + path.sep)) {
+  if (containsDirectory(baseDestDir, sourcePath) || containsDirectory(sourcePath, baseDestDir)) {
     throw new FolderOperationError('源目录与目标相册目录存在包含/重叠关系，请改用「图库目录」直接扫描或选择其他目标相册', 400);
   }
 
@@ -805,7 +829,10 @@ export async function executeLocalImport(
   };
   await using ownedSource = opts.source ? undefined : new ImportSource(sourcePath);
   const source = opts.source ?? ownedSource!;
-  if (!isPathWithinAllowedRoots(source.root, cfg.allowedRoots)) throw new FolderOperationError('来源目录已变化', 403);
+  if ((opts.expectedSourceRoot && opts.expectedSourceRoot !== source.root) || !isPathWithinAllowedRoots(source.root, cfg.allowedRoots)) {
+    throw new FolderOperationError('来源目录已变化', 403);
+  }
+  assertOutsideAppStorage(source.root, cfg);
   assertNotOverlappingRegisteredLibraries(db, source.root, '本地导入来源目录');
   opts.signal?.throwIfAborted();
   const discoveredAll = await discoverUnitsInDirectory(sourcePath, source, opts.deferUnpaired, opts.pairingGroup);
@@ -877,7 +904,7 @@ export async function executeLocalImport(
 
         const meta = await extractMediaMetadata(unit.absPath, unit.classified.ext, unit.classified.mediaType, unit.stat, unit.filename);
         const destFolder = resolveArchiveDestFolder(
-          db, opts.targetLibraryId, libRow.root_path, baseTargetFolder, opts.structureMode, unit.relPath, meta.monthBucket, opts.unlockedFolderKeys,
+          db, assertWritable, opts.targetLibraryId, libRow.root_path, baseTargetFolder, opts.structureMode, unit.relPath, meta.monthBucket, opts.unlockedFolderKeys,
         );
         if (mode === 'copy' && unit.liveAbsPath && await opts.completeCopiedPair?.(
           unit, libRow.root_path, destFolder, verifyVolumes,

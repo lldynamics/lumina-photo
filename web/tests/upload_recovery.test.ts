@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { api } from '../src/lib/api';
+import { runPool } from '../src/lib/uploadExecution';
 import { filterAndDedupeFiles } from '../src/lib/mediaFormats';
 import {
   clearAllUploadReceipts, orderedUploadSteps, planUploadItems, resolveBatchResults, reviewUploadDestinations, runUploadQueue, uploadConcurrency,
@@ -103,6 +104,75 @@ describe('Upload planning, recovery and item receipts', () => {
     assert.equal(held[0], video);
     assert.equal(cancel.mock.callCount(), 0);
     assert.equal(stop, undefined);
+  });
+
+  it('ignores a stale item pause during finalization but still propagates queue cancellation', async t => {
+    const file = create('movie.mov');
+    const held: File[] = [];
+    let pause: (() => void) | undefined;
+    let queue = new AbortController();
+    let cancelAll = false;
+    t.mock.method(api, 'initChunkedUpload', async () => ({
+      uploadId: 'test', chunkSize: 4 * 1024 ** 2, totalChunks: 1, uploadedChunks: [0],
+    }));
+    t.mock.method(api, 'cancelChunkedUpload', async () => ({ ok: true }));
+    t.mock.method(api, 'completeChunkedUpload', async (...args: Parameters<typeof api.completeChunkedUpload>) => {
+      pause!();
+      if (cancelAll) queue.abort();
+      args[3]!.throwIfAborted();
+      return { ...partialResult, totalScanned: 1, errorCount: 0, errors: [] };
+    });
+    const runOne = () => runUploadQueue({
+      files: [file], libraryId: 4, targetFolderPath: '', structureMode: 'flat', persistReceipts: false,
+      skipDuplicates: false, signal: queue.signal, onProgress: () => {},
+      onChunkTask: task => { if (task) pause = task.pause; }, onDeferred: files => held.push(...files),
+    });
+    assert.deepEqual((await runOne()).succeededFiles, [file]);
+    cancelAll = true;
+    queue = new AbortController();
+    assert.equal((await runOne()).aborted, true);
+    assert.deepEqual(held, []);
+  });
+
+  it('cancelling later work preserves the server sessions of an individually paused file', async t => {
+    const controller = new AbortController();
+    let pause: (() => void) | undefined;
+    t.mock.method(api, 'initChunkedUpload', async ({filename}: {filename: string}) => ({
+      uploadId: filename, chunkSize: 4 * 1024 ** 2, totalChunks: 1, uploadedChunks: [],
+    }));
+    const cancel = t.mock.method(api, 'cancelChunkedUpload', async () => ({ ok: true }));
+    t.mock.method(api, 'uploadChunk', async (id: string) => {
+      if (id === 'paused.mp4') pause!();
+      else controller.abort();
+      throw new DOMException('Stop', 'AbortError');
+    });
+    const result = await runUploadQueue({
+      files: [create('paused.mp4'), create('active.mp4')], libraryId: 4, targetFolderPath: '', structureMode: 'flat',
+      skipDuplicates: false, signal: controller.signal, onProgress: () => {}, onChunkTask: task => { pause = task?.pause; },
+    });
+    assert.equal(result.aborted, true);
+    assert.deepEqual(cancel.mock.calls.map(call => call.arguments[0]), ['active.mp4']);
+  });
+
+  it('cancels sibling workers waiting offline and propagates the first failure', async () => {
+    const parent = new AbortController();
+    const fatal = new Error('upload quota exhausted');
+    let cancelled = false;
+    const work = runPool([0, 1, 2], 2, parent.signal, async (item, _index, signal) => {
+      if (!item) throw fatal;
+      assert.equal(item, 1);
+      await new Promise<void>(resolve => {
+        const timeout = setTimeout(resolve, 500);
+        signal.addEventListener('abort', () => {
+          cancelled = true;
+          clearTimeout(timeout);
+          resolve();
+        }, {once: true});
+      });
+    });
+    await assert.rejects(work, err => err === fatal);
+    assert.equal(cancelled, true);
+    assert.equal(parent.signal.aborted, false);
   });
 
   it('preserves reordered videos and keeps each Live Photo atomic between small batches', () => {

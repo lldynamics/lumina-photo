@@ -16,6 +16,7 @@ extension TransferView {
 
     func useClient(_ action: (NASClient) -> Void) {
         do {
+            guard pairingIsCurrent else { throw TransferError.changedTarget }
             let primary = try NASClient(endpoint: endpoint, token: token)
             let alt = manager.rules.verifiedAlternates[endpoint]?.endpoint
             let target: String
@@ -30,8 +31,12 @@ extension TransferView {
         catch { work.message = error.localizedDescription; navigate(.settings) }
     }
 
-    func unlinkReceiver() {
+    func unlinkReceiver(generation: UUID) {
         guard !busy, !work.checkingStatus, !endpoint.isEmpty else { return }
+        guard generation == work.queueGeneration, pairingIsCurrent else {
+            connectionFailed(TransferError.changedTarget.localizedDescription)
+            return
+        }
         guard CredentialStore.deleteToken(account: endpoint), CredentialStore.deleteToken() else {
             manager.diagnostics = "钥匙串移除未完成，请解锁后重试。"
             return
@@ -43,7 +48,7 @@ extension TransferView {
         manager.rules.verifiedAlternates[endpoint] = nil
         manager.rules.receiverScopes[endpoint] = nil
         CredentialStore.saveEndpoint("")
-        endpoint = ""; token = ""; draft = ReceiverDraft()
+        draft = ReceiverDraft()
         work.activeEndpoint = nil
         devices = nil; deviceMessage = ""
         connectionSaveIssue = nil
@@ -140,6 +145,7 @@ extension TransferView {
     }
 
     private func persistConnection(_ client: NASClient, alternate verified: VerifiedAlternate?, scope: String) {
+        guard pairingIsCurrent else { connectionFailed(TransferError.changedTarget.localizedDescription); return }
         guard !busy && !work.checkingStatus else {
             connectionFailed("当前任务尚未结束，配对信息未保存。请稍后在连接设置中重试。")
             return
@@ -172,8 +178,6 @@ extension TransferView {
             deviceMessage = ""
         }
         CredentialStore.saveEndpoint(key)
-        endpoint = key
-        token = client.token
         draft = ReceiverDraft(primary: key, token: client.token, web: draft.web, alternate: verified?.endpoint ?? "")
         manager.rules.verifiedAlternates[key] = verified
         if verified != nil || tokenChanged { manager.rules.alternateEndpoints[key] = nil }
@@ -252,11 +256,12 @@ extension TransferView {
         do {
             let (client, status) = try await manager.resolveReceiver(endpoint: target, token: token, scope: pending?.scope)
             guard status.devicesSupported == true else { throw TransferError.changedTarget }
+            let bound = try client.boundForWriting(status)
             if let pending {
-                try await client.revokeDevice(pending.device.id)
+                try await bound.revokeDevice(pending.device.id)
                 guard generation == work.queueGeneration, !Task.isCancelled else { return }
             }
-            let list = try await client.registeredDevices()
+            let list = try await bound.registeredDevices()
             guard target == endpoint, generation == work.queueGeneration, !Task.isCancelled else { return }
             devices = (list, client.scope(for: status).key)
             deviceMessage = pending == nil ? "" : String(localized: "已撤销设备，NAS 中的照片予以保留。")

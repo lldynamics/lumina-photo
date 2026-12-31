@@ -52,10 +52,11 @@ import {
 import { recordTransfer } from '../transferHistory.js';
 import {
   assertNotOverlappingRegisteredLibraries,
+  assertOutsideAppStorage,
   executeLocalImport,
 } from './importer.js';
 import { rootAttachment, rootAvailable, rootIdentity } from './libraryRoots.js';
-import { isPathWithinAllowedRoots } from './osTrash.js';
+import { appStorageExclusion, isPathWithinAllowedRoots } from './osTrash.js';
 import type { ScanManager } from './scanner.js';
 
 export { cleanIngestDirectories, isActiveTransferEntry } from './sourceCleanup.js';
@@ -102,6 +103,7 @@ export class AutoIngestManager extends EventEmitter {
   private closed = false;
   private stopTask?: Promise<void>;
   private draining = new Map<number, Promise<void>>();
+  private drainingLibraries = new Set<number>();
   private attachments = new Map<number, string>();
   private closing = new Set<Promise<void>>();
 
@@ -142,12 +144,18 @@ export class AutoIngestManager extends EventEmitter {
   }
 
   createWatcher(input: IngestWatcherCreateRequest): IngestWatcher {
+    if (this.closed || this.drainingLibraries.has(Number(input.targetLibraryId))) {
+      throw new FolderOperationError('目标图库正在停止', 409);
+    }
     const { id, enabled, sourcePath, pollIntervalSec } = this.rules.create(input);
     if (enabled && !this.closed) this.watchEntry(id, sourcePath, pollIntervalSec);
     return this.getWatcher(id)!;
   }
 
   updateWatcher(id: number, patch: IngestWatcherUpdateRequest): IngestWatcher {
+    if (this.closed || this.draining.has(id) || this.drainingLibraries.has(Number(patch.targetLibraryId))) {
+      throw new FolderOperationError('自动收件箱或目标图库正在停止', 409);
+    }
     const { enabled, sourcePath, pollIntervalSec } = this.rules.update(id, patch);
     if (enabled && !this.closed) this.watchEntry(id, sourcePath, pollIntervalSec);
     else void this.unwatchEntry(id);
@@ -155,27 +163,41 @@ export class AutoIngestManager extends EventEmitter {
   }
 
   private drainWatcher(id: number): Promise<void> {
-    const pending = this.draining.get(id);
-    if (pending) return pending;
     this.rerunNeeded.delete(id);
     this.deferAttempts.delete(id);
+    this.runControllers.get(id)?.abort();
     const close = this.unwatchEntry(id);
-    const task = Promise.allSettled([close, this.runningPromises.get(id), ...this.proofTasks]).then(() => {
-      this.draining.delete(id);
-    });
+    const task = Promise.allSettled([close, this.runningPromises.get(id), ...this.proofTasks]).then(() => {});
     this.draining.set(id, task);
     return task;
   }
 
   async deleteWatcher(id: number): Promise<boolean> {
     if (!this.rules.getWatcherRow(id)) return false;
-    await this.drainWatcher(id);
-    return this.db.prepare('DELETE FROM ingest_watchers WHERE id = ?').run(id).changes > 0;
+    if (this.draining.has(id)) throw new FolderOperationError('自动收件箱正在停止', 409);
+    try {
+      await this.drainWatcher(id);
+      return this.db.prepare('DELETE FROM ingest_watchers WHERE id = ?').run(id).changes > 0;
+    } finally { this.draining.delete(id); }
   }
 
-  async stopWatchersForLibrary(libraryId: number): Promise<void> {
+  // Keep all watcher IDs reserved through the library transaction, including
+  // watchers which finish draining before their siblings.
+  async stopWatchersForLibrary(libraryId: number): Promise<() => void> {
     const rows = this.db.prepare('SELECT id FROM ingest_watchers WHERE target_library_id = ?').all(libraryId);
-    await Promise.all(rows.map(row => this.drainWatcher(toNumber(row.id))));
+    const ids = rows.map(row => toNumber(row.id));
+    if (this.drainingLibraries.has(libraryId) || ids.some(id => this.draining.has(id))) {
+      throw new FolderOperationError('图库或自动收件箱正在停止', 409);
+    }
+    this.drainingLibraries.add(libraryId);
+    const release = () => {
+      this.drainingLibraries.delete(libraryId);
+      for (const id of ids) this.draining.delete(id);
+    };
+    try {
+      await Promise.all(ids.map(id => this.drainWatcher(id)));
+      return release;
+    } catch (error) { release(); throw error; }
   }
 
   startWatchers(): void {
@@ -211,7 +233,7 @@ export class AutoIngestManager extends EventEmitter {
         }
         if (!this.watchers.has(id) || this.attachments.get(id) !== current) {
           this.watchEntry(id, sourcePath, toNumber(row.poll_interval_sec ?? 0));
-          this.scheduleWatcherRun(id, this.settleDelayMs);
+          if (this.watchers.has(id)) this.scheduleWatcherRun(id, this.settleDelayMs);
         }
       }
     } catch {
@@ -227,7 +249,7 @@ export class AutoIngestManager extends EventEmitter {
       .all() as Array<{ id: number | bigint; source_path: string; enabled: number | bigint; poll_interval_sec?: number | bigint }>;
     for (const row of rows) {
       const id = toNumber(row.id);
-      if (toNumber(row.enabled) === 1 && !this.closed) {
+      if (toNumber(row.enabled) === 1 && !this.closed && !this.draining.has(id)) {
         activeIds.add(id);
         const pollSec = toNumber(row.poll_interval_sec ?? 0);
         if (!this.watchers.has(id)) {
@@ -265,7 +287,7 @@ export class AutoIngestManager extends EventEmitter {
     if (this.closed || this.draining.has(id)) return;
     void this.unwatchEntry(id);
     const attachment = rootAttachment(sourcePath);
-    if (!attachment) return;
+    if (!attachment || appStorageExclusion(sourcePath, this.cfg)) return;
     this.configurePollTimer(id, sourcePath, pollIntervalSec);
     try {
       const watcher = watch(sourcePath, {
@@ -675,14 +697,17 @@ export class AutoIngestManager extends EventEmitter {
             !isPathWithinAllowedRoots(source.root, this.cfg.allowedRoots)) {
           throw new FolderOperationError('收件箱来源已变化，请重新选择目录', 409);
         }
+        assertOutsideAppStorage(source.root, this.cfg);
         assertNotOverlappingRegisteredLibraries(this.db, source.root, '自动收件箱目录');
         if (!row.source_identity) {
           this.db.prepare('UPDATE ingest_watchers SET source_identity = ? WHERE id = ? AND source_identity IS NULL').run(identity, id);
         }
+        const observedMedia = new Set<string>();
         const activity = await inspectTransferActivity(
           source,
           opts.ignoreMinAge ? 0 : this.minFileAgeMs,
           Boolean(opts.ignoreMinAge) || (this.deferAttempts.get(id) ?? 0) >= 2,
+          observedMedia,
         );
         const deferredReason = activity.tempDeferredReason ??
           (activity.youngRelPaths.size > 0 && activity.readyMediaCount === 0
@@ -732,7 +757,7 @@ export class AutoIngestManager extends EventEmitter {
           );
         }
 
-        const incoming = await pendingTransfers(source, activity.youngRelPaths);
+        const incoming = await pendingTransfers(source, activity.youngRelPaths, id, targetLibraryId, targetFolderPath);
         const delivery = phoneDelivery(this.db,id,targetLibraryId,incoming);
         const copied = copiedSources(this.db, id, targetLibraryId, this.scanner);
         const countImport = this.db.prepare('UPDATE ingest_watchers SET total_imported=total_imported+1 WHERE id=?');
@@ -756,6 +781,12 @@ export class AutoIngestManager extends EventEmitter {
             const fromPhone = incoming.paths.has(unit.relPath.normalize('NFC')) ||
               (unit.liveRelPath && incoming.paths.has(unit.liveRelPath.normalize('NFC')));
             if (fromPhone) return await delivery.ready(unit,controller.signal) ? 'move' : 'skip';
+            // A newer delivery may have arrived after pendingTransfers read
+            // its queue. Never import it under the ordinary inbox rules.
+            if (!observedMedia.has(unit.relPath) || (unit.liveRelPath && !observedMedia.has(unit.liveRelPath))) {
+              waiting++;
+              return 'skip';
+            }
             if (opts.isAutoTrigger && copied.has(unit)) return 'skip';
             if (await completeInboxSnapshot(unit)) return opts.isAutoTrigger ? 'copy' : 'move';
             waiting++;

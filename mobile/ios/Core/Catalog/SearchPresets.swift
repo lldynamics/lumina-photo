@@ -106,7 +106,9 @@ struct ReviewSet: Identifiable, Sendable {
     func estimate(keeping id: String, records: [String: PhotoInsight]) -> (bytes: Int64, unknown: Int) {
         var size: Int64 = 0, unknown = 0
         for item in photos where item.id != id {
-            let bytes = records[item.id]?.bytes ?? item.originalBytes ?? 0
+            let bytes = records[item.id].flatMap { record in
+                item.modified != nil && record.modified == item.modified && record.bytes > 0 ? record.bytes : nil
+            } ?? item.originalBytes ?? 0
             if bytes > 0 { size += bytes } else { unknown += 1 }
         }
         return (size, unknown)

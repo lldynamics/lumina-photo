@@ -28,6 +28,29 @@ enum BackupSample {
 
     static let limit = 5
 
+    // Join the launch sweep before creating a sample so it cannot delete
+    // this process's own in-flight files.
+    private static let startupCleanup = Task.detached(priority: .utility) {
+        #if os(iOS)
+        cleanInterruptedSamples(in: FileManager.default.temporaryDirectory)
+        #endif
+    }
+
+    static func prepareForUse() { _ = startupCleanup }
+
+    static func cleanInterruptedSamples(in directory: URL) {
+        let fm = FileManager.default
+        let prefix = "LuminaSample-"
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        guard let children = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys)) else { return }
+        for child in children where child.lastPathComponent.hasPrefix(prefix) {
+            guard UUID(uuidString: String(child.lastPathComponent.dropFirst(prefix.count))) != nil,
+                  let info = try? child.resourceValues(forKeys: keys),
+                  info.isDirectory == true, info.isSymbolicLink == false else { continue }
+            try? fm.removeItem(at: child)
+        }
+    }
+
     static func kind(_ receipt: Receipt) -> String {
         if receipt.parts.contains(where: { $0.role == "live-photo" }) { return "实况照片" }
         return receipt.isVideo ? "视频" : "照片"
@@ -79,6 +102,10 @@ enum BackupSample {
             guard http.expectedContentLength == Int64(part.bytes),
                   http.value(forHTTPHeaderField: "X-Lumina-Sample") == "backup",
                   http.value(forHTTPHeaderField: "X-Lumina-SHA256") == part.sha256 else { throw Issue.integrity }
+            #if os(iOS)
+            // A rename keeps the source file's protection class.
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
+            #endif
             try FileManager.default.moveItem(at: url, to: destination)
         }
     }
@@ -92,15 +119,23 @@ enum BackupSample {
 
     static func run(_ receipt: Receipt, receive: @Sendable (Int, URL) async throws -> Void) async throws -> String {
         guard eligible(receipt) else { throw Issue.inventory }
+        await startupCleanup.value
         try Task.checkCancellation()
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appending(path: "LuminaSample-" + UUID().uuidString, directoryHint: .isDirectory)
+        var root = fm.temporaryDirectory.appending(path: "LuminaSample-" + UUID().uuidString, directoryHint: .isDirectory)
         let bytes = receipt.parts.reduce(0) { $0 + $1.bytes }
         if let free = try fm.temporaryDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
             .volumeAvailableCapacityForImportantUsage, free < Int64(bytes) + Int64(receipt.parts.map(\.bytes).max() ?? 0) + 512 * 1024 * 1024 { throw Issue.storage }
-        try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        #if os(iOS)
+        attributes[.protectionKey] = FileProtectionType.complete
+        #endif
+        try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: attributes)
         let result: Result<String, Error>
         do {
+            var flags = URLResourceValues()
+            flags.isExcludedFromBackup = true
+            try root.setResourceValues(flags)
             var files: [String: URL] = [:]
             for (index, part) in receipt.parts.enumerated() {
                 try Task.checkCancellation()

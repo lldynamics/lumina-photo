@@ -184,7 +184,10 @@ export function evictFurthestMetadata(
     scored.push({ id, distance });
   }
   scored.sort((a, b) => b.distance - a.distance);
-  const toRemove = cache.size - maxEntries;
+  // Leave room for upcoming batches instead of sorting the entire cache for
+  // every page. Small caches still evict only the exact excess.
+  const target = maxEntries >= 64 ? Math.floor(maxEntries * 0.85) : maxEntries;
+  const toRemove = cache.size - target;
   let removed = 0;
   for (let i = 0; i < scored.length && removed < toRemove; i++) {
     cache.delete(scored[i].id);
