@@ -98,12 +98,16 @@ enum DateRangeFilter: String, CaseIterable, Identifiable, Sendable {
 enum TransferError: LocalizedError {
     case pairingRequired
     case receiverUpdateRequired
+    case changedUploadKey
+    case expiredUploadTicket
     case changedTarget, localStorage, ingestFailed, changedAsset, inaccessibleAsset
     case invalidServer, permission, unavailable, unsupported, rateLimited, insufficientStorage, rejected(Int), wrongReceipt
     var errorDescription: String? {
         switch self {
         case .pairingRequired: return String(localized: "尚未确认目标图库。请在备份设置中核对地址，点“保存并测试连接”后重试。")
         case .receiverUpdateRequired: return String(localized: "当前 NAS 接收端不支持上传目标核对。请更新接收端后重试，原任务已保留。")
+        case .changedUploadKey: return String(localized: "NAS 后台上传公钥已变化或不可用。请在备份设置中重新核对公钥指纹。")
+        case .expiredUploadTicket: return String(localized: "NAS 后台上传票据已过期，任务已保留，稍后可继续。")
         case .changedTarget: return String(localized: "接收端或目标图库已变化，未传任务已保留。请恢复原目标。若确需更换图库，请解除配对后重新配对，并重新选择照片。")
         case .localStorage: return String(localized: "手机临时空间不足，已保留任务。请释放空间后继续。")
         case .ingestFailed: return String(localized: "NAS 原件已核验，收件箱入库尚未成功。请检查 NAS 后重试。")
@@ -126,6 +130,7 @@ enum TransferError: LocalizedError {
 enum CredentialStore {
     static let endpointKey = "lumina.transfer.endpoint.v1"
     private static let service = "com.jinfang.luminatransfer.credentials"
+    private static let pinService = "com.jinfang.luminatransfer.sealed-upload.v1"
     private static let account = "nas-bearer-token"
 
     static func loadEndpoint() -> String {
@@ -146,6 +151,30 @@ enum CredentialStore {
     }
 
     static func readToken(account: String = CredentialStore.account) throws -> String {
+        try read(service: service, account: account) ?? ""
+    }
+
+    // The account is TransferScope.key, binding the canonical receiver URL,
+    // server ID and target ID. Only explicit user confirmation writes a pin.
+    static func readBackgroundPin(scope: String) throws -> String? {
+        guard AssetPart.hasDigestFormat(scope) else { throw TransferError.changedTarget }
+        guard let pin = try read(service: pinService, account: scope) else { return nil }
+        guard (try? SealedUpload.fingerprint(serverKey: pin)) != nil else { throw TransferError.changedUploadKey }
+        return pin
+    }
+
+    static func saveBackgroundPin(_ value: String, scope: String) -> Bool {
+        guard AssetPart.hasDigestFormat(scope), (try? SealedUpload.fingerprint(serverKey: value)) != nil else { return false }
+        return save(value, service: pinService, account: scope)
+    }
+
+    @discardableResult
+    static func deleteBackgroundPin(scope: String) -> Bool {
+        guard AssetPart.hasDigestFormat(scope) else { return false }
+        return delete(service: pinService, account: scope)
+    }
+
+    private static func read(service: String, account: String) throws -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -155,7 +184,7 @@ enum CredentialStore {
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecItemNotFound { return "" }
+        if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = item as? Data, let str = String(data: data, encoding: .utf8) else {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
         }
@@ -167,7 +196,11 @@ enum CredentialStore {
         if trimmed.isEmpty {
             return deleteToken(account: account)
         }
-        let data = Data(trimmed.utf8)
+        return save(trimmed, service: service, account: account)
+    }
+
+    private static func save(_ value: String, service: String, account: String) -> Bool {
+        let data = Data(value.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -189,6 +222,10 @@ enum CredentialStore {
 
     @discardableResult
     static func deleteToken(account: String = CredentialStore.account) -> Bool {
+        delete(service: service, account: account)
+    }
+
+    private static func delete(service: String, account: String) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -419,42 +456,102 @@ struct NASClient: Sendable {
         return output
     }
 
-    // Foreground sessions can refuse every redirect. iOS may redirect a
-    // background PUT without consulting the app. Probe the bound receiver
-    // again using a redirect-refusing session before each such submission.
-    private func shouldUseBackground(_ permitted: Bool) async throws -> Bool {
-        guard permitted, await MainActor.run(body: { UIApplication.shared.applicationState == .background })
-        else { return false }
-        guard let writeBinding else { throw TransferError.changedTarget }
-        let status = try await fetchStatus()
-        try Task.checkCancellation()
-        guard status.boundWritesSupported == true,
-              writeBinding == ReceiverWriteBinding(serverID: status.serverId, targetID: status.targetId) else {
-            throw TransferError.changedTarget
-        }
-        return await MainActor.run { UIApplication.shared.applicationState == .background }
+    private struct UploadBody: Sendable {
+        let path: String
+        let bytes: Int
+        let sha256: String
+        var chunk: Bool { path.hasPrefix("uploads/") }
     }
 
-    func upload(_ part: AssetPart, file: URL, useBackground: Bool = false, access: AssetReadCheck? = nil,
+    private func backgroundPin(scope: String) throws -> String? {
+        guard canonicalEndpoint == CredentialStore.loadEndpoint(),
+              (try? CredentialStore.readToken()) == token else { throw TransferError.changedTarget }
+        do { return try CredentialStore.readBackgroundPin(scope: scope) }
+        catch { throw TransferError.changedUploadKey }
+    }
+
+    // Only the redirect-refusing session handles the bearer, destination IDs
+    // and object metadata. Each attempt gets a new client key and ticket.
+    private func ticket(for seal: SealedUpload, chunk: Bool) async throws -> (id: String, allowsCellular: Bool) {
+        struct Reply: Decodable { let ticket: String }
+        var req = request("sealed", method: "POST", timeout: 30)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(seal.request)
+        let (data, response) = try await GalleryTransport.shared.galleryData(for: req, limit: 64 * 1024)
+        try validate(response, chunkReply: chunk ? data : nil)
+        guard response.url == req.url, (response as? HTTPURLResponse)?.statusCode == 201,
+              let reply = try? JSONDecoder().decode(Reply.self, from: data),
+              SealedUpload.isValidTicket(reply.ticket) else { throw TransferError.wrongReceipt }
+        return (reply.ticket, req.allowsCellularAccess)
+    }
+
+    private func submit(_ body: UploadBody, file: URL, stageDir: URL, background: Bool, access: AssetReadCheck?,
+                        onProgress: (@Sendable (Int64) -> Void)? = nil) async throws {
+        guard let binding = writeBinding else { throw TransferError.changedTarget }
+        try Task.checkCancellation()
+        try access?.check()
+        let scope = TransferScope(endpoint: canonicalEndpoint, serverId: binding.serverID, targetId: binding.targetID)
+        if background, (1...SealedUpload.maxBytes).contains(body.bytes), SealedUpload.isConfirmed(scope: scope.key),
+           await MainActor.run(body: { UIApplication.shared.applicationState == .background }),
+           let pin = try backgroundPin(scope: scope.key) {
+            // iOS may delay a PUT past the ticket's lifetime. Only a 401 on
+            // this credential-free leg can renew a ticket. A rejected bearer
+            // on the status check or ticket POST must still stop the queue.
+            for issuance in 0..<2 {
+                if issuance > 0 {
+                    try Task.checkCancellation()
+                    try access?.check()
+                    guard try backgroundPin(scope: scope.key) == pin else { throw TransferError.changedUploadKey }
+                }
+                let status = try await fetchStatus()
+                guard status.boundWritesSupported == true,
+                      binding == ReceiverWriteBinding(serverID: status.serverId, targetID: status.targetId) else {
+                    throw TransferError.changedTarget
+                }
+                guard status.sealedUploadKey == pin else { throw TransferError.changedUploadKey }
+                try Task.checkCancellation()
+                let seal = try SealedUpload(serverKey: pin, serverID: binding.serverID, targetID: binding.targetID,
+                                            path: body.path, bytes: body.bytes, sha256: body.sha256)
+                let authorization = try await ticket(for: seal, chunk: body.chunk)
+                try access?.check()
+                let (data, response) = try await BackgroundUploadRunner.shared.uploadSealed(
+                    seal, source: file, stageDir: stageDir, base: base, ticket: authorization.id,
+                    allowsCellular: authorization.allowsCellular, checkBackgroundAccess: {
+                        try access?.check()
+                        guard try backgroundPin(scope: scope.key) == pin else { throw TransferError.changedUploadKey }
+                        return SealedUpload.isConfirmed(scope: scope.key)
+                    }
+                ) { sent, _ in onProgress?(sent) }
+                if (response as? HTTPURLResponse)?.statusCode == 401 { continue }
+                try validate(response, chunkReply: body.chunk ? data : nil)
+                return
+            }
+            throw TransferError.expiredUploadTicket
+        }
+
+        // No pin, legacy receiver, foreground operation or an oversized object
+        // without chunk support. This path can never create a background task.
+        var req = request(body.path, method: "PUT", timeout: body.chunk ? 300 : 600)
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue(String(body.bytes), forHTTPHeaderField: "Content-Length")
+        if body.chunk { req.setValue(body.sha256, forHTTPHeaderField: "X-Chunk-SHA256") }
+        try Task.checkCancellation()
+        try access?.check()
+        let (data, response) = try await BackgroundUploadRunner.shared.uploadFile(file, request: req) { sent, _ in
+            onProgress?(sent)
+        }
+        try validate(response, chunkReply: body.chunk ? data : nil)
+    }
+
+    private func upload(_ part: AssetPart, file: URL, stageDir: URL, useBackground: Bool, access: AssetReadCheck?,
                 onProgress: (@Sendable (Int64) -> Void)? = nil) async throws {
-        guard writeBinding != nil else { throw TransferError.changedTarget }
-        var r = request("objects/" + part.sha256, method: "PUT", timeout: 600)
-        r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        r.setValue(String(part.bytes), forHTTPHeaderField: "Content-Length")
+        let body = UploadBody(path: "objects/" + part.sha256, bytes: part.bytes, sha256: part.sha256)
         var lastErr: Error?
         for attempt in 0..<3 {
             try Task.checkCancellation()
             do {
-                let background = try await shouldUseBackground(useBackground)
-                try access?.check()
-                let (_, response) = try await BackgroundUploadRunner.shared.uploadFile(
-                    file,
-                    request: r,
-                    useBackground: background
-                ) { sent, _ in
-                    onProgress?(sent)
-                }
-                try validate(response)
+                try await submit(body, file: file, stageDir: stageDir, background: useBackground,
+                                 access: access, onProgress: onProgress)
                 return
             } catch {
                 lastErr = error
@@ -472,17 +569,11 @@ struct NASClient: Sendable {
         let chunk = stageDir.appending(path: "chunk-\(idx)-\(UUID().uuidString).part")
         defer { try? FileManager.default.removeItem(at: chunk) }
         let digest = try Self.extractChunk(from: file, offset: UInt64(idx * size), length: length, to: chunk)
-        var r = request("uploads/\(id)/\(idx)", method: "PUT", timeout: 300)
-        r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        r.setValue(String(length), forHTTPHeaderField: "Content-Length")
-        r.setValue(digest, forHTTPHeaderField: "X-Chunk-SHA256")
+        let body = UploadBody(path: "uploads/\(id)/\(idx)", bytes: length, sha256: digest)
         for attempt in 0...2 {
             try Task.checkCancellation()
             do {
-                let submitInBackground = try await shouldUseBackground(background)
-                try access?.check()
-                let (data, response) = try await BackgroundUploadRunner.shared.uploadFile(chunk, request: r, useBackground: submitInBackground)
-                try validate(response, chunkReply: data)
+                try await submit(body, file: chunk, stageDir: stageDir, background: background, access: access)
                 return Int64(length)
             } catch {
                 if case TransferError.rejected(422) = error, attempt < 2 {
@@ -580,7 +671,7 @@ struct NASClient: Sendable {
             else { try await transfer() }
         } else {
             let sentTracker = OSAllocatedUnfairLock(initialState: Int64(0))
-            try await upload(part, file: file, useBackground: useBackground, access: access) { totalSent in
+            try await upload(part, file: file, stageDir: stageDir, useBackground: useBackground, access: access) { totalSent in
                 let delta = sentTracker.withLock { prev -> Int64 in
                     let diff = max(0, totalSent - prev)
                     prev = max(prev, totalSent)

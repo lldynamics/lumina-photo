@@ -1,3 +1,5 @@
+import { filterPrivateMedia } from './restorePrivacy.js';
+import { applyTagRestore, planTagRestore, validateTagArchive } from './restoreTags.js';
 import { debugFallback } from './logger.js';
 import { planPeople, restorePeopleAndFaces } from './restorePeople.js';
 import { catalogRevision } from '../db/catalogRevisions.js';
@@ -36,7 +38,12 @@ import { resolveSafeMediaPath } from '../media/osTrash.js';
 import type { ScanManager } from '../media/scanner.js';
 import type { BackupArchiveItem, BackupProgress, BackupRestoreResult, BackupSummaryResponse } from '../types.js';
 import { planOriginalRestore, restoreEditGeometry } from './restoreOriginals.js';
-import { extractZipEntryToFile, restorableSize } from './zipExtractor.js';
+import { extractUniqueZipEntry, extractZipEntryToFile, restorableSize } from './zipExtractor.js';
+
+// A v4 importer merges every label by path. It must never find a database
+// under the legacy basename in an archive with private labels.
+const BACKUP_DB = 'lumina-v5.db';
+const LEGACY_BACKUP_DB = 'lumina.db';
 
 export const SAFE_BACKUP_NAME_RE = /^[a-zA-Z0-9._-]+\.zip$/;
 export const AUTO_BACKUP_PREFIX = 'lumina-auto-backup';
@@ -239,7 +246,7 @@ export async function createBackupArchive(
   const zipFilename = `${prefix}-${stamp}-${crypto.randomUUID().slice(0, 6)}.zip`;
   const zipOutPath = path.join(cfg.backupsDir, zipFilename);
   const scratch = await fsPromises.mkdtemp(path.join(cfg.tmpDir, 'backup-'));
-  const tmpSnapDb = path.join(scratch, 'lumina.db');
+  const tmpSnapDb = path.join(scratch, BACKUP_DB);
   const metadata = path.join(scratch, 'metadata-export.json');
 
   try {
@@ -268,7 +275,7 @@ export async function createBackupArchive(
       indexedCount,
       version: cfg.version,
       createdAt: new Date().toISOString(),
-      files: ['lumina.db', 'metadata-export.json'],
+      files: [BACKUP_DB, 'metadata-export.json'],
     };
 
     const zipTmpPath = path.join(cfg.backupsDir, `.${zipFilename}.${crypto.randomUUID()}.tmp`);
@@ -297,14 +304,14 @@ export async function createBackupArchive(
         archive.on('error', fail);
 
         archive.pipe(output);
-        archive.file(tmpSnapDb, { name: 'lumina.db' });
+        archive.file(tmpSnapDb, { name: BACKUP_DB });
         archive.append(JSON.stringify(manifest, null, 2), { name: 'manifest.json' });
         archive.file(metadata, { name: 'metadata-export.json' });
         if (options.signal?.aborted) onAbort();
         else void archive.finalize().catch(fail);
       });
       options.signal?.throwIfAborted();
-      if (!await extractZipEntryToFile(zipTmpPath, 'lumina.db', null, options.signal)) {
+      if (!await extractZipEntryToFile(zipTmpPath, BACKUP_DB, null, options.signal)) {
         throw new Error('备份自检缺少数据库，未生成归档');
       }
       options.signal?.throwIfAborted();
@@ -540,54 +547,29 @@ function restoreMediaMetadata(
   return restoredMediaMeta;
 }
 
-function restoreTagsAndLinks(
-  db: DatabaseSync,
-  backupTags: RowRecord[],
-  backupMediaTags: RowRecord[],
-  oldToLiveMediaId: Map<number, number>,
-  nowIso: string,
-  touchedMediaIds: Set<number>,
-): number {
-  const oldToLiveTagId = new Map<number, number>();
-  const selTag = db.prepare('SELECT id FROM tags WHERE path = ?');
-  const insTag = db.prepare('INSERT INTO tags (path, color, created_at) VALUES (?, ?, ?)');
-  let restoredTags = 0;
-
-  for (const t of backupTags) {
-    const oldTagId = toNumber(t.id);
-    const tagPath = String(t.path);
-    const ex = selTag.get(tagPath) as { id: number | bigint } | undefined;
-    oldToLiveTagId.set(
-      oldTagId,
-      ex
-        ? toNumber(ex.id)
-        : toNumber(insTag.run(tagPath, t.color === null ? null : String(t.color), String(t.created_at || nowIso)).lastInsertRowid),
-    );
-    restoredTags++;
-  }
-
-  const insMt = db.prepare('INSERT OR IGNORE INTO media_tags (tag_id, media_id) VALUES (?, ?)');
-  for (const mt of backupMediaTags) {
-    const liveTagId = oldToLiveTagId.get(toNumber(mt.tag_id));
-    const liveMediaId = oldToLiveMediaId.get(toNumber(mt.media_id));
-    if (liveTagId && liveMediaId) {
-      insMt.run(liveTagId, liveMediaId);
-      touchedMediaIds.add(liveMediaId);
-    }
-  }
-  return restoredTags;
-}
-
 function restoreAlbumsAndLinks(
   db: DatabaseSync,
   backupAlbums: RowRecord[],
   backupAlbumMedia: RowRecord[],
+  withheldMedia: Set<number>,
   oldToLiveMediaId: Map<number, number>,
   nowIso: string,
   touchedMediaIds: Set<number>,
 ) {
   const oldToLiveAlbumId = new Map<number, number>();
-  const remainingAlbums = [...backupAlbums];
+  // Never publish a private album's name and description as a new empty
+  // album after withholding its media. Ancestor titles have the same scope.
+  const withheld = new Set<number>();
+  const parents = new Map(backupAlbums.map(a => [toNumber(a.id), toNumber(a.parent_id)]));
+  function withholdTree(id: number) {
+    while (id && !withheld.has(id)) {
+      withheld.add(id);
+      id = parents.get(id) ?? 0;
+    }
+  }
+  for (const link of backupAlbumMedia) if (withheldMedia.has(toNumber(link.media_id))) withholdTree(toNumber(link.album_id));
+  for (const album of backupAlbums) if (withheldMedia.has(toNumber(album.cover_media_id))) withholdTree(toNumber(album.id));
+  const remainingAlbums = backupAlbums.filter(a => !withheld.has(toNumber(a.id)));
   // Old archives have no object IDs across databases. Only fall back to a unique name in both scopes.
   const albumNames = buildLegacyNameCounts(backupAlbums);
   const albumById = db.prepare('SELECT id, cover_media_id FROM albums WHERE stable_id=?');
@@ -599,7 +581,7 @@ function restoreAlbumsAndLinks(
   const updAlbum = db.prepare('UPDATE albums SET description = ?, cover_media_id = ?, sort_order = ?, updated_at = ? WHERE id = ?');
 
   let restoredAlbums = 0;
-  let albumConflicts = 0;
+  let albumConflicts = withheld.size;
   while (remainingAlbums.length > 0) {
     const nextPass: RowRecord[] = [];
     let progressed = false;
@@ -716,11 +698,21 @@ function restoreFolderCoversAndExclusions(
 function restoreSmartAlbums(
   db: DatabaseSync,
   backupSmartAlbums: RowRecord[],
+  tagPlan: ReturnType<typeof planTagRestore>,
+  allowFolder: ReturnType<typeof filterPrivateMedia>['allowFolder'],
   libraryMap: Map<number, number>,
   oldToLiveAlbumId: Map<number, number>,
   oldPersonToLivePerson: Map<number, number>,
   nowIso: string,
 ): { restoredSmartAlbums: number; conflicts: number } {
+  // Smart-album filters are shared path rules. Never rebind an archived
+  // numeric ID to another user's tag, or fall back to an unrelated path.
+  const sharedPaths = new Set<string>();
+  for (const { space, path } of tagPlan.tags) {
+    if (space !== 'shared' && space !== 'protected') continue;
+    sharedPaths.add(path);
+    for (let i = path.indexOf('/'); i !== -1; i = path.indexOf('/', i + 1)) sharedPaths.add(path.slice(0, i));
+  }
   const smartNames = buildLegacyNameCounts(backupSmartAlbums);
   const selSaByName = db.prepare('SELECT id FROM smart_albums WHERE name = ? LIMIT 2');
   const smartById = db.prepare('SELECT id FROM smart_albums WHERE stable_id=?');
@@ -738,6 +730,11 @@ function restoreSmartAlbums(
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
       rawFilter = parsed as RowRecord;
     } catch {
+      continue;
+    }
+    if ((rawFilter.libraryId != null && !allowFolder(toNumber(rawFilter.libraryId), String(rawFilter.folderPath ?? '')))
+      || rawFilter.tagId != null || (rawFilter.tagPath && !sharedPaths.has(String(rawFilter.tagPath).trim()))) {
+      conflicts++;
       continue;
     }
     const idMaps: Array<['libraryId' | 'albumId' | 'personId', Map<number, number>]> = [
@@ -787,7 +784,11 @@ export class MergeConflict extends Error {}
 const mergePlans = previewPlans();
 
 function mergeRevision(db: DatabaseSync) {
-  return catalogRevision(db, ['media','libraries','albums','tags','people','privacy','smartAlbums','backupMerge']);
+  return JSON.stringify([
+    catalogRevision(db, ['media','libraries','albums','tags','people','privacy','smartAlbums','backupMerge']),
+    db.prepare("SELECT value FROM app_settings WHERE key='tag_catalog_uid'").get()?.value,
+    db.prepare('SELECT id,is_active,allowed_library_ids FROM users ORDER BY id').all(),
+  ]);
 }
 
 function mergeFingerprint(db: DatabaseSync, archive: string, matches: Map<number, number>, decisions: unknown[]) {
@@ -835,10 +836,10 @@ export async function restoreFromBackupZipFile(
     options.signal?.throwIfAborted();
     options.onProgress?.({ active: true, mode: 'restore', phase: 'restoring', done: 0, total: 0 });
     const archive = await fileIdentity(zipPath,false,options.signal);
-    const extracted = await extractZipEntryToFile(zipPath, 'lumina.db', tmpDbPath, options.signal);
+    const extracted = await extractUniqueZipEntry(zipPath, [BACKUP_DB, LEGACY_BACKUP_DB], tmpDbPath, options.signal);
     const dbSt = extracted ? await fsPromises.stat(tmpDbPath).catch(() => null) : null;
     if (!extracted || !dbSt || dbSt.size < 100) {
-      throw new Error('备份包中未找到有效的 lumina.db 数据库文件');
+      throw new Error('备份包中未找到兼容的数据库文件，请核对备份版本');
     }
 
     backupDb = new DatabaseSync(tmpDbPath, { readOnly: true });
@@ -855,6 +856,7 @@ export async function restoreFromBackupZipFile(
     for (const reqTable of ['libraries', 'media', 'albums', 'album_media', 'tags', 'media_tags', 'smart_albums']) {
       if (!tables.includes(reqTable)) throw new Error(`备份数据库缺少必要数据表: ${reqTable}`);
     }
+    validateTagArchive(backupDb, tables, extracted === BACKUP_DB);
 
     options.signal?.throwIfAborted();
     options.assertAllowed?.();
@@ -879,7 +881,8 @@ export async function restoreFromBackupZipFile(
     const backupMedia = sourceDb
       .prepare(
         `
-        SELECT id, library_id, rel_path, filename, file_size, media.mtime_ms, full_hash, quick_hash, live_photo_size, live_photo_rel_path,
+        SELECT id, library_id, rel_path, ${mediaColumns.has('folder_path') ? 'folder_path' : 'NULL AS folder_path'},
+               filename, file_size, media.mtime_ms, full_hash, quick_hash, live_photo_size, live_photo_rel_path,
                is_favorite, rating, notes, location_name, taken_at, taken_at_ts, month_bucket, day_bucket, time_source, is_organized,
                ${mediaColumns.has('manual_organized') ? 'manual_organized' : '0 AS manual_organized'},
                ${mediaColumns.has('legacy_date_check') ? 'legacy_date_check' : "time_source IN ('mtime','filename') AS legacy_date_check"},
@@ -897,8 +900,6 @@ export async function restoreFromBackupZipFile(
 
     const backupAlbums = sourceDb.prepare('SELECT * FROM albums ORDER BY sort_order ASC, id ASC').all() as RowRecord[];
     const backupAlbumMedia = sourceDb.prepare('SELECT * FROM album_media').all() as RowRecord[];
-    const backupTags = sourceDb.prepare('SELECT * FROM tags ORDER BY id ASC').all() as RowRecord[];
-    const backupMediaTags = sourceDb.prepare('SELECT * FROM media_tags').all() as RowRecord[];
     const backupSmartAlbums = sourceDb.prepare('SELECT * FROM smart_albums ORDER BY sort_order ASC, id ASC').all() as RowRecord[];
     const backupFolderCovers = readOptionalTable(sourceDb, tables, 'folder_covers', 'SELECT * FROM folder_covers');
     const backupExcludedFolders = readOptionalTable(
@@ -935,6 +936,8 @@ export async function restoreFromBackupZipFile(
     );
     options.signal?.throwIfAborted();
 
+    const privacy = filterPrivateMedia(db, sourceDb, tables, backupMedia, oldToLiveMediaId, libraryMap, extracted === LEGACY_BACKUP_DB);
+
     // A split creates a new motion ID. If the primary match is ambiguous,
     // neither side may be applied to the still-paired item or a virtual ID.
     const rejectedSplits = new Set<number>();
@@ -955,7 +958,9 @@ export async function restoreFromBackupZipFile(
     if (fileRevision(await fsPromises.lstat(zipPath,{bigint:true})) !== fileRevision(archive.stat)) {
       throw new MergeConflict('备份文件已变化，请重新预览');
     }
+    const tagPlan = planTagRestore(db, sourceDb, tables, oldToLiveMediaId, privacy.protectedMedia);
     const fingerprint = mergeFingerprint(db,archive.hash,oldToLiveMediaId,[
+      tagPlan, [...privacy.skipped],
       [...libraryMap],missing,ambiguous,skippedSplitParts,[...splitPlans.keys()],originals,
       [...peoplePlan.conflicts],[...peoplePlan.conflictingPeople],
       [...peoplePlan.matches].map(([,live]) => [live.oldId,live.id,live.person_id]),
@@ -969,7 +974,6 @@ export async function restoreFromBackupZipFile(
     let restoredMediaMeta = 0;
     let restoredAlbums = 0;
     let albumConflicts = 0;
-    let restoredTags = 0;
     let restoredSmartAlbums = 0;
     let restoredPeople = 0;
     let restoredFaces = 0;
@@ -987,8 +991,8 @@ export async function restoreFromBackupZipFile(
       applyLiveSplitPlans(db, splitPlans, oldToLiveMediaId, touchedMediaIds);
       const nowIso = new Date().toISOString();
       restoredMediaMeta = restoreMediaMetadata(db, backupMedia, oldToLiveMediaId, hasHistoricalDates, nowIso, touchedMediaIds);
-      restoredTags = restoreTagsAndLinks(db, backupTags, backupMediaTags, oldToLiveMediaId, nowIso, touchedMediaIds);
-      const albRes = restoreAlbumsAndLinks(db, backupAlbums, backupAlbumMedia, oldToLiveMediaId, nowIso, touchedMediaIds);
+      applyTagRestore(db, tagPlan, oldToLiveMediaId, touchedMediaIds);
+      const albRes = restoreAlbumsAndLinks(db, backupAlbums, backupAlbumMedia, privacy.withheld, oldToLiveMediaId, nowIso, touchedMediaIds);
       restoredAlbums = albRes.restoredAlbums;
       albumConflicts = albRes.albumConflicts;
 
@@ -1021,6 +1025,8 @@ export async function restoreFromBackupZipFile(
       const smartRes = restoreSmartAlbums(
         db,
         backupSmartAlbums,
+        tagPlan,
+        privacy.allowFolder,
         libraryMap,
         albRes.oldToLiveAlbumId,
         peopleRes.oldPersonToLivePerson,
@@ -1052,10 +1058,14 @@ export async function restoreFromBackupZipFile(
       preservedFaces: options.splitPeople ? 0 : Array.from(peoplePlan.matches.values())
         .filter(face => peoplePlan.conflictingPeople.has(face.oldPerson)).length,
       missingMedia: missing,
+      skippedPrivateMedia: privacy.skipped.size,
+      legacyPrivacy: extracted === LEGACY_BACKUP_DB,
       ambiguousMedia: ambiguous + skippedSplitParts,
       restoredAlbums,
       albumConflicts,
-      restoredTags,
+      restoredTags: tagPlan.tags.length,
+      skippedTags: tagPlan.skippedTags,
+      skippedTagLinks: tagPlan.skippedTagLinks,
       restoredSmartAlbums,
       restoredPeople,
       restoredFaces,

@@ -431,7 +431,7 @@ export function getBucketPage(
   const where = match?.where ?? scoped;
   // Only media/search changes invalidate the match set. Membership in other
   // tables can change independently. Rebuild scope and privacy on every call.
-  const seek = !options.cursor && filter.albumId === undefined && !filter.tagPath && filter.personId === undefined &&
+  const seek = !options.cursor && filter.albumId === undefined && !filter.tagPath && filter.tagId === undefined && filter.personId === undefined &&
     !filter.outsideAlbumsOnly && !filter.groupPhotosOnly
     ? match?.data : undefined;
   const key = seek ? JSON.stringify([scoped.sql, scoped.params, options.previous]) : '';

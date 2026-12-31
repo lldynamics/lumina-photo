@@ -11,6 +11,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { SkeletonReader } from '../db/skeletonReader.js';
 import { clearTimelineMatches } from '../db/timelineMatches.js';
 import { catalogRevision, selectionRevision, type CatalogDomain } from '../db/catalogRevisions.js';
+import { bindTagViewer } from '../db/queryFilters.js';
 import {
   buildScopedMediaFilter,
   getBucketPage,
@@ -38,7 +39,8 @@ import { cleanRetainedBackupsInLibraries, scanRetainedBackupsInLibraries } from 
 import { getBlockingLockForFolder, getFolderPrivacyState, getUnlockedFolderKeyList, getUnlockedFolderKeys, listFolderPrivacyRules } from '../media/folderPrivacy.js';
 import type { ScanManager } from '../media/scanner.js';
 import type { DuplicateGroup, DuplicateMediaItem, SimilarGroup, MediaFilterParams, MediaType } from '../types.js';
-import { getAllowedLibraryIds, isGlobalAdmin, requireGlobalAdmin } from './auth.js';
+import { getAllowedLibraryIds, getPersonalTagOwner, getRequestAuth, isGlobalAdmin, requireGlobalAdmin } from './auth.js';
+import { editSelectionFilter } from './mediaEdits.js';
 import { isTruthyQueryFlag, parseCsvPositiveIds } from './routeUtils.js';
 
 // Enrich only the IDs already scoped by the timeline, in one lookup per
@@ -48,7 +50,7 @@ export function withSearchTags<T extends { id: number }>(db: DatabaseSync, items
   const tags = new Map<number, string[]>();
   for (const row of db.prepare(
     'SELECT mt.media_id, t.path FROM media_tags mt JOIN tags t ON t.id=mt.tag_id ' +
-    'WHERE mt.media_id IN (SELECT value FROM json_each(?)) ORDER BY mt.media_id,t.path',
+    "WHERE t.space='shared' AND mt.media_id IN (SELECT value FROM json_each(?)) ORDER BY mt.media_id,t.path",
   ).iterate(JSON.stringify(items.map(i => i.id)))) {
     const id = Number(row.media_id);
     if (!tags.has(id)) tags.set(id, []);
@@ -63,7 +65,7 @@ export interface TimelineQuery {
   namedLocationOnly?: string;
   matchNone?: string; limit?: string; offset?: string; cursor?: string; direction?: string; idsOnly?: string;
   type?: string; favorite?: string; inbox?: string; minRating?: string; albumId?: string; includeSubAlbums?: string;
-  tagPath?: string; libraryId?: string; folderPath?: string; includeSubfolders?: string; search?: string;
+  tagId?: string; requireTagId?: string; tagPath?: string; libraryId?: string; folderPath?: string; includeSubfolders?: string; search?: string;
   trashed?: string; screenshots?: string; minFileSizeBytes?: string; maxFileSizeBytes?: string; rawOnly?: string;
   groupPhotosOnly?: string; outsideAlbumsOnly?: string; city?: string;
   hasLivePhotoOnly?: string; location?: string; minLat?: string; maxLat?: string; minLng?: string; maxLng?: string;
@@ -75,7 +77,20 @@ export function parseTimelineFilter(q: TimelineQuery): MediaFilterParams {
     throw Object.assign(new Error('时间线参数需要提供单个值'), { statusCode: 400 });
   }
   const filter: MediaFilterParams = {};
-  if (q.matchNone === '1') filter.matchNone = true;
+  if (q.tagId !== undefined) {
+    if (!/^[1-9]\d*$/.test(q.tagId) || !Number.isSafeInteger(Number(q.tagId)) ||
+        (q.tagPath !== undefined && !q.tagPath.trim())) {
+      throw Object.assign(new Error('标签筛选条件无效'), { statusCode: 400 });
+    }
+    filter.tagId = Number(q.tagId);
+  }
+  // Older services understand matchNone but not tagId. Lift that guard
+  // only for the explicit pair after validating the selector above.
+  if (q.requireTagId !== undefined) {
+    if (q.requireTagId !== '1' || q.matchNone !== '1' || filter.tagId === undefined) {
+      throw Object.assign(new Error('标签筛选条件不完整'), { statusCode: 400 });
+    }
+  } else if (q.matchNone === '1') filter.matchNone = true;
   if (isTruthyQueryFlag(q.allPhotosView)) filter.allPhotosView = true;
   if (q.type === 'photo' || q.type === 'video') filter.mediaType = q.type;
   if (q.includeSubAlbums === '0' || q.includeSubAlbums === 'false') filter.includeSubAlbums = false;
@@ -193,6 +208,7 @@ export function registerTimelineRoutes(
   function scopedFilter(req: FastifyRequest<{ Querystring: TimelineQuery }>) {
     touchCaches();
     const filter = parseTimelineFilter(req.query);
+    const tagViewer = bindTagViewer(filter, getPersonalTagOwner(req));
     const allowed = getAllowedLibraryIds(req);
     if (allowed !== null) filter.allowedLibraryIds = allowed;
     filter.unlockedFolderKeys = getUnlockedFolderKeyList(req);
@@ -200,7 +216,7 @@ export function registerTimelineRoutes(
       filter.libraryId !== undefined && filter.folderPath !== undefined && (allowed === null || allowed.includes(filter.libraryId))
         ? getBlockingLockForFolder(db, filter.libraryId, filter.folderPath, getUnlockedFolderKeys(req))
         : null;
-    return { filter, lock };
+    return { filter, lock, tagViewer };
   }
 
   async function withScanGate<T>(
@@ -225,7 +241,7 @@ export function registerTimelineRoutes(
 
   app.get<{ Querystring: TimelineQuery & { order?: string; first?: string; last?: string; anchor?: string; revision?: string } }>(
     '/api/timeline/wall', { config: { minRole: 'viewer' } }, async (req, reply) => {
-      const { filter, lock } = scopedFilter(req);
+      const { filter, lock, tagViewer } = scopedFilter(req);
       if (lock) return sendLockedFolderReply(reply, lock);
       reply.header('Cache-Control', 'private, no-store');
       filter.allPhotosView = true;
@@ -238,7 +254,7 @@ export function registerTimelineRoutes(
           ((first !== undefined || last !== undefined) && (!first || !last || !valid(first) || !valid(last) || first < last))) {
         return reply.code(400).send({ error: '时间线参数无效' });
       }
-      const tag = crypto.createHash('sha256').update(JSON.stringify([skeletonEpoch, filter, order,
+      const tag = crypto.createHash('sha256').update(JSON.stringify([skeletonEpoch, filter, tagViewer, order,
         filter.recentDays ? Math.floor(Date.now() / 60_000) : null,
         catalogRevision(db, ['media', 'privacy', 'albums', 'tags', 'people', 'search'])])).digest('hex');
       if (revision && revision !== tag) return reply.code(409).send({ error: '照片已变化，请刷新时间线' });
@@ -289,7 +305,7 @@ export function registerTimelineRoutes(
         return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
       }
     }
-    const { filter, lock } = scopedFilter(req);
+    const { filter, lock, tagViewer } = scopedFilter(req);
     reply.header('Cache-Control', 'private, no-store');
     const rawGroupBy = req.query.groupBy ?? 'month';
     if (rawGroupBy !== 'month' && rawGroupBy !== 'day') return reply.code(400).send({ error: '时间线分组粒度参数无效' });
@@ -313,7 +329,7 @@ export function registerTimelineRoutes(
 
     const dependencies: CatalogDomain[] = ['media', 'privacy'];
     if (filter.albumId !== undefined || filter.outsideAlbumsOnly) dependencies.push('albums');
-    if (filter.tagPath) dependencies.push('tags');
+    if (filter.tagPath || filter.tagId !== undefined) dependencies.push('tags');
     if (filter.personId !== undefined || filter.groupPhotosOnly) dependencies.push('people');
     if (filter.search) dependencies.push('search');
     const currentTag = () => {
@@ -324,6 +340,7 @@ export function registerTimelineRoutes(
         g: rawGroupBy,
         m: maxItems,
         f: filter,
+        tagViewer,
       });
       return `"skel-${crypto.createHash('sha1').update(source).digest('hex').slice(0, 20)}"`;
     };
@@ -336,7 +353,7 @@ export function registerTimelineRoutes(
     for (let attempt = 0; ; attempt++) {
       if (attempt && scopedFilter(req).lock) return reply.code(403).send({ error: '该文件夹已上锁，请先输入密码解锁', folderLocked: true });
       const etag = currentTag();
-      const canPersist = !filter.unlockedFolderKeys?.length &&
+      const canPersist = filter.tagId === undefined && !filter.unlockedFolderKeys?.length &&
         !(filter.libraryId !== undefined && filter.folderPath !== undefined &&
           getFolderPrivacyState(listFolderPrivacyRules(db), filter.libraryId, filter.folderPath).effectiveExcluded) &&
         !(filter.trashedOnly && listFolderPrivacyRules(db).length);
@@ -436,7 +453,14 @@ export function registerTimelineRoutes(
       return reply.code(400).send({ error: '请核对挑片范围' });
     }
     const includeKey = req.query.contentKey === '1';
-    let items = getMediaItemsByIds(db, parsedIds, filter, includeKey, includeKey, stamp === undefined ? undefined : Number(stamp));
+    const editCheck = req.query.editCheck === '1' && includeKey;
+    // Only a direct edit preflight may see an excluded photo. Keep viewers,
+    // filtered lookups and selection checks within their normal timeline scope.
+    const auth = editCheck ? getRequestAuth(req) : null;
+    const directEdit = auth?.authenticated && (auth.currentUser?.role === 'admin' || auth.currentUser?.role === 'member') &&
+      Object.keys(req.query).every(key => ['ids', 'contentKey', 'editCheck'].includes(key));
+    const itemFilter = directEdit ? editSelectionFilter(getAllowedLibraryIds(req), getUnlockedFolderKeys(req)) : filter;
+    let items = getMediaItemsByIds(db, parsedIds, itemFilter, includeKey, includeKey, stamp === undefined ? undefined : Number(stamp));
     if (verify && items.length && !items[0].isMissing && !items[0].deletedAt) {
       if (identityReads >= 2) return reply.code(429).send({ error: '原件核验繁忙，请稍后重试' });
       const ctrl = new AbortController();
@@ -456,7 +480,7 @@ export function registerTimelineRoutes(
       }
     }
     if (sessionStillCurrent && !sessionStillCurrent(req, filter.unlockedFolderKeys)) return reply.code(401).send({ error: '访问权限已变化，请重新登录', authRequired: true });
-    if (req.query.editCheck === '1' && req.query.contentKey === '1') {
+    if (editCheck) {
       if (items.length !== parsedIds.length || items.some(row => row.isMissing || row.deletedAt)) {
         return reply.code(409).send({ error: '项目或访问范围已变化，请刷新后重新核对' });
       }

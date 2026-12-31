@@ -1,5 +1,6 @@
 import { debugFallback } from '../lib/debug';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { tagLabelMap } from '../lib/tagSpaces';
 import { useCatalog } from '../context/CatalogContext';
 import { useNavigationActions, useNavigationState } from '../context/NavigationContext';
 import { useAnyOverlayOpen, useOverlayActions } from '../context/OverlayContext';
@@ -40,6 +41,7 @@ export function QuickJump() {
 
 function JumpDialog({ search, close }: { search: boolean; close: () => void }) {
   const catalog = useCatalog();
+  const tagLabels = useMemo(() => tagLabelMap(catalog.tags), [catalog.tags]);
   const nav = useNavigationActions();
   const { section, activeFolderLockState } = useNavigationState();
   const ov = useOverlayActions();
@@ -101,7 +103,8 @@ function JumpDialog({ search, close }: { search: boolean; close: () => void }) {
       if (!folder.isLockedSealed) add('目录 · ' + [folder.libraryName, folder.folderPath].filter(Boolean).join('/'),
         () => nav.selectFolderAlbum(folder.libraryId, folder.folderPath));
     }
-    for (const tag of catalog.tags) add('标签 · ' + tag.path, () => nav.selectTag(tag.path));
+    for (const tag of catalog.tags) add('标签 · ' + (catalog.tagSpacesSupported ? tagLabels.get(tag.id) : tag.path),
+      () => nav.selectTag(tag.path, catalog.tagSpacesSupported ? tag.id : undefined));
   }
   const choose = (i: number) => {
     if (!entries[i]) return;

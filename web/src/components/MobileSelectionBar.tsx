@@ -96,7 +96,8 @@ function DesktopPickers({ button }: { button: string }) {
       className="lumina-popover-in absolute top-full left-1/2 -translate-x-1/2 mt-2 z-40 w-80 max-h-[min(65dvh,30rem)] overflow-y-auto rounded-2xl border border-[var(--lumina-border)] bg-[var(--lumina-surface)] shadow-xl p-3 text-sm backdrop-blur-xl">
       {active === 'move' && <MovePicker variant="popover" close={close} />}
       {active === 'rate' && <RatingPicker variant="popover" onSelectRating={rating => { close(); void sel.handleBatchAction('rate', { rating }); }} />}
-      {active === 'tag' && <TagPickerContent variant="popover" tags={catalog.tags} onApplyTag={(action, tagPath) => { close(); void sel.handleBatchAction(action, { tagPath }); }} />}
+      {active === 'tag' && <TagPickerContent variant="popover" tags={catalog.tags} tagSpacesSupported={catalog.tagSpacesSupported}
+        onApplyTag={(action, edit) => { close(); void sel.handleBatchAction(action, edit); }} />}
     </div>}
   </div>;
 }
@@ -297,6 +298,7 @@ export const MobileSelectionBar: React.FC = () => {
                 <div className="text-sm font-semibold">
                   {sheet === 'move' ? `移动 / 复制 ${selectedCount} 项到相册目录`
                     : sheet === 'album' ? `加入精选集 · ${selectedCount} 项`
+                    : sheet === 'tag' ? `整理标签 · ${selectedCount} 项`
                     : sheet === 'organize' ? `整理已选 ${selectedCount} 项`
                     : `更多操作（已选 ${selectedCount} 项）`}
                 </div>
@@ -333,11 +335,14 @@ export const MobileSelectionBar: React.FC = () => {
                     </button>
                   )}
 
-                  <div className="space-y-2">
-                    <div className="text-[11px] font-medium text-zinc-500 flex items-center gap-1"><Tag className="w-3.5 h-3.5 text-emerald-500" />批量标签</div>
-                    <TagPickerContent variant="sheet" tags={catalog.tags} onApplyTag={(action, tagPath) => { setSheet(null); void sel.handleBatchAction(action, { tagPath }); }} />
-                  </div>
                 </>
+              )}
+              {(sheet === 'tag' || sheet === 'organize') && catalog.canEdit && (
+                <div className="space-y-2">
+                  {sheet === 'organize' && <div className="text-[11px] font-medium text-zinc-500 flex items-center gap-1"><Tag className="w-3.5 h-3.5 text-emerald-500" />批量标签</div>}
+                  <TagPickerContent variant="sheet" tags={catalog.tags} tagSpacesSupported={catalog.tagSpacesSupported}
+                    onApplyTag={(action, edit) => { setSheet(null); void sel.handleBatchAction(action, edit); }} />
+                </div>
               )}
 
               {sheet === 'more' && (

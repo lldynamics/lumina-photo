@@ -106,7 +106,10 @@ export interface MediaAlbumRef {
   name: string;
 }
 
+export type TagSpace = 'shared' | 'protected' | 'personal';
+
 export interface MediaTagRef {
+  space?: TagSpace;
   id: number;
   path: string;
   color: string | null;
@@ -255,6 +258,8 @@ export interface ThumbBatchHeader {
 }
 
 export interface MediaFilterParams {
+  tagId?: number;
+  requireTagId?: boolean;
   groupPhotosOnly?: boolean;
   outsideAlbumsOnly?: boolean;
   city?: string;
@@ -311,6 +316,7 @@ export interface AlbumNode {
 }
 
 export interface TagItem {
+  space?: TagSpace;
   id: number;
   path: string;
   color: string | null;
@@ -712,6 +718,8 @@ export type BatchActionType =
   | 'restore';
 
 export interface BatchActionRequest {
+  tagId?: number;
+  expectedTagPath?: string;
   expectedEditPages?: string[];
   requireAll?: boolean;
   expectedSourceVersions?: Record<string, string>;
@@ -1016,6 +1024,10 @@ export interface BackupRestoreResult {
   restoredAlbums: number;
   albumConflicts: number;
   restoredTags: number;
+  skippedPrivateMedia: number;
+  legacyPrivacy: boolean;
+  skippedTags: number;
+  skippedTagLinks: number;
   restoredSmartAlbums: number;
   restoredPeople: number;
   restoredFaces: number;

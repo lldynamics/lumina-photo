@@ -449,10 +449,11 @@ struct AlbumPhotos: View {
     }
 
     var body: some View {
-        GalleryWall(grid: grid, album: link, paging: ViewerPaging(snapshot: { grid }, available: { previous in
+        GalleryWall(grid: grid, album: link.wallAlbum, paging: ViewerPaging(snapshot: { grid }, available: { previous in
             guard let page else { return false }
             return previous ? page.start > 0 : page.remaining > 0
-        }, load: { previous in await load(more: true, newer: previous) }), bulk: SelectionSource(title: link.title + " · 拍摄时间") { span, progress in
+        }, load: { previous in await load(more: true, newer: previous) }),
+                    bulk: SelectionSource(title: (link.wallAlbum?.title ?? String(localized: "标签")) + " · 拍摄时间") { span, progress in
             guard !loading, problem == nil else { throw TransferError.unavailable }
             if let page {
                 guard let api = store.api, !store.offline else { throw TransferError.unavailable }
@@ -564,7 +565,7 @@ struct AlbumPhotos: View {
                 else if let ids = link.ids { next = GalleryPage(ids: ids, filter: [:]) }
                 else { next = try await api.selection(link.filter) }
                 guard isCurrent() else { return }
-                if !more {
+                if !more, link.wallAlbum != nil {
                     let key = "wall." + (store.visibleScope?.uuidString ?? "device") + ".album." + link.id
                     next.center(on: UserDefaults.standard.object(forKey: key + ".remote") as? Int)
                 }

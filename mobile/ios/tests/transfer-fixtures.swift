@@ -8,7 +8,7 @@ enum MediaKindFilter:String {case all}
 enum DateRangeFilter:String {case all}
 enum TransferError:Error {
     case unavailable, changedTarget, permission, inaccessibleAsset, changedAsset
-    case pairingRequired
+    case pairingRequired, expiredUploadTicket, rejected(Int)
 }
 enum Access {case readWrite}
 enum Auth {case authorized,limited}
@@ -465,6 +465,8 @@ struct TransferFixtures {
     }
 
     @MainActor static func main() async throws {
+        precondition(UploadModel.isTemporary(TransferError.expiredUploadTicket))
+        precondition(!UploadModel.isTemporary(TransferError.rejected(401)))
         galleryUpdates()
         try await receiverStatusTransitions()
         try await singleBackup()

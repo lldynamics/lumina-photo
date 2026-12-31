@@ -8,6 +8,7 @@ import { batchCatalogChange } from '../lib/catalogRefresh';
 import { flattenFolderTrees } from '../lib/folderTree';
 import { formatTrashRestoreResult } from '../lib/format';
 import { completeSelectionRange, recordRecentFolderKey, type SelectionOrderLoader } from '../lib/mobileOrganize';
+import type { BatchEditOptions } from '../lib/tagEdits';
 import type { BatchActionType, DuplicateReview, MediaItem } from '../lib/types';
 import { useCatalog } from './CatalogContext';
 import { createAppContext } from './createAppContext';
@@ -41,6 +42,7 @@ function useSelectionActionsController(deps: {
   setInlineMutation: React.Dispatch<React.SetStateAction<TimelineInlineMutation | null>>;
 }) {
   const catalog = useCatalog();
+  const { isCurrent: currentAccess } = catalog;
   const ask = useConfirm(catalog.isCurrent);
   const nav = useNavigation();
   const latestRef = useRef({ catalog, nav });
@@ -113,9 +115,9 @@ function useSelectionActionsController(deps: {
     };
 
     const runBatchOnIds = async (
-      ids: number[], action: BatchActionType, extra?: { rating?: number; albumId?: number; tagPath?: string },
+      ids: number[], action: BatchActionType, extra?: BatchEditOptions,
     ) => {
-      if (ids.length === 0) return;
+      if (!ids.length || !mounted.current || !currentAccess()) return;
       await withBatchLock(async () => {
         const { catalog: cat } = latestRef.current;
         try {
@@ -288,7 +290,7 @@ function useSelectionActionsController(deps: {
       showTrashRestoreResult,
       showTrashUndo,
       runBatchOnIds,
-      handleBatchAction: (action: BatchActionType, extra?: { rating?: number; albumId?: number; tagPath?: string }) =>
+      handleBatchAction: (action: BatchActionType, extra?: BatchEditOptions) =>
         runBatchOnIds(Array.from(deps.selectedIdsRef.current), action, extra),
       moveMediaToFolder,
       moveSelectionToFolder: (libId: number, fp: string, mode: 'move' | 'copy') =>
@@ -417,7 +419,7 @@ function useSelectionActionsController(deps: {
         deps.orderedIdsRef.current = [];
       },
     };
-  }, [ask, deps]);
+  }, [ask, deps, currentAccess]);
 }
 
 export interface SelectionStateValue {
@@ -458,7 +460,7 @@ export const SelectionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [
     scope,
     nav.section, nav.activeFolder?.libraryId, nav.activeFolder?.folderPath, nav.includeSubfolders,
-    nav.activeAlbumId, nav.activePersonId, nav.activeSmartAlbumId, nav.activeTagPath,
+    nav.activeAlbumId, nav.activePersonId, nav.activeSmartAlbumId, nav.activeTagPath, nav.activeTagId,
     nav.advanced, nav.mediaTypeFilter, nav.minRating, nav.screenshotsOnly, nav.debouncedSearch, nav.searchMode,
   ]);
 

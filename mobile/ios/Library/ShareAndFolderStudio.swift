@@ -549,6 +549,7 @@ struct NASCollectionDeletionSheet: View {
             Form {
                 Section {
                     Text(request.title).font(.headline)
+                    if let space = request.tagSpace { Text(space.label + " #\(request.id)") }
                     Text(request.api.session.displayName).foregroundStyle(.secondary)
                 }
                 if let preview {
@@ -570,6 +571,8 @@ struct NASCollectionDeletionSheet: View {
                     } footer: {
                         if album {
                             Text("相册及所有子相册的分组和分享链接将永久删除，其他成员也会受到影响。")
+                        } else if request.tagSpace == .personal {
+                            Text("仅永久移除你的个人标签及其子标签。")
                         } else {
                             Text("标签及所有子标签将从关联项目上永久移除，其他成员也会受到影响。")
                         }

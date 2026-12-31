@@ -36,10 +36,16 @@ function createZipValidationTransform(maxBytes: number, expectedSize: number, ex
 
 /** Pure-Node ZIP central directory parser + Deflate/Store extractor for a single entry. */
 export async function extractZipEntryToFile(zipPath: string, targetName: string, destPath: string | null, signal?: AbortSignal): Promise<boolean> {
+  return (await extractUniqueZipEntry(zipPath, [targetName], destPath, signal)) !== null;
+}
+
+/** Resolve all compatible names in the same central-directory pass. An
+ * archive with both a legacy and a current database is ambiguous. */
+export async function extractUniqueZipEntry(zipPath: string, targetNames: readonly string[], destPath: string | null, signal?: AbortSignal): Promise<string | null> {
   const fh = await fsPromises.open(zipPath, 'r');
   try {
     const fileSize = (await fh.stat()).size;
-    if (fileSize < 22) return false;
+    if (fileSize < 22) return null;
 
     const tailLen = Math.min(fileSize, 65557);
     const tailBuf = Buffer.alloc(tailLen);
@@ -111,7 +117,7 @@ export async function extractZipEntryToFile(zipPath: string, targetName: string,
       }
       ptr += 46 + fnLen + extraLen + commentLen;
 
-      if (entryName === targetName || path.posix.basename(entryName) === targetName) {
+      if (targetNames.includes(entryName) || targetNames.includes(path.posix.basename(entryName))) {
         if (found) throw new Error('ZIP 中存在多个同名数据库条目');
         if ((flags & 1) !== 0) throw new Error('不支持加密的 ZIP 条目');
         if (!Number.isSafeInteger(compSize) || !restorableSize(uncompSize) || !Number.isSafeInteger(localHeaderOffset)) {
@@ -121,7 +127,7 @@ export async function extractZipEntryToFile(zipPath: string, targetName: string,
       }
     }
 
-    if (!found) return false;
+    if (!found) return null;
 
     const lfhBuf = Buffer.alloc(30);
     if ((await fh.read(lfhBuf, 0, 30, found.localOffset)).bytesRead !== 30) throw new Error('ZIP 本地文件头截断');
@@ -145,7 +151,7 @@ export async function extractZipEntryToFile(zipPath: string, targetName: string,
     if (found.compSize === 0) {
       if (found.uncompSize !== 0 || found.crc !== 0) throw new Error('ZIP 空条目校验失败');
       if (destPath) await fsPromises.writeFile(destPath, Buffer.alloc(0));
-      return true;
+      return path.posix.basename(found.name);
     }
 
     if (destPath && found.uncompSize > 0) {
@@ -160,7 +166,7 @@ export async function extractZipEntryToFile(zipPath: string, targetName: string,
       const validator = createZipValidationTransform(MAX_RESTORE_ENTRY_BYTES, found.uncompSize, found.crc);
       if (found.method === 0) await pipeline(srcStream, validator, outStream, { signal });
       else await pipeline(srcStream, zlib.createInflateRaw(), validator, outStream, { signal });
-      return true;
+      return path.posix.basename(found.name);
     } catch (error) {
       if (destPath) await fsPromises.rm(destPath, { force: true }).catch(() => debugFallback('zipExtractor.removePartialEntry'));
       throw error;

@@ -39,6 +39,7 @@ export interface LightboxProps {
   folderTrees?: LibraryFolderTree[];
   albums?: AlbumNode[];
   tags?: TagItem[];
+  tagSpacesSupported?: boolean;
   shareToken?: string;
   allowDownload?: boolean;
   readOnly?: boolean;

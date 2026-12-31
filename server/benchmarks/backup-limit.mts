@@ -25,7 +25,7 @@ try {
     for (let i = 0; i < 101; i++) insert.run(chunk);
     const archive = await createBackupArchive(cfg, db);
     const restored = path.join(root, 'restored.db');
-    assert.ok(await extractZipEntryToFile(path.join(cfg.backupsDir, archive.filename), 'lumina.db', restored));
+    assert.ok(await extractZipEntryToFile(path.join(cfg.backupsDir, archive.filename), 'lumina-v5.db', restored));
     const bytes = (await fs.stat(restored)).size;
     assert.ok(bytes >= 101 * chunk && bytes <= 2 ** 31);
     const copy = new DatabaseSync(restored, { readOnly: true });

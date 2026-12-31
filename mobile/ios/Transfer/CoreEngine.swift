@@ -478,7 +478,7 @@ extension UploadModel {
             var blocking = temporary || error is QueueStorageError || error is URLError
             if let te = error as? TransferError {
                 switch te {
-                case .rateLimited, .insufficientStorage, .localStorage, .changedTarget, .rejected(401), .rejected(403):
+                case .rateLimited, .insufficientStorage, .localStorage, .changedTarget, .changedUploadKey, .rejected(401), .rejected(403):
                     blocking = true
                 default: break
                 }

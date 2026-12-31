@@ -1,12 +1,13 @@
 import type React from 'react';
 import {
   CalendarClock, Columns2, Copy, Crop, Download, Eye, Film, FolderArchive, FolderInput,
-  FolderPlus, Heart, Lock, Pencil, RotateCcw, RotateCw, Share2, Star, Trash2, Upload,
+  FolderPlus, Heart, Lock, Pencil, RotateCcw, RotateCw, Share2, Star, Tag, Trash2, Upload,
 } from 'lucide-react';
 import type { ContextMenuEntry } from '../components/ContextMenu';
 import type { ExportTarget } from '../components/ExportModal';
 import { api } from './api';
 import { mediaLiveBundleUrl, mediaLiveVideoUrl, mediaOriginalUrl } from './format';
+import type { BatchEditOptions } from './tagEdits';
 import type { ActiveFolderSelection, BatchActionType, MediaItem, NavSection } from './types';
 
 export type AppContextMenuState =
@@ -41,7 +42,8 @@ export interface BuildContextMenuArgs {
   onOpenFolderPrivacy?: (libraryId: number, folderPath: string) => void;
   onSelectFolderAlbum?: (libraryId: number, folderPath: string) => void;
   onDeleteFolderAlbum: (libraryId: number, folderPath: string) => void;
-  onRunBatch: (ids: number[], action: BatchActionType, extra?: { rating?: number; albumId?: number; tagPath?: string }) => Promise<void>;
+  onRunBatch: (ids: number[], action: BatchActionType, extra?: BatchEditOptions) => Promise<void>;
+  onOpenTags: (ids: number[]) => void;
   onRequestPurge: (ids: number[]) => void;
   onOpenLightbox: (item: MediaItem, orderedItems: MediaItem[]) => void;
   onOpenLightboxCrop?: (item: MediaItem, orderedItems: MediaItem[]) => void;
@@ -232,6 +234,7 @@ export function buildContextMenuView(args: BuildContextMenuArgs): { header: stri
         </div>
       ),
     },
+    itemEntry('添加或移除标签...', <Tag className="w-3.5 h-3.5 text-emerald-500" />, () => args.onOpenTags(targetIds)),
     itemEntry('修正拍摄时间 / 地点...', <CalendarClock className="w-3.5 h-3.5 text-sky-500" />, () => args.onOpenBatchDate(targetIds, item)),
   );
 

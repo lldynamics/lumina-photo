@@ -2,6 +2,16 @@ import Foundation
 
 // MARK: - Background URLSession Upload Runner
 
+// A large upload can have several files and chunks in flight. Only hold one
+// frame's plaintext and ciphertext in memory at a time, off the main actor.
+private actor UploadSealer {
+    func write(_ seal: SealedUpload, source: URL, ticket: String, output: URL) throws {
+        try Task.checkCancellation()
+        do { try seal.seal(file: source, ticket: ticket, to: output) }
+        catch SealedUpload.Failure.changedSource { throw TransferError.changedAsset }
+    }
+}
+
 // sessionLock serializes access to the lazy sessions. lock protects pending uploads and
 // finish events. Only the callback that removes a pending entry may resume its continuation.
 final class BackgroundUploadRunner: NSObject, URLSessionTaskDelegate, URLSessionDataDelegate, @unchecked Sendable {
@@ -33,6 +43,7 @@ final class BackgroundUploadRunner: NSObject, URLSessionTaskDelegate, URLSession
     private var finishedEvents = Set<String>()
     private let sessionLock = NSLock()
     private let launchID = UUID().uuidString
+    private let sealer = UploadSealer()
 
     private func makeBackgroundSession(identifier: String, allowsCellular: Bool) -> URLSession {
         let cfg = URLSessionConfiguration.background(withIdentifier: identifier)
@@ -113,19 +124,46 @@ final class BackgroundUploadRunner: NSObject, URLSessionTaskDelegate, URLSession
         }
     }
 
+    // Requests with credentials and original bytes always use the ephemeral
+    // session. Its delegate can refuse a redirect before a second request.
     func uploadFile(
         _ fileURL: URL,
         request: URLRequest,
-        useBackground: Bool,
         onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws -> (Data, URLResponse) {
-        let background = useBackground && lock.withLock { redirects.allowsBackground(request.url) }
+        let session = sessionLock.withLock { fgSession }
+        let task = session.uploadTask(with: request, fromFile: fileURL)
+        return try await run(session, task: task, requestedURL: request.url, onProgress: onProgress)
+    }
+
+    // This is the only path that submits files to a system-managed session.
+    // Neither the caller's request nor its source file can reach uploadTask.
+    func uploadSealed(
+        _ seal: SealedUpload, source: URL, stageDir: URL, base: URL, ticket: String,
+        allowsCellular: Bool, checkBackgroundAccess: @Sendable () throws -> Bool,
+        onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
+    ) async throws -> (Data, URLResponse) {
+        let request = try seal.backgroundRequest(base: base, ticket: ticket, allowsCellular: allowsCellular)
+        let output = stageDir.appending(path: "sealed-" + UUID().uuidString + ".bin")
+        defer { try? FileManager.default.removeItem(at: output) }
+        try await sealer.write(seal, source: source, ticket: ticket, output: output)
+        try Task.checkCancellation()
+        let confirmed = try checkBackgroundAccess()
+        let background = confirmed && lock.withLock { redirects.allowsBackground(request.url) }
         let (session, task) = sessionLock.withLock {
-            let session = background ? (request.allowsCellularAccess ? bgCellularSession : bgWifiSession) : fgSession
-            let task = session.uploadTask(with: request, fromFile: fileURL)
+            let session = background ? (allowsCellular ? bgCellularSession : bgWifiSession) : fgSession
+            let task = session.uploadTask(with: request, fromFile: output)
             task.taskDescription = launchID
             return (session, task)
         }
+        let bytes = Int64(seal.request.bytes)
+        return try await run(session, task: task, requestedURL: request.url) { sent, _ in
+            onProgress?(min(bytes, sent), bytes)
+        }
+    }
+
+    private func run(_ session: URLSession, task: URLSessionUploadTask, requestedURL: URL?,
+                     onProgress: (@Sendable (Int64, Int64) -> Void)?) async throws -> (Data, URLResponse) {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
@@ -137,7 +175,7 @@ final class BackgroundUploadRunner: NSObject, URLSessionTaskDelegate, URLSession
                 }
                 pending[TaskKey(session, task)] = PendingUpload(
                     continuation: continuation,
-                    requestedURL: request.url,
+                    requestedURL: requestedURL,
                     buffer: Data(),
                     onProgress: onProgress
                 )

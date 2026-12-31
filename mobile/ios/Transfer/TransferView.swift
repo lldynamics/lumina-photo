@@ -719,9 +719,9 @@ struct TransferView: View {
                     if enable { Task { await manager.enableNotifications() } } else { manager.rules.notifications = false }
                 }))
                 Toggle("上传时保持屏幕常亮", isOn: $work.keepScreenAwake)
-                Toggle("后台会话传输", isOn: $work.useBackgroundSession)
-                Text("后台传输前会核对接收端。iOS 仍可能自动跟随上传地址的重定向，仅在确认接收端和反向代理均不重定向上传请求时开启。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                BackgroundTransferSettings(work: work, endpoint: endpoint, token: token)
+                    .id(work.queueGeneration)
+                    .disabled(work.checkingStatus)
                 if work.cachedCount > 0 {
                     Button("清除本机增量缓存（当前目标 \(work.cachedCount) 项）") { work.clearSyncCache() }
                 }
@@ -840,5 +840,133 @@ struct TransferView: View {
                              queueFilter = state
                              navigate(.queue)
                          }, releasePhotosLink: releasePhotosLink)
+    }
+}
+
+private struct BackgroundTransferSettings: View {
+    @ObservedObject var work: UploadModel
+    let endpoint: String
+    let token: String
+    @Environment(\.scenePhase) private var scene
+    @State private var checking = false
+    @State private var proposal: Proposal?
+    @State private var compared = false
+    @State private var issue: String?
+
+    private struct Proposal: Identifiable {
+        let id: UUID // Pairing generation at the start of the foreground request.
+        let scope: String
+        let key: String
+        let fingerprint: String
+        let previous: String?
+    }
+
+    private var scope: String? { work.transferRules.expectedScope(for: endpoint) }
+
+    var body: some View {
+        let enabled = work.useBackgroundSession
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("后台会话传输", isOn: Binding(get: { enabled }, set: { requested in
+                issue = nil
+                if requested { checking = true }
+                else if let scope { work.disableBackgroundSession(scope: scope) }
+            }))
+            .accessibilityIdentifier("backup.sealedTransfer")
+            .disabled(endpoint.isEmpty || token.isEmpty || checking || scene != .active)
+            if checking {
+                ProgressView("正在核对主接收端身份…")
+            } else if enabled {
+                Button("重新核对 NAS 公钥指纹") { issue = nil; checking = true }
+                    .buttonStyle(.borderless)
+            } else if work.needsBackgroundConfirmation {
+                Text("升级后，旧版后台会话设置已停用。请重新核对 NAS 公钥指纹。自动备份设置不变。")
+                    .font(.footnote).foregroundStyle(.orange)
+            }
+            if let issue { Text(issue).font(.footnote).foregroundStyle(.orange) }
+            Text("只将加密后的上传内容交给 iOS 后台会话。未确认公钥或使用旧版接收端时，自动备份可继续使用普通会话。")
+                .font(.footnote).foregroundStyle(.secondary)
+            Text("后台传输前会核对接收端。iOS 仍可能自动跟随上传地址的重定向，仅在确认接收端和反向代理均不重定向上传请求时开启。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        .task(id: checking) {
+            guard checking else { return }
+            await requestPin()
+        }
+        .onChange(of: scene) { _, phase in
+            if phase == .background { checking = false; proposal = nil }
+        }
+        .sheet(item: $proposal) { review in
+            NavigationStack {
+                Form {
+                    Section("主接收端") { Text(verbatim: endpoint).textSelection(.enabled) }
+                    Section("公钥指纹（SHA-256）") {
+                        if let previous = review.previous, previous != review.key {
+                            Text("NAS 公钥已变化。请先向管理员确认更换原因，再核对新指纹。")
+                                .foregroundStyle(.orange)
+                        }
+                        Text("请在 NAS 本机查询指纹，或向管理员核对下方完整 SHA-256 指纹。若不一致，请取消。")
+                        Text(verbatim: review.fingerprint)
+                            .font(.system(.body, design: .monospaced))
+                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                            .accessibilityIdentifier("backup.receiverFingerprint")
+                    }
+                    Section {
+                        Toggle("我已核对完整指纹，确认一致", isOn: $compared)
+                        Button("保存公钥并开启后台会话") { approve(review) }
+                            .disabled(!compared || scene != .active || work.running || work.checkingStatus)
+                    }
+                }
+                .navigationTitle("核对 NAS 身份").navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { proposal = nil } }
+                }
+            }
+        }
+    }
+
+    private func checkPairing(_ generation: UUID, scope expected: String) throws {
+        guard scene == .active, UIApplication.shared.applicationState == .active,
+              generation == work.queueGeneration, !expected.isEmpty, scope == expected,
+              endpoint == work.queueEndpoint, endpoint == CredentialStore.loadEndpoint(),
+              !token.isEmpty, try CredentialStore.readToken() == token else { throw TransferError.changedTarget }
+    }
+
+    private func requestPin() async {
+        defer { if !Task.isCancelled { checking = false } }
+        do {
+            try Task.checkCancellation()
+            let generation = work.queueGeneration
+            guard let scope else { throw TransferError.pairingRequired }
+            try checkPairing(generation, scope: scope)
+            // Initial trust always starts at the primary endpoint, never an
+            // alternate, a cached status, a scanned code, or a background job.
+            let client = try NASClient(endpoint: endpoint, token: token)
+            guard try work.expectedUploadScope(client) == scope else { throw TransferError.changedTarget }
+            let previous = try CredentialStore.readBackgroundPin(scope: scope)
+            let status = try await client.fetchStatus()
+            try Task.checkCancellation()
+            try checkPairing(generation, scope: scope)
+            let target = client.scope(for: status)
+            guard target.stable, target.key == scope else { throw TransferError.changedTarget }
+            guard let key = status.sealedUploadKey, let fingerprint = try? SealedUpload.fingerprint(serverKey: key) else {
+                issue = String(localized: "未取得有效的后台上传公钥。请更新 NAS 接收端后重试。自动备份可继续使用普通会话。")
+                return
+            }
+            _ = try client.boundForWriting(status)
+            compared = false
+            proposal = Proposal(id: generation, scope: scope, key: key, fingerprint: fingerprint, previous: previous)
+        } catch {
+            if !Task.isCancelled { issue = TransferRules.connectionError(error) }
+        }
+    }
+
+    private func approve(_ review: Proposal) {
+        defer { proposal = nil }
+        guard compared, review.id == proposal?.id, review.key == proposal?.key, !work.running, !work.checkingStatus else { return }
+        do {
+            try checkPairing(review.id, scope: review.scope)
+            try work.confirmBackgroundSession(scope: review.scope, key: review.key, previous: review.previous)
+            issue = nil
+        } catch { issue = error.localizedDescription }
     }
 }

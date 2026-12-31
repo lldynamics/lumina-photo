@@ -12,14 +12,13 @@ import { indexedSourceHash } from '../db/restoreIdentity.js';
 import { editPageVersion } from '../db/timelineQueries.js';
 import {
   cloneMediaRow,
-  getMediaDetail,
   getMediaItemsByIds,
   recomputeOrganizedFlag,
   resolveEditOriginal,
   syncMediaFts,
   syncMediaFtsBatch,
 } from '../db/queries.js';
-import { getAllowedLibraryIds } from './auth.js';
+import { getAllowedLibraryIds, getPersonalTagOwner } from './auth.js';
 import { type OnlineMediaInfo, resolveScopedMediaIds, sendRouteError } from './routeUtils.js';
 import { computeFullHash } from '../media/dedup.js';
 import { refreshEditedPhotoIndex } from '../media/editedPhotoIndex.js';
@@ -171,7 +170,7 @@ export function registerMediaEditing(app: FastifyInstance, context: MediaContext
   const editedDetail = (req: FastifyRequest, id: number, allowed: number[] | null) => {
     const source = editSource(req, id);
     return {
-      ...getMediaDetail(db, id, allowed, readCurrentUnlocks(req))!,
+      ...context.readDetail(req, id, allowed)!,
       sourceVersion: source?.sourceVersion, contentKey: source?.contentKey,
     };
   };
@@ -269,7 +268,7 @@ export function registerMediaEditing(app: FastifyInstance, context: MediaContext
       const rot = await rotatePhotoFile(absPath, info.ext, angle as 90 | 180 | 270, await indexedEditHash(info));
       rememberEditedOriginal(db, id, info.libraryId, info.rootPath, info.relPath, rot);
       await refreshEditedPhotoIndex(db, cfg, { media: info, absPath, edit: { ...rot, orientation: 1, fullHash: rot.outputHash }, faceTransform: { rotate: angle } }, ai);
-      return { media: getMediaDetail(db, id, allowed, readCurrentUnlocks(req))!, originalBackup: rot.originalBackup, rotatedAngle: angle };
+      return { media: context.readDetail(req, id, allowed)!, originalBackup: rot.originalBackup, rotatedAngle: angle };
     });
   });
 
@@ -391,7 +390,7 @@ export function registerMediaEditing(app: FastifyInstance, context: MediaContext
                     createdAt: nowIso,
                     updatedAt: nowIso,
                   },
-                  { copyTagsFromId: id },
+                  { copyTagsFromId: id, personalOwner: getPersonalTagOwner(req) },
                 );
                 clearDeletedFoldersForActiveWrite(db, info.libraryId, folderPath);
                 recomputeOrganizedFlag(db, [createdId]);

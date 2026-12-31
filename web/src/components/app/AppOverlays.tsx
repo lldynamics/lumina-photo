@@ -4,6 +4,7 @@ import { useNavigation } from '../../context/NavigationContext';
 import { useOverlay } from '../../context/OverlayContext';
 import { useSelectionActions } from '../../context/SelectionContext';
 import { api } from '../../lib/api';
+import { mediaWithoutTags } from '../../lib/tagEdits';
 import { ToastStack } from './ToastStack';
 import { ContextMenu } from '../ContextMenu';
 import { ErrorBoundary } from '../ErrorBoundary';
@@ -75,12 +76,16 @@ export const AppOverlays: React.FC = () => {
               initialCropOpen={ov.lightboxInitialCrop}
               onClearInitialCrop={() => ov.setLightboxInitialCrop(false)}
               onNearBoundary={ov.lightboxBoundaryEnabled ? ov.handleLightboxNearBoundary : undefined}
-              onItemCreated={(created, sourceId) => {
+              onItemCreated={(detail, sourceId) => {
+                if (!catalog.isCurrent()) return;
+                const created = mediaWithoutTags(detail);
                 sel.loadedItemMapRef.current.set(created.id, created);
                 ov.setLightboxItems((prev) => [created, ...prev.filter((it) => it.id !== created.id)]);
                 ov.setLightboxId((cur) => (cur === sourceId ? created.id : cur));
               }}
-              onItemPatched={(updated) => {
+              onItemPatched={(detail) => {
+                if (!catalog.isCurrent()) return;
+                const updated = mediaWithoutTags(detail);
                 sel.loadedItemMapRef.current.set(updated.id, updated);
                 ov.setLightboxItems((prev) => prev.map((it) => (it.id === updated.id ? { ...it, ...updated } : it)));
                 nav.patchSemanticMedia(updated);
@@ -121,7 +126,7 @@ export const AppOverlays: React.FC = () => {
               onMoveToFolder={(mediaId, libId, fp) => sel.moveMediaToFolder([mediaId], libId, fp, 'move', true)}
               onSetFolderCover={catalog.setFolderCover}
               onJumpToPerson={nav.jumpToPerson}
-              onFindVisualSimilar={(source) => void nav.runSemanticSearch({ source })}
+              onFindVisualSimilar={(source) => void nav.runSemanticSearch({ source: mediaWithoutTags(source) })}
               onMutated={({ change, structural, stats: updatedStats }) => {
                 const filterMayExclude = STRUCTURAL_SECTIONS.has(nav.section) ||
                   nav.hasFilters || Boolean(nav.debouncedSearch) || Boolean(structural);
@@ -132,6 +137,7 @@ export const AppOverlays: React.FC = () => {
                 });
               }}
               folderTrees={catalog.folderTrees} albums={catalog.albums} tags={catalog.tags}
+              tagSpacesSupported={catalog.tagSpacesSupported}
               readOnly={!catalog.canEdit || nav.section === 'trash'}
               defaultSlideshowIntervalSec={catalog.preferences.slideshowIntervalSec}
               defaultShowFaceBoxes={catalog.preferences.showFaceBoxesDefault}
@@ -254,7 +260,7 @@ export const AppOverlays: React.FC = () => {
               }}
               onToggleFavorite={async (item) => {
                 try {
-                  const updated = await api.updateMedia(item.id, { isFavorite: !item.isFavorite });
+                  const updated = mediaWithoutTags(await api.updateMedia(item.id, { isFavorite: !item.isFavorite }));
                   if (!catalog.isCurrent()) return;
                   sel.loadedItemMapRef.current.set(updated.id, updated);
                   ov.setCompareItems((prev) =>

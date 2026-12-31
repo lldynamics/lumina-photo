@@ -5,6 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isMainThread } from 'node:worker_threads';
+import { isCaseInsensitiveDirectory, isPathCoveredByRule } from '../media/folderPrivacy.js';
 import { filesystemCaseFold, privacyCaseFold, privacyExactPath, replaceFolderPrefix } from './privacyCaseFold.js';
 
 let sqliteSupportVerified = false;
@@ -50,6 +51,14 @@ export function registerPathFunctions(db: DatabaseSync): void {
   db.function('lumina_privacy_exact', { deterministic: true }, (value) =>
     typeof value === 'string' ? privacyExactPath(value) : null,
   );
+  // The SQL caller has already matched library IDs. Use the same volume
+  // rules as foreground privacy checks, including canonical spellings.
+  db.function('lumina_tag_folder_match', (root, folder, rule) => {
+    if (typeof root !== 'string' || typeof folder !== 'string' || typeof rule !== 'string') return 1;
+    return Number(isPathCoveredByRule(0, folder, {
+      libraryId: 0, folderPath: rule, caseInsensitive: isCaseInsensitiveDirectory(root),
+    }));
+  });
   pathFunctions.add(db);
 }
 

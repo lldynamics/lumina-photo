@@ -203,6 +203,76 @@ struct BatchDateSheet: View {
     }
 }
 
+// The catalog and its capability are valid only for the access that fetched them.
+@MainActor
+struct TagSession {
+    let api: GalleryAPI
+    let catalog: MediaTagCatalog
+
+    private func checkAccess(_ store: GalleryStore) throws {
+        try Task.checkCancellation()
+        guard api.matchesAccess(store.api), !store.offline, !api.session.isLocked,
+              !api.session.isReadOnly else { throw GalleryError.access }
+    }
+
+    func apply(to targets: [RemotePhoto], path: String, space: MediaTag.Space, selected: MediaTag?,
+               remove: Bool, assigned: [MediaTag] = [], store: GalleryStore) async throws -> Int? {
+        try checkAccess(store)
+        guard !remove || selected != nil else { throw GalleryError.invalid }
+        let existing: MediaTagEdit?
+        if remove, targets.count == 1, let selected, catalog.detailRemovals(assigned).contains(selected) {
+            existing = .identified(selected)
+        } else {
+            existing = try catalog.edit(path: path, space: space, selected: selected)
+        }
+        let pages = try await api.checkMetadataTargets(targets)
+        try checkAccess(store)
+        let edit: MediaTagEdit
+        if let existing {
+            edit = existing
+        } else {
+            let updated = try await api.createTag(path: path, space: space, catalog: catalog)
+            try checkAccess(store)
+            edit = .identified(try updated.created(path: path, space: space))
+        }
+        try await api.batchTag(targets.map(\.id), edit: edit, remove: remove, expectedEditPages: pages)
+        try checkAccess(store)
+        switch edit {
+        case .identified(let tag): return tag.id
+        case .byPath: return selected?.id
+        }
+    }
+}
+
+struct NewTagFields: View {
+    let spaces: Bool
+    let prompt: LocalizedStringKey
+    let action: LocalizedStringKey
+    let submit: @MainActor (String, MediaTag.Space) async -> Bool
+    @State private var path = ""
+    @State private var space = MediaTag.Space.personal
+
+    var body: some View {
+        if spaces {
+            Picker("标签范围", selection: $space) {
+                Text(MediaTag.Space.personal.label).tag(MediaTag.Space.personal)
+                Text(MediaTag.Space.shared.label).tag(MediaTag.Space.shared)
+            }.pickerStyle(.segmented)
+        }
+        HStack {
+            TextField(prompt, text: $path)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            let clean = MediaTag.normalizedPath(path)
+            Button(action) {
+                let selected = spaces ? space : .shared
+                Task { if await submit(clean, selected) { path = "" } }
+            }.disabled(clean.isEmpty)
+        }
+        .onChange(of: spaces) { _, _ in path = ""; space = .personal }
+    }
+}
+
 struct BatchTagAndRateSheet: View {
     @Environment(GalleryStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -211,8 +281,7 @@ struct BatchTagAndRateSheet: View {
 
     @State private var owner: UUID?
     @State private var rating = 0
-    @State private var allTags = [MediaTag]()
-    @State private var newTag = ""
+    @State private var session: TagSession?
     @State private var loading = true
     @State private var busy = false
     @State private var issue: String?
@@ -241,37 +310,44 @@ struct BatchTagAndRateSheet: View {
                                 .disabled(busy)
                         }
                     }
-                    Section("批量添加新标签") {
-                        HStack {
-                            TextField("输入标签，如 家庭/出游", text: $newTag)
-                                .textInputAutocapitalization(.never)
-                            Button("打标签") { Task { await mutateTag(newTag, remove: false) } }
-                                .disabled(MediaTag.normalizedPath(newTag).isEmpty || busy)
+                    if let session {
+                        Section("批量添加新标签") {
+                            NewTagFields(spaces: session.catalog.supportsSpaces, prompt: "输入标签，如 家庭/出游", action: "打标签") { path, space in
+                                await mutateTag(path, space: space)
+                            }
                         }
                     }
                     if let issue { Text(issue).foregroundStyle(.red).font(.footnote) }
                     Section("对已选项目添加或移除现有标签") {
                         if loading { ProgressView() }
-                        else if allTags.isEmpty { Text("暂无现有标签").foregroundStyle(.secondary) }
-                        else {
-                            ForEach(allTags) { tag in
+                        else if let session {
+                            if session.catalog.tags.isEmpty { Text("暂无现有标签").foregroundStyle(.secondary) }
+                            ForEach(session.catalog.tags) { tag in
                                 HStack {
-                                    Label(tag.path, systemImage: "tag").lineLimit(1)
+                                    Label(tag.displayName, systemImage: "tag")
                                     Spacer()
-                                    Button("添加") { Task { await mutateTag(tag.path, remove: false) } }
+                                    Button("添加") {
+                                        Task { _ = await mutateTag(tag.path, space: tag.visibility, selected: tag) }
+                                    }
                                         .buttonStyle(.bordered).controlSize(.small).disabled(busy)
-                                    Button("移除", role: .destructive) { Task { await mutateTag(tag.path, remove: true) } }
+                                    Button("移除", role: .destructive) {
+                                        Task { _ = await mutateTag(tag.path, space: tag.visibility, selected: tag, remove: true) }
+                                    }
                                         .buttonStyle(.bordered).controlSize(.small).disabled(busy)
                                 }
                             }
+                        } else {
+                            Button("重试") { Task { await loadTags() } }
                         }
                     }
                 }
             }
-            .disabled(busy)
+            .disabled(busy || store.api?.session.isReadOnly == true)
             .interactiveDismissDisabled(busy)
             .onAppear { owner = store.visibleScope }
             .onChange(of: store.visibleScope) { _, _ in dismiss() }
+            .onChange(of: store.api?.unlockEpoch) { _, _ in dismiss() }
+            .onChange(of: store.api?.connectionID) { _, _ in dismiss() }
             .navigationTitle("标签与评分").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() }.disabled(busy) } }
             .task { await loadTags() }
@@ -279,10 +355,14 @@ struct BatchTagAndRateSheet: View {
     }
 
     private func loadTags() async {
+        session = nil
         guard let api = store.api, !store.offline, !remoteIDs.isEmpty else { loading = false; return }
-        loading = true
+        loading = true; issue = nil
         defer { loading = false }
-        do { allTags = try await api.fetchTags() }
+        do {
+            let fresh = try await api.fetchTags()
+            if api.matchesAccess(store.api) { session = TagSession(api: api, catalog: fresh) }
+        }
         catch { issue = error.localizedDescription; await store.handle(error, scope: api.session.scope) }
     }
 
@@ -303,31 +383,47 @@ struct BatchTagAndRateSheet: View {
         }
     }
 
-    private func mutateTag(_ raw: String, remove: Bool) async {
-        let clean = MediaTag.normalizedPath(raw)
-        guard !clean.isEmpty, !busy, let api = store.api, !store.offline, owner == store.visibleScope, !remoteIDs.isEmpty else { return }
+    private func mutateTag(_ path: String, space: MediaTag.Space, selected: MediaTag? = nil, remove: Bool = false) async -> Bool {
+        guard !busy, let session, owner == store.visibleScope, !remoteIDs.isEmpty else { return false }
         busy = true; issue = nil
         defer { busy = false }
         do {
-            let pages = try await api.checkMetadataTargets(items.compactMap(\.remote))
-            guard api.matchesAccess(store.api), !store.offline else { throw GalleryError.expired }
-            try await api.batchTag(remoteIDs, tagPath: clean, remove: remove, expectedEditPages: pages)
+            _ = try await session.apply(to: items.compactMap(\.remote), path: path, space: space,
+                                        selected: selected, remove: remove, store: store)
+            await loadTags()
+            guard session.api.matchesAccess(store.api) else { return true }
             await store.refreshRemote()
-            newTag = ""
-            allTags = (try? await api.fetchTags()) ?? allTags
-            onDone(remove ? "已从 \(remoteIDs.count) 项移除「\(clean)」" : "已为 \(remoteIDs.count) 项添加「\(clean)」")
+            guard session.api.matchesAccess(store.api) else { return true }
+            let title = space == .shared ? path : space.label
+            onDone(remove ? "已从 \(remoteIDs.count) 项移除「\(title)」" : "已为 \(remoteIDs.count) 项添加「\(title)」")
+            return true
         } catch {
+            self.session = nil
             issue = error.localizedDescription
-            await store.handle(error, scope: api.session.scope)
+            await store.handle(error, scope: session.api.session.scope)
+            return false
         }
     }
 }
 
 struct TagsManagerView: View {
     @Environment(GalleryStore.self) private var store
-    @State private var tags = [MediaTag]()
+
+    var body: some View {
+        if let api = store.api, !api.session.isLocked, !store.offline {
+            TagsList(api: api).id(api.unlockEpoch).id(api.connectionID)
+        } else {
+            ContentUnavailableView("仅支持在线 NAS 项目", systemImage: "tag.slash")
+        }
+    }
+}
+
+private struct TagsList: View {
+    @Environment(GalleryStore.self) private var store
+    let api: GalleryAPI
+    @State private var catalog: MediaTagCatalog?
+    private var tags: [MediaTag] { catalog?.tags ?? [] }
     @State private var loading = true
-    @State private var newPath = ""
     @State private var deleting: NASCollectionDeletion?
     @State private var renaming: MediaTag?
     @State private var renameText = ""
@@ -336,52 +432,42 @@ struct TagsManagerView: View {
 
     var body: some View {
         List {
-            if store.api?.session.isReadOnly != true {
+            if let catalog, !api.session.isReadOnly {
                 Section("新建标签") {
-                    HStack {
-                        TextField("多级标签，例如 风景/海边", text: $newPath)
-                            .textInputAutocapitalization(.never)
-                        Button("创建") { Task { await create() } }
-                            .disabled(MediaTag.normalizedPath(newPath).isEmpty || busy || store.offline)
-                    }
+                    NewTagFields(spaces: catalog.supportsSpaces, prompt: "多级标签，例如 风景/海边",
+                                 action: "创建", submit: create)
+                        .disabled(loading || busy || store.offline)
                 }
             }
             if let issue { Text(issue).foregroundStyle(.red).font(.footnote) }
             Section("全部标签（\(tags.count)）") {
                 if loading {
                     ProgressView("正在载入标签…")
-                } else if tags.isEmpty {
+                } else if tags.isEmpty && issue == nil {
                     ContentUnavailableView("还没有标签", systemImage: "tag",
                         description: Text("在上方输入标签路径，支持用斜杠创建多级标签。"))
-                } else {
+                } else if let catalog {
                     ForEach(tags) { tag in
                         NavigationLink {
-                            AlbumPhotos(link: AlbumLink(
-                                id: "tag-\(tag.id)",
-                                title: tag.path,
-                                count: tag.itemCount ?? 0,
-                                symbol: "tag",
-                                filter: ["tagPath": tag.path]
-                            ))
+                            AlbumPhotos(link: tag.album(spaces: catalog.supportsSpaces))
                         } label: {
                             HStack {
-                                Label(tag.path, systemImage: "tag")
+                                Label(tag.displayName, systemImage: "tag")
                                 Spacer()
                                 Text("直接关联 \(tag.itemCount ?? 0) 项")
                                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                             }
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            if store.api?.session.isReadOnly != true {
+                            if !api.session.isReadOnly {
                                 Button("删除", role: .destructive) {
-                                    if let api = store.api {
-                                        deleting = NASCollectionDeletion(kind: .tag, id: tag.id, title: tag.path, api: api)
-                                    }
+                                    deleting = NASCollectionDeletion(kind: .tag, id: tag.id, title: tag.path, api: api,
+                                                                     tagSpace: catalog.supportsSpaces ? tag.visibility : nil)
                                 }.disabled(busy || store.offline)
                                 Button("重命名") {
                                     renaming = tag
                                     renameText = tag.path
-                                }.tint(.teal)
+                                }.tint(.teal).disabled(busy || store.offline)
                             }
                         }
                     }
@@ -391,9 +477,8 @@ struct TagsManagerView: View {
         .navigationTitle("NAS 标签管理")
         .sheet(item: $deleting) { request in
             NASCollectionDeletionSheet(request: request) {
-                tags.removeAll { $0.id == request.id || $0.path.hasPrefix(request.title + "/") }
                 await load()
-                await store.refreshRemote()
+                if api.matchesAccess(store.api) { await store.refreshRemote() }
             }
         }
         .refreshable { await load() }
@@ -405,46 +490,51 @@ struct TagsManagerView: View {
                 if let target = renaming { Task { await rename(target) } }
             }
         } message: {
+            if let renaming { Text(renaming.displayName) }
             Text("子标签路径将自动同步更新。")
         }
     }
 
     private func load() async {
-        guard let api = store.api, !store.offline else { loading = false; return }
+        guard api.matchesAccess(store.api), !busy, !store.offline else { return }
         loading = true; issue = nil
         defer { loading = false }
         do {
             let fresh = try await api.fetchTags()
-            if api.matchesAccess(store.api) { tags = fresh }
+            if api.matchesAccess(store.api) { catalog = fresh }
         }
-        catch { issue = error.localizedDescription; await store.handle(error, scope: api.session.scope) }
-    }
-
-    private func create() async {
-        let clean = MediaTag.normalizedPath(newPath)
-        guard !clean.isEmpty, let api = store.api else { return }
-        busy = true; issue = nil
-        defer { busy = false }
-        do {
-            let fresh = try await api.createTag(path: clean)
-            guard api.matchesAccess(store.api) else { return }
-            tags = fresh
-            newPath = ""
-        } catch {
+        catch {
+            catalog = nil
             issue = error.localizedDescription
             await store.handle(error, scope: api.session.scope)
         }
     }
 
+    private func create(_ path: String, space: MediaTag.Space) async -> Bool {
+        guard !loading, !busy, let catalog, api.matchesAccess(store.api), !store.offline else { return false }
+        busy = true; issue = nil
+        defer { busy = false }
+        do {
+            let fresh = try await api.createTag(path: path, space: space, catalog: catalog)
+            guard api.matchesAccess(store.api) else { return false }
+            self.catalog = fresh
+            return true
+        } catch {
+            issue = error.localizedDescription
+            await store.handle(error, scope: api.session.scope)
+            return false
+        }
+    }
+
     private func rename(_ tag: MediaTag) async {
         let clean = MediaTag.normalizedPath(renameText)
-        guard !clean.isEmpty, let api = store.api else { return }
+        guard !clean.isEmpty, !busy, !loading, let catalog, api.matchesAccess(store.api), !store.offline else { return }
         busy = true; issue = nil
         defer { busy = false; renaming = nil }
         do {
-            let fresh = try await api.updateTag(id: tag.id, path: clean)
+            let fresh = try await api.updateTag(tag, catalog: catalog, path: clean)
             guard api.matchesAccess(store.api) else { return }
-            tags = fresh
+            self.catalog = fresh
         } catch {
             issue = error.localizedDescription
             await store.handle(error, scope: api.session.scope)

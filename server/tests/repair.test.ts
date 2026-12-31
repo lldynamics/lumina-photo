@@ -645,6 +645,11 @@ describe('Originals, curation, shares and paging', () => {
     db.prepare('VACUUM INTO ?').run(source);
     const legacy = openDatabase(source);
     dropCatalogArtifacts(legacy);
+    legacy.exec(`DROP TRIGGER tag_account_created; DROP TABLE tag_accounts;
+      DELETE FROM app_settings WHERE key='tag_catalog_uid';
+      DROP TABLE tags;
+      CREATE TABLE tags (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, color TEXT, created_at TEXT NOT NULL);
+      PRAGMA user_version=0`);
     legacy.exec(`DROP TRIGGER set_library_stable; DROP INDEX idx_library_stable; DROP INDEX idx_media_reconnect;
       ALTER TABLE libraries DROP COLUMN stable_id; ALTER TABLE libraries DROP COLUMN root_identity;
       ALTER TABLE media DROP COLUMN missing_since; ALTER TABLE shares DROP COLUMN creator_user_id`);

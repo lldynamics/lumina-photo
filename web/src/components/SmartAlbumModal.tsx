@@ -4,6 +4,7 @@ import { useCatalog } from '../context/CatalogContext';
 import { useResource } from '../hooks/useResource';
 import { findAlbumById, flattenFolderTrees, formatFolderKey } from '../lib/folderTree';
 import { inheritedScope, ruleLabels, ruleScope } from '../lib/smartRules';
+import { canSaveTagRule } from '../lib/tagSpaces';
 import { useAsyncAction } from '../hooks/useAsync';
 import { api } from '../lib/api';
 import type { MediaFilterParams, MediaType, SmartAlbum, TagItem } from '../lib/types';
@@ -27,6 +28,10 @@ export const SmartAlbumModal: React.FC<{
 }> = ({ open, editing, initialFilter, tags, onClose, onSaved }) => {
   const catalog = useCatalog();
   const seed = editing?.filter ?? initialFilter;
+  const rulePaths = useMemo(() => [...new Set(tags.filter(t => t.space !== 'personal').map(t => t.path))], [tags]);
+  const invalidTag = !canSaveTagRule(seed?.tagId, tags);
+  const seedTagPath = seed?.tagId === undefined ? seed?.tagPath
+    : tags.find(t => t.id === seed.tagId && t.space !== 'personal')?.path;
   const originalScope = inheritedScope(seed);
   const hasScope = Object.keys(originalScope).length > 0;
   const restricted = catalog.authStatus?.currentUser?.allowedLibraryIds;
@@ -51,6 +56,7 @@ export const SmartAlbumModal: React.FC<{
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [tagPath, setTagPath] = useState('');
+  const [confirmedPath, setConfirmedPath] = useState(false);
   const [location, setLocation] = useState('');
   const [search, setSearch] = useState('');
   const act = useAsyncAction('保存失败');
@@ -70,9 +76,11 @@ export const SmartAlbumModal: React.FC<{
     setMinSizeMb(f.minFileSizeBytes ? String(f.minFileSizeBytes / (1024 * 1024)) : '');
     setRecentDays(f.recentDays ? String(f.recentDays) : '');
     setDateFrom(f.dateFrom ?? ''); setDateTo(f.dateTo ?? '');
-    setTagPath(f.tagPath ?? ''); setLocation(f.location ?? ''); setSearch(f.search ?? '');
+    setTagPath(seedTagPath ?? '');
+    setConfirmedPath(false);
+    setLocation(f.location ?? ''); setSearch(f.search ?? '');
     clearError();
-  }, [clearError, open, editing, initialFilter, initialScope]);
+  }, [clearError, open, editing, initialFilter, initialScope, seedTagPath]);
 
   const buildRule = () => {
     const filter = ruleScope(scope, seed, includeSubfolders);
@@ -106,7 +114,10 @@ export const SmartAlbumModal: React.FC<{
   const summary = ruleLabels(filter, libraryName, albumName || undefined);
   if (scope === 'all') summary.unshift('全部可访问图库');
   const missingLibrary = filter.libraryId !== undefined && (!libraryName || (restricted && !restricted.includes(filter.libraryId)));
-  const invalid = !scope || (restricted && filter.libraryId === undefined) ? '请指定已授权的图库'
+  const convertingTag = seed?.tagId !== undefined && !invalidTag && tagPath === seedTagPath;
+  const invalid = invalidTag ? '个人标签或已失效的标签不能存为共享智能相册'
+    : convertingTag && !confirmedPath ? '请确认按路径匹配后再预览'
+    : !scope || (restricted && filter.libraryId === undefined) ? '请指定已授权的图库'
     : filter.matchNone || missingLibrary ? '当前范围不可用或条件冲突，请明确选择新的查找范围'
     : dateFrom && dateTo && dateFrom > dateTo ? '起始日期不能晚于结束日期'
     : Number(maxSizeMb) > 0 && Number(minSizeMb) > Number(maxSizeMb) ? '最小体积不能超过最大体积'
@@ -160,6 +171,11 @@ export const SmartAlbumModal: React.FC<{
           <p className="text-sm font-medium break-words max-h-24 overflow-y-auto">
             {summary.join(' · ')}
           </p>
+          {convertingTag ? <label className="flex items-start gap-2 py-1 text-xs">
+            <input type="checkbox" checked={confirmedPath} onChange={e => setConfirmedPath(e.target.checked)} />
+            改按路径匹配，包含可见的同名共享标签、受保护标签及子标签，不含个人标签。
+          </label> : catalog.tagSpacesSupported && tagPath &&
+            <p className="text-xs text-zinc-500">按路径匹配可见的共享和受保护标签及子标签，不含个人标签。</p>}
           {preview.error
             ? <div className="text-rose-600 dark:text-rose-300 text-xs">{preview.error} <button type="button" onClick={preview.reload} className="underline">重试</button></div>
             : <p className="text-xs text-zinc-600 dark:text-zinc-300">{invalid || (preview.loading ? '正在计算匹配数…' : `当前匹配 ${preview.data?.toLocaleString()} 项`)}</p>}
@@ -259,9 +275,10 @@ export const SmartAlbumModal: React.FC<{
           <Field label="包含标签 (可选)">
             <select value={tagPath} onChange={(e) => setTagPath(e.target.value)} className={INPUT_CLS}>
               <option value="">不限标签</option>
-              {tagPath && !tags.some(t => t.path === tagPath) && <option value={tagPath}>#{tagPath}（原规则）</option>}
-              {tags.map((t) => <option key={t.id} value={t.path}>#{t.path}</option>)}
+              {tagPath && !rulePaths.includes(tagPath) && <option value={tagPath}>#{tagPath}（原规则）</option>}
+              {rulePaths.map(path => <option key={path} value={path}>#{path}</option>)}
             </select>
+            {catalog.tagSpacesSupported && <span className="text-[11px] text-zinc-500">仅支持共享和受保护标签。</span>}
           </Field>
           <Field label="城市 (可选)">
             <input aria-label="城市" value={city} maxLength={100} onChange={e => setCity(e.target.value)} placeholder="城市，如北京" className={INPUT_CLS} />

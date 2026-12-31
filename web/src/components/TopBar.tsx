@@ -11,6 +11,7 @@ import { useSelection, useSelectionActions } from '../context/SelectionContext';
 import { aiProgress, scanProgress } from '../lib/backgroundTasks';
 import { findAlbumById } from '../lib/folderTree';
 import { ruleLabels } from '../lib/smartRules';
+import { canSaveTagRule, tagLabel } from '../lib/tagSpaces';
 import { api } from '../lib/api';
 import { faceThumbUrl, formatBytes } from '../lib/format';
 import { useResource } from '../hooks/useResource';
@@ -143,8 +144,9 @@ function SearchSuggestions({ history, clear, close, remember, cache }: {
         <span className="truncate">城市 · {place.locationName}</span>
       </button>)}
     {catalog.tags.filter(tag => matches(tag.path)).slice(0, 3).map(tag =>
-      <button type="button" className={menuButton} key={tag.path} onClick={() => choose({ tagPath: tag.path })}>
-        <span className="truncate">标签 · {tag.path}</span>
+      <button type="button" className={menuButton} key={'tag-' + tag.id} onClick={() => choose(catalog.tagSpacesSupported
+        ? { tagId: tag.id, tagPath: undefined } : { tagPath: tag.path, tagId: undefined })}>
+        <span className="truncate">标签 · {catalog.tagSpacesSupported ? tagLabel(tag, catalog.tags) : tag.path}</span>
       </button>)}
     <button type="button" className={menuButton + ' border-t border-[var(--lumina-border)] text-violet-700 dark:text-violet-300'}
       onClick={() => { remember(); close(); nav.changeSearchMode('semantic'); }}>
@@ -161,9 +163,12 @@ const ActiveFilters: React.FC = () => {
   const saved = nav.section === 'smartAlbum' ? nav.activeSmartAlbum?.filter : undefined;
   const savedText = saved ? ruleLabels(saved, catalog.libraries.find(l => l.id === saved.libraryId)?.name,
     saved.albumId ? findAlbumById(catalog.albums, saved.albumId)?.name : undefined).join(' · ') : '';
+  const selectedTag = catalog.tags.find(tag => tag.id === nav.advanced.tagId);
+  const shareable = canSaveTagRule(nav.baseFilter.tagId, catalog.tags);
   const chips = [
     ...(Object.keys(nav.advanced) as (keyof AdvancedFilter)[]).filter(key => nav.advanced[key]).map(key => ({
-      label: ruleLabels({ [key]: nav.advanced[key] })[0],
+      label: key === 'tagId' ? (selectedTag ? tagLabel(selectedTag, catalog.tags) : '标签不可用')
+        : ruleLabels({ [key]: nav.advanced[key] })[0],
       remove: () => nav.setAdvanced(current => ({ ...current, [key]: undefined })),
     })),
     { label: searchInput.trim() && `“${searchInput.trim()}”`, remove: () => nav.setSearchInput('') },
@@ -186,8 +191,10 @@ const ActiveFilters: React.FC = () => {
           <span className="truncate">{chip.label}</span><X className="shrink-0 size-3" />
         </button>)}
         {(saved || chips.length > 1) && <button type="button" onClick={nav.clearFilters} className="min-h-8 px-1 hover:underline">{saved ? '清除临时筛选' : '清除全部'}</button>}
-        {catalog.canEdit && nav.section !== 'trash' && <button type="button" disabled={!nav.countReady || nav.baseFilter.matchNone}
-          className="ml-auto min-h-8 text-[var(--lumina-accent-text)] hover:underline disabled:opacity-50" onClick={() => ov.setSmartAlbumModalState({ editing: null, initialFilter: nav.baseFilter })}>存为智能相册</button>}
+        {catalog.canEdit && nav.section !== 'trash' && (shareable
+          ? <button type="button" disabled={!nav.countReady || nav.baseFilter.matchNone}
+              className="ml-auto min-h-8 text-[var(--lumina-accent-text)] hover:underline disabled:opacity-50" onClick={() => ov.setSmartAlbumModalState({ editing: null, initialFilter: nav.baseFilter })}>存为智能相册</button>
+          : <span>个人标签仅可临时筛选，无法存为共享智能相册。</span>)}
       </div>}
     </div>
   );

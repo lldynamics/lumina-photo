@@ -445,16 +445,34 @@ test('tags attached to globally excluded files cannot be renamed, previewed or d
     INSERT INTO folder_privacy (library_id,folder_path,is_excluded,updated_at) VALUES (1,'hidden',1,'now')`);
   const missing = await app.inject('/api/tags/999/delete-preview');
   assert.equal(missing.statusCode, 404);
-  for (const id of [1, 2]) {
-    const url = '/api/tags/' + id;
+  for (const base of ['/api/tags/', '/api/tags/spaces/']) {
+    const url = base + '2';
     for (const response of [await app.inject(url + '/delete-preview'), await app.inject({method:'DELETE',url}),
       await app.inject({method:'PATCH', url, payload:{path:'moved'}})]) {
-      assert.equal(response.statusCode, id === 1 ? 403 : 404);
-      if (id === 2) assert.deepEqual(response.json(), missing.json());
+      assert.equal(response.statusCode, 404);
+      assert.deepEqual(response.json(), missing.json());
       assert.ok(!response.body.includes('private'));
     }
   }
+  // The visible ancestor behaves exactly as a stand-alone tag. Even a
+  // successful rename and cascading delete cannot touch an invisible child.
+  const rename = await app.inject({method:'PATCH',url:'/api/tags/1',payload:{path:'moved'}});
+  assert.equal(rename.statusCode, 200);
+  assert.ok(!rename.body.includes('private'));
+  const preview = await app.inject('/api/tags/1/delete-preview');
+  assert.equal(preview.statusCode, 200);
+  assert.equal(preview.json().childCount, 0);
+  assert.equal(preview.json().mediaCount, 0);
+  assert.ok(!preview.body.includes('private'));
+  const deletion = await app.inject({method:'DELETE',url:'/api/tags/1?expectedVersion=' + preview.json().version});
+  assert.equal(deletion.statusCode, 200);
+  assert.ok(!deletion.body.includes('private'));
   assert.equal(db.prepare('SELECT path FROM tags WHERE id=2').get()?.path,'tree/private');
+  assert.equal(db.prepare('SELECT media_id FROM media_tags WHERE tag_id=2').get()?.media_id, 1);
+  const created = await app.inject({method:'POST',url:'/api/tags',payload:{path:'tree/private'}});
+  assert.equal(created.statusCode, 201);
+  assert.notEqual(created.json().id, 2);
+  assert.deepEqual(created.json().tags.map((tag: { id: number }) => tag.id), [created.json().id]);
   for (let i = 0; i < 30; i++) {
     const response = await app.inject({method:'POST',url:'/api/tags',payload:{path:'tree/private'}});
     assert.equal(response.statusCode, 409);
@@ -462,6 +480,7 @@ test('tags attached to globally excluded files cannot be renamed, previewed or d
   }
   const blocked = await app.inject({method:'POST',url:'/api/tags',payload:{path:'new'}});
   assert.equal(blocked.statusCode, 429);
+  assert.equal(db.prepare('SELECT media_id FROM media_tags WHERE tag_id=2').get()?.media_id, 1);
 });
 
 test('secret files reject links without changing permissions on the target', {skip:process.platform === 'win32'}, t => {

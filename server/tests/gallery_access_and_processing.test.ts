@@ -603,7 +603,7 @@ describe('Security Hardening, Scoped Isolation, AI & Media Pipeline Regressions'
     const backupInfo = await createBackupArchive(cfg, db, 'sanitize-check');
     const zipPath = path.join(cfg.backupsDir, backupInfo.filename);
     const extractedDb = path.join(rootDir, 'extracted-check.db');
-    const ok = await extractZipEntryToFile(zipPath, 'lumina.db', extractedDb);
+    const ok = await extractZipEntryToFile(zipPath, 'lumina-v5.db', extractedDb);
     assert.equal(ok, true);
 
     const snap = openDatabase(extractedDb);

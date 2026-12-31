@@ -586,7 +586,7 @@ test('both backup formats keep the same snapshot when live metadata changes duri
   } });
   const zip = path.join(cfg.backupsDir, saved.filename);
   const copy = path.join(root, 'saved.db'), json = path.join(root, 'saved.json');
-  assert.ok(await extractZipEntryToFile(zip, 'lumina.db', copy));
+  assert.ok(await extractZipEntryToFile(zip, 'lumina-v5.db', copy));
   assert.ok(await extractZipEntryToFile(zip, 'metadata-export.json', json));
   const snapshot = new DatabaseSync(copy, { readOnly: true });
   try {

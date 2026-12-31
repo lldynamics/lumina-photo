@@ -260,7 +260,7 @@ export const Sidebar: React.FC = () => {
 
         <SidebarFolderTree />
         <SidebarVirtualAlbums />
-        <SidebarTagTree />
+        <SidebarTagTree key={catalog.privacyRefreshNonce} />
       </div>
 
       </SidebarPins>

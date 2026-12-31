@@ -95,11 +95,27 @@ function toQuery(params: Record<string, string | number | boolean | undefined | 
   return str ? `?${str}` : '';
 }
 
+// Older servers ignore tagId. Only a server that recognizes the guard may
+// lift matchNone, and a genuinely empty intersection must always stay empty.
+function tagFilterGuard({ tagId, matchNone }: MediaFilterParams) {
+  return {
+    matchNone: tagId === undefined ? matchNone : true,
+    requireTagId: tagId !== undefined && Number.isSafeInteger(tagId) && tagId > 0 && !matchNone ? true : undefined,
+  };
+}
+
+function exportPayload(payload: ExportRequest): ExportRequest {
+  const { filter } = payload;
+  if (!filter) return payload;
+  const tagPath = filter.tagId === undefined ? filter.tagPath : undefined;
+  return { ...payload, filter: { ...filter, tagPath, ...tagFilterGuard(filter) } };
+}
+
 export function buildFilterQuery(f: MediaFilterParams): string {
   const hasBox = f.minLat !== undefined && f.maxLat !== undefined && f.minLng !== undefined && f.maxLng !== undefined;
   return toQuery({
     allPhotosView: f.allPhotosView,
-    matchNone: f.matchNone,
+    ...tagFilterGuard(f),
     type: f.mediaType || undefined,
     favorite: f.favoriteOnly,
     inbox: f.inboxOnly,
@@ -116,7 +132,8 @@ export function buildFilterQuery(f: MediaFilterParams): string {
     recentDays: f.recentDays || undefined,
     albumId: f.albumId,
     includeSubAlbums: f.includeSubAlbums === false ? '0' : undefined,
-    tagPath: f.tagPath || undefined,
+    tagPath: f.tagId === undefined ? f.tagPath || undefined : undefined,
+    tagId: f.tagId,
     location: f.location || undefined,
     namedLocationOnly: f.namedLocationOnly,
     minLat: hasBox ? f.minLat : undefined,
@@ -238,9 +255,9 @@ export const api = {
     })}`, signal),
   cleanRetainedBackups: (planId: string) => apiPost<{ cleanedCount: number; freedBytes: number; errors: string[] }>('/api/timeline/storage/clean-retained',{planId}),
 
-  splitLivePhoto: (id: number) => apiPost<{ media: MediaDetail; videoIndexed: boolean }>(`/api/media/${id}/split-live`),
-  getMediaDetail: (id: number, signal?: AbortSignal) => apiGet<MediaDetail>(`/api/media/${id}`, signal),
-  updateMedia: (id: number, patch: MediaMetadataPatch) => apiPatch<MediaDetail>(`/api/media/${id}`,
+  splitLivePhoto: (id: number) => apiPost<{ media: MediaDetail; videoIndexed: boolean }>(`/api/media/${id}/split-live?spaces=1`),
+  getMediaDetail: (id: number, signal?: AbortSignal) => apiGet<MediaDetail>(`/api/media/${id}?spaces=1`, signal),
+  updateMedia: (id: number, patch: MediaMetadataPatch) => apiPatch<MediaDetail>(`/api/media/${id}?spaces=1`,
     patch.takenAt === undefined ? patch : { ...patch, timeZone: patch.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone }),
   batchMedia: (req: BatchActionRequest) => apiPost<BatchActionResult>('/api/media/batch',
     req.action === 'restore' || req.action === 'trash' ? req : { requireAll: true, ...req }),
@@ -263,9 +280,9 @@ export const api = {
       ...req, requireAll: true,
       timeZone: req.mode === 'keep' ? undefined : req.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
     }),
-  rotateMedia: (id: number, angle: 90 | 180 | 270) => apiPost<RotateMediaResult>(`/api/media/${id}/rotate`, { angle }),
-  transformMedia: (id: number, payload: PhotoTransformRequest) => apiPost<PhotoTransformResult>(`/api/media/${id}/transform`, payload),
-  revertMediaOriginal: (id: number) => apiPost<{ ok: boolean; media: MediaDetail }>(`/api/media/${id}/revert-original`, {}),
+  rotateMedia: (id: number, angle: 90 | 180 | 270) => apiPost<RotateMediaResult>(`/api/media/${id}/rotate?spaces=1`, { angle }),
+  transformMedia: (id: number, payload: PhotoTransformRequest) => apiPost<PhotoTransformResult>(`/api/media/${id}/transform?spaces=1`, payload),
+  revertMediaOriginal: (id: number) => apiPost<{ ok: boolean; media: MediaDetail }>(`/api/media/${id}/revert-original?spaces=1`, {}),
   previewPurge: (mediaIds: PurgeRequest['mediaIds'], signal?: AbortSignal) =>
     apiPost<PurgePreview>('/api/media/purge/preview', { mediaIds }, signal),
   purgeMedia: (req: PurgeRequest & { planId: string }) => apiPost<PurgeResult>('/api/media/purge', req),
@@ -284,17 +301,19 @@ export const api = {
     apiPost<{ id: number; addedCount: number; albums: AlbumNode[] }>('/api/albums', { name, mediaIds }),
   updateAlbum: (id: number, patch: { name?: string; parentId?: number | null; coverMediaId?: number | null }) =>
     apiPatch<{ albums: AlbumNode[] }>(`/api/albums/${id}`, patch),
-  previewCollectionDeletion: (kind: CollectionKind, id: number) =>
-    apiGet<CollectionDeletionPreview>(`/api/${kind}/${id}/delete-preview`),
+  previewCollectionDeletion: (kind: CollectionKind, id: number, spaces = false) =>
+    apiGet<CollectionDeletionPreview>(`/api/${kind}${kind === 'tags' && spaces ? '/spaces' : ''}/${id}/delete-preview`),
   deleteAlbum: (id: number, expectedVersion: string) =>
     apiDelete<{ ok: boolean; albums: AlbumNode[] }>(`/api/albums/${id}?expectedVersion=${encodeURIComponent(expectedVersion)}`),
   addAlbumMedia: (albumId: number, mediaIds: number[]) => apiPost<{ ok: boolean; albums: AlbumNode[] }>(`/api/albums/${albumId}/media`, { mediaIds }),
 
-  getTags: (signal?: AbortSignal) => apiGet<{ tags: TagItem[] }>('/api/tags', signal),
-  createTag: (path: string, color?: string | null) => apiPost<{ id: number; tags: TagItem[] }>('/api/tags', { path, color }),
-  updateTag: (id: number, patch: { path?: string; color?: string | null }) => apiPatch<{ tags: TagItem[] }>(`/api/tags/${id}`, patch),
-  deleteTag: (id: number, expectedVersion: string) =>
-    apiDelete<{ ok: boolean; tags: TagItem[] }>(`/api/tags/${id}?expectedVersion=${encodeURIComponent(expectedVersion)}`),
+  getTags: (signal?: AbortSignal) => apiGet<{ tags: TagItem[]; tagSpacesSupported?: boolean }>('/api/tags?spaces=1', signal),
+  createTag: (path: string, color?: string | null, space?: 'shared' | 'personal') =>
+    apiPost<{ id: number; tags: TagItem[] }>(space ? '/api/tags/spaces' : '/api/tags', { path, color, space }),
+  updateTag: (id: number, patch: { path?: string; color?: string | null }, spaces = false) =>
+    apiPatch<{ tags: TagItem[] }>(`/api/tags/${spaces ? 'spaces/' : ''}${id}`, patch),
+  deleteTag: (id: number, expectedVersion: string, spaces = false) =>
+    apiDelete<{ ok: boolean; tags: TagItem[] }>(`/api/tags/${spaces ? 'spaces/' : ''}${id}?expectedVersion=${encodeURIComponent(expectedVersion)}`),
 
   getShares: (signal?: AbortSignal) => apiGet<{ shares: ShareItem[] }>('/api/shares', signal),
   createShare: (payload: {
@@ -407,8 +426,8 @@ export const api = {
   executeLocalCleanup: (sourcePath: string, payload: SourceCleanupRequest, signal?: AbortSignal) =>
     apiPost<SourceCleanupResult>('/api/import/local/cleanup', { sourcePath, ...payload }, signal),
 
-  prepareZipExport: (payload: ExportRequest, signal?: AbortSignal) => apiPost<{ jobId: string; downloadUrl: string; count: number; warnings: string[] }>('/api/export/prepare', payload, signal),
-  executeLocalExport: (payload: ExportRequest, signal?: AbortSignal) => apiPost<LocalExportResult>('/api/export/local', payload, signal),
+  prepareZipExport: (payload: ExportRequest, signal?: AbortSignal) => apiPost<{ jobId: string; downloadUrl: string; count: number; warnings: string[] }>('/api/export/prepare', exportPayload(payload), signal),
+  executeLocalExport: (payload: ExportRequest, signal?: AbortSignal) => apiPost<LocalExportResult>('/api/export/local', exportPayload(payload), signal),
 
   getPublicShare: (token: string, page = 1) => apiGet<PublicShareResponse>(`/api/public/shares/${encodeURIComponent(token)}?page=${page}`),
   unlockPublicShare: (token: string, passcode: string) => apiPost<{ unlocked: boolean }>(`/api/public/shares/${encodeURIComponent(token)}/unlock`, { passcode }),

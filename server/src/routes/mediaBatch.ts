@@ -10,6 +10,7 @@ import {
   reconcilePeopleIntegrity,
   syncMediaFtsBatch,
 } from '../db/queries.js';
+import { resolveTagEdits } from '../db/tagSpaces.js';
 import { compareDuplicateCandidates } from '../duplicateOrder.js';
 import { invalidateFolderTreeCache } from '../media/folderAlbums.js';
 import { filterUnlockedMediaIds, getUnlockedFolderKeys } from '../media/folderPrivacy.js';
@@ -23,7 +24,7 @@ import {
 } from '../media/trashIdentity.js';
 import type { TrashRestoreIssue } from '../types.js';
 import { albumHasUnauthorizedMedia } from './albums.js';
-import { getAllowedLibraryIds } from './auth.js';
+import { getAllowedLibraryIds, getPersonalTagOwner } from './auth.js';
 import {
   type MediaBatch,
   assertEditSelection,
@@ -219,6 +220,26 @@ function prepareBatch({ req, reply, db, input, allowed, readCurrentUnlocks }: Ba
 
 type PreparedBatch = NonNullable<ReturnType<typeof prepareBatch>>;
 
+function batchTagPath({
+  tagId,
+  tagPath,
+  expectedTagPath,
+}: Pick<MediaBatch, 'tagId' | 'tagPath' | 'expectedTagPath'>) {
+  // An old server must reject an ID-based edit instead of treating its
+  // expected name as a command to edit a different, same-named tag.
+  if (tagId !== undefined && (!Number.isSafeInteger(tagId) || tagId <= 0))
+    throw Object.assign(new Error('无效的标签 ID'), { statusCode: 400 });
+  if (tagId !== undefined ? tagPath !== undefined : expectedTagPath !== undefined)
+    throw Object.assign(new Error('请按标签 ID 或名称选择一种操作方式'), { statusCode: 400 });
+  if (tagId !== undefined && expectedTagPath === undefined) return undefined;
+  const raw = tagId !== undefined ? expectedTagPath : tagPath;
+  if (typeof raw !== 'string')
+    throw Object.assign(new Error('标签名称必须为文本'), { statusCode: 400 });
+  const path = normalizeTagPath(raw);
+  if (!path) throw Object.assign(new Error('标签名称不能为空'), { statusCode: 400 });
+  return tagId !== undefined ? raw : path;
+}
+
 async function inspectRestoreFiles(rows: Record<string, SQLOutputValue>[]) {
   const restoreIssues: TrashRestoreIssue[] = [];
   type VerifiedFile = Exclude<Awaited<ReturnType<typeof verifyTrashRestoreFile>>, string>;
@@ -409,16 +430,6 @@ function applyBatchEdits(
         `UPDATE media SET ${setClause}, updated_at = ? WHERE id IN (SELECT value FROM json_each(?))`,
       ).run(...args, nowIso, mediaIdsJson);
     };
-    const syncTagMutation = (tagId: number, mode: 'add' | 'remove') => {
-      const stmt = db.prepare(
-        mode === 'add'
-          ? 'INSERT OR IGNORE INTO media_tags (tag_id, media_id) VALUES (?, ?)'
-          : 'DELETE FROM media_tags WHERE tag_id = ? AND media_id = ?',
-      );
-      const changed: number[] = [];
-      for (const mid of mediaIds) if (stmt.run(tagId, mid).changes) changed.push(mid);
-      syncMediaFtsBatch(db, changed);
-    };
 
     switch (body.action) {
       case 'favorite':
@@ -475,30 +486,36 @@ function applyBatchEdits(
         for (const mid of mediaIds) stmt.run(albumId, mid);
         break;
       }
-      case 'addTag': {
-        if (typeof body.tagPath !== 'string')
-          throw Object.assign(new Error('标签名称必须为文本'), { statusCode: 400 });
-        const tagPath = normalizeTagPath(body.tagPath);
-        if (!tagPath) throw Object.assign(new Error('标签名称不能为空'), { statusCode: 400 });
-        let tagRow = db.prepare('SELECT id FROM tags WHERE path = ?').get(tagPath) as
-          { id: number | bigint } | undefined;
-        if (!tagRow) {
-          const ins = db
-            .prepare('INSERT INTO tags (path, created_at) VALUES (?, ?)')
-            .run(tagPath, nowIso);
-          tagRow = { id: ins.lastInsertRowid };
-        }
-        syncTagMutation(toNumber(tagRow.id), 'add');
-        break;
-      }
+      case 'addTag':
       case 'removeTag': {
-        if (typeof body.tagPath !== 'string')
-          throw Object.assign(new Error('标签名称必须为文本'), { statusCode: 400 });
-        const tagPath = normalizeTagPath(body.tagPath);
-        const tagRow = db.prepare('SELECT id FROM tags WHERE path = ?').get(tagPath) as
-          { id: number | bigint } | undefined;
-        if (tagRow) syncTagMutation(toNumber(tagRow.id), 'remove');
-        break;
+        const remove = body.action === 'removeTag';
+        const edits = resolveTagEdits(db, {
+          path: batchTagPath(body),
+          tagId: body.tagId,
+          mediaIds,
+          remove,
+          allowed,
+          unlocked: readCurrentUnlocks(req),
+          owner: getPersonalTagOwner(req),
+        });
+        const stmt = db.prepare(
+          remove
+            ? 'DELETE FROM media_tags WHERE tag_id = ? AND media_id = ?'
+            : 'INSERT OR IGNORE INTO media_tags (tag_id, media_id) VALUES (?, ?)',
+        );
+        const publicChanges = new Set<number>();
+        for (const edit of edits) {
+          for (const id of edit.mediaIds) {
+            if (stmt.run(edit.tagId, id).changes && !edit.personal) publicChanges.add(id);
+          }
+        }
+        // Personal labels never change shared search or organization state.
+        if (publicChanges.size) {
+          const changed = [...publicChanges];
+          syncMediaFtsBatch(db, changed);
+          recomputeOrganizedFlag(db, changed);
+        }
+        return;
       }
       case 'markOrganized':
         bulkUpdateMedia('manual_organized = 1');

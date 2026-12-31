@@ -94,6 +94,7 @@ const LightboxSession: React.FC<LightboxProps & { caps: LightboxCapabilities }> 
   folderTrees = [],
   albums = [],
   tags = [],
+  tagSpacesSupported,
   shareToken,
   defaultSlideshowIntervalSec = 5,
   defaultShowFaceBoxes = false,
@@ -736,6 +737,7 @@ const LightboxSession: React.FC<LightboxProps & { caps: LightboxCapabilities }> 
             folderTrees={folderTrees}
             albums={albums}
             tags={tags}
+            tagSpacesSupported={tagSpacesSupported}
             showFaceBoxes={showFaceBoxes}
             onToggleFaceBoxes={() => setShowFaceBoxes((v) => !v)}
             hoveredFaceId={hoveredFaceId}

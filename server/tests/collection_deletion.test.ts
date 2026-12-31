@@ -54,9 +54,20 @@ test('a restricted member can create shared tags while all path conflicts use on
   assert.equal(db.prepare("SELECT id FROM tags WHERE path='Shared'").get()?.id, id);
   assert.equal((await rename(id, 'Renamed')).statusCode, 200);
 
+  // The name is available until this member can see a label of that name.
+  assert.equal((await rename(id, 'Hidden/Day')).statusCode, 200);
+  assert.equal((await rename(id, 'Renamed')).statusCode, 200);
+  assert.equal((await rename(1, 'Hidden')).statusCode, 200);
+  assert.equal(db.prepare('SELECT path FROM tags WHERE id=2').get()?.path, 'Hidden/Day');
+  assert.equal((await rename(1, 'Trip')).statusCode, 200);
+  const sameName = await create('Hidden/Day');
+  assert.equal(sameName.statusCode, 201, sameName.body);
+  assert.notEqual(sameName.json().id, 5);
+  assert.deepEqual(sameName.json().tags.filter((item: { path: string }) => item.path === 'Hidden/Day')
+    .map((item: { id: number }) => item.id), [sameName.json().id]);
   const conflicts = [
     () => create('Renamed'),          // visible path
-    () => create('Hidden/Day'),       // outside the member's library
+    () => create('Hidden/Day'),       // now a visible collision
     () => rename(id, 'Hidden/Day'),   // direct collision on rename
     () => rename(1, 'Hidden'),        // Trip/Day would become Hidden/Day
   ];
@@ -70,6 +81,62 @@ test('a restricted member can create shared tags while all path conflicts use on
   assert.equal(db.prepare('SELECT path FROM tags WHERE id=?').get(id)?.path, 'Renamed');
   assert.equal(db.prepare('SELECT path FROM tags WHERE id=2').get()?.path, 'Trip/Day');
   assert.equal(db.prepare('SELECT path FROM tags WHERE id=5').get()?.path, 'Hidden/Day');
+});
+
+test('personal tag CRUD and cascades are confined to one account and never reachable on a legacy route', async t => {
+  const { db, app } = fixture(t);
+  db.exec(`INSERT INTO tags(id,path,space,created_at) VALUES(5,'Trip','personal:2',''),
+    (6,'Trip/Other','personal:2',''),(7,'Trip','protected','');
+    INSERT INTO media_tags(tag_id,media_id) VALUES(5,1),(7,1)`);
+  const base = '/api/tags/spaces';
+  const create = (path: string, space = 'personal', url = base) =>
+    app.inject({ method: 'POST', url, payload: { path, space, color: 'blue' } });
+  assert.equal((await create('Trip', 'personal', '/api/tags')).statusCode, 400);
+  for (const invalid of ['protected', 'personal:2', '']) assert.equal((await create('Trip', invalid)).statusCode, 400);
+  const result = await create('Trip');
+  assert.equal(result.statusCode, 201, result.body);
+  const { id, tagSpacesSupported } = result.json();
+  assert.equal(tagSpacesSupported, true);
+  assert.equal((await create('Trip')).statusCode, 409);
+  const child = (await create('Trip/Day')).json().id;
+  const legacy = (await app.inject('/api/tags')).json();
+  assert.equal(legacy.tagSpacesSupported, undefined);
+  assert.deepEqual(legacy.tags.map((tag: { id: number }) => tag.id).sort(), [1,2,3,4,7]);
+  const list = (await app.inject('/api/tags?spaces=1')).json();
+  assert.equal(list.tagSpacesSupported, true);
+  assert.deepEqual(list.tags.filter((item: { path: string }) => item.path === 'Trip')
+    .map((item: { space: string }) => item.space).sort(), ['personal','protected','shared']);
+  for (const url of ['/api/tags/' + id, base + '/5', base + '/999']) {
+    for (const res of [await app.inject(url + '/delete-preview'), await app.inject({ method: 'DELETE', url }),
+      await app.inject({ method: 'PATCH', url, payload: { path: 'Public' } })]) {
+      assert.equal(res.statusCode, 404);
+      assert.deepEqual(res.json(), { error: '标签不存在' });
+    }
+  }
+  const url = base + '/' + id;
+  assert.equal((await app.inject({ method: 'PATCH', url, payload: { space: 'shared' } })).statusCode, 400);
+  const renamed = await app.inject({ method: 'PATCH', url, payload: { path: 'New', color: 'red' } });
+  assert.equal(renamed.statusCode, 200);
+  assert.equal(renamed.json().tagSpacesSupported, true);
+  assert.equal(db.prepare('SELECT path FROM tags WHERE id=?').get(child)?.path, 'New/Day');
+  const preview = (await app.inject(url + '/delete-preview')).json();
+  assert.equal(preview.childCount, 1);
+  assert.equal((await app.inject({ method: 'DELETE', url: url + '?expectedVersion=' + preview.version })).statusCode, 200);
+  assert.deepEqual(db.prepare('SELECT id FROM tags ORDER BY id').all().map(row => row.id), [1,2,3,4,5,6,7]);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM tags WHERE path='Trip'").get()?.n, 3);
+});
+
+test('ambiguous roots cannot cascade into each other when library access changes', async t => {
+  const { app, db } = fixture(t);
+  db.exec("INSERT INTO tags(id,path,created_at) VALUES(5,'Trip','')");
+  for (const id of [1, 5]) {
+    const url = '/api/tags/spaces/' + id;
+    assert.equal((await app.inject(url + '/delete-preview')).statusCode, 409);
+    assert.equal((await app.inject({ method: 'DELETE', url })).statusCode, 409);
+    assert.equal((await app.inject({ method: 'PATCH', url, payload: { path: 'Move' } })).statusCode, 409);
+  }
+  assert.equal(db.prepare("SELECT count(*) n FROM tags WHERE path='Trip' OR path LIKE 'Trip/%'").get()?.n, 5);
+  assert.equal(db.prepare('SELECT count(*) n FROM media_tags').get()?.n, 4);
 });
 
 for (const kind of ['albums', 'tags'] as const) {

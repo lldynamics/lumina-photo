@@ -14,7 +14,7 @@ const domains = {
   libraries: ['libraries', 'edit_originals'],
   albums: ['albums', 'album_media'],
   family: ['family_items', 'family_covers'],
-  tags: ['tags', 'media_tags'],
+  tags: ['tags', 'media_tags', 'tag_accounts'],
   people: ['media_faces', 'people', 'edit_face_origins'],
   faceSources: [],
   backupMerge: ['folder_covers', 'edit_geometry', 'media_ai_state', 'live_fingerprints'],
@@ -87,6 +87,8 @@ export function initCatalogRevisions(db: DatabaseSync): void {
   for (const [domain, tables] of Object.entries(domains)) {
     insert.run(domain);
     for (const table of tables) {
+      // The v4 migration also installs revisions, before v5 creates account bindings.
+      if (table === 'tag_accounts' && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tag_accounts'").get()) continue;
       const columns = table === 'media' ? mediaColumns
         : table === 'media_faces' ? ['media_id', 'person_id', 'embedding', 'confidence']
         : table === 'media_ai_state' ? ['ocr_text', 'ocr_done']

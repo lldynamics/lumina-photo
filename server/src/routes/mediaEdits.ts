@@ -112,9 +112,13 @@ export function editSelectionChanged() {
   return Object.assign(new Error('原件、整理信息或选择范围已变化，请刷新后重新核对'), { statusCode: 409 });
 }
 
-export function* editPages(db: DatabaseSync, ids: number[], allowed: number[] | null, unlocked: ReadonlySet<string>) {
-  const filter = { allowedLibraryIds: allowed ?? undefined, unlockedFolderKeys: [...unlocked],
+export function editSelectionFilter(allowed: number[] | null, unlocked: ReadonlySet<string>) {
+  return { allowedLibraryIds: allowed ?? undefined, unlockedFolderKeys: [...unlocked],
     includeUnlockedForSync: true as const, includeExcludedForVerify: true as const };
+}
+
+export function* editPages(db: DatabaseSync, ids: number[], allowed: number[] | null, unlocked: ReadonlySet<string>) {
+  const filter = editSelectionFilter(allowed, unlocked);
   for (let start = 0; start < ids.length; start += 256) {
     const page = ids.slice(start, start + 256);
     const rows = getMediaItemsByIds(db, page, filter, true);

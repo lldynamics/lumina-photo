@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -147,6 +148,7 @@ private actor RestoredDirectories {
         struct Receiver: Decodable {
             let port, redirectPort: UInt16
             let token, serverId, targetId, deviceId: String
+            let uploadToken, fingerprint: String
             let samples: [Receipt]
         }
         let fixture = try JSONDecoder().decode(Receiver.self, from: FileHandle.standardInput.readDataToEndOfFile())
@@ -190,6 +192,86 @@ private actor RestoredDirectories {
             fatalError("followed a restore redirect")
         } catch BackupSample.Issue.rejected(307) {}
         print("PASS Swift receiver loopback: photo, video, Live pair, missing backup, mismatched device and redirect refusal")
+        guard let binding = ReceiverWriteBinding(serverID: fixture.serverId, targetID: fixture.targetId) else {
+            throw BackupSample.Issue.receiver
+        }
+        try await checkSealedUploads(port: fixture.port, token: fixture.uploadToken, binding: binding,
+                                     fingerprint: fixture.fingerprint, session: session)
+    }
+
+    private static func checkSealedUploads(port: UInt16, token: String, binding: ReceiverWriteBinding,
+                                           fingerprint: String, session: URLSession) async throws {
+        struct Reply: Decodable {
+            let serverId, targetId, sealedUploadKey, ticket, uploadId, sha256: String?
+            let syntheticOnly, stored, resumed, ok: Bool?
+            let totalChunks, chunkSize, index, receivedBytes: Int?
+            let uploadedChunks: [Int]?
+        }
+        let root = URL.temporaryDirectory.appending(path: "LuminaSealed-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = URL(string: "http://127.0.0.1:\(port)")!
+        let httpsBase = URL(string: "https://127.0.0.1:\(port)")!
+        func digest(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        func response(_ result: (Data, URLResponse), for request: URLRequest, code: Int) throws -> Reply {
+            guard let reply = result.1 as? HTTPURLResponse, reply.url == request.url, reply.statusCode == code,
+                  binding.confirms(reply) else { throw BackupSample.Issue.receiver }
+            return try JSONDecoder().decode(Reply.self, from: result.0)
+        }
+        func call(_ path: String, body: Data? = nil, code: Int = 200) async throws -> Reply {
+            var req = binding.request(base: base, path: path, timeout: 10)
+            req.httpMethod = path == "status" ? "GET" : "POST"
+            req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            if let body {
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = body
+            }
+            return try response(await session.data(for: req), for: req, code: code)
+        }
+        let status = try await call("status")
+        guard status.syntheticOnly == true, status.serverId == binding.serverID, status.targetId == binding.targetID,
+              let key = status.sealedUploadKey, try SealedUpload.fingerprint(serverKey: key) == fingerprint
+        else { throw BackupSample.Issue.receiver }
+        func put(_ bytes: Data, path: String, index: Int? = nil) async throws {
+            let seal = try SealedUpload(serverKey: key, serverID: binding.serverID, targetID: binding.targetID,
+                                        path: path, bytes: bytes.count, sha256: digest(bytes))
+            let grant = try await call("sealed", body: JSONEncoder().encode(seal.request), code: 201)
+            guard let ticket = grant.ticket else { throw BackupSample.Issue.receiver }
+            let source = root.appending(path: "source"), output = root.appending(path: "frame")
+            defer { try? FileManager.default.removeItem(at: output) }
+            try bytes.write(to: source)
+            try seal.seal(file: source, ticket: ticket, to: output)
+            var request = try seal.backgroundRequest(base: httpsBase, ticket: ticket, allowsCellular: false)
+            // Only this disposable HTTP loopback fixture substitutes the scheme.
+            // Keep the production ticket path, headers and actual sealed file.
+            guard let url = request.url, url.host == "127.0.0.1", url.port == Int(port),
+                  var local = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw BackupSample.Issue.receiver }
+            local.scheme = "http"
+            request.url = local.url
+            let result = try await session.upload(for: request, fromFile: output)
+            let answer = try response(result, for: request, code: index == nil ? 201 : 200)
+            if let index {
+                precondition(answer.ok == true && answer.index == index && answer.receivedBytes == bytes.count && answer.sha256 == nil)
+            } else { precondition(answer.stored == true) }
+        }
+        let direct = Data([0, 255, 32, 128, 10])
+        try await put(direct, path: "objects/" + digest(direct))
+        let first = Data(repeating: 42, count: 65_536), last = Data([0, 3, 255])
+        let begin = try JSONSerialization.data(withJSONObject: [
+            "bytes": first.count + last.count, "sha256": digest(first + last), "chunkSize": first.count
+        ] as [String: Any])
+        let upload = try await call("uploads", body: begin, code: 201)
+        guard let id = upload.uploadId, upload.totalChunks == 2, upload.chunkSize == first.count else { throw BackupSample.Issue.receiver }
+        let path = "uploads/" + id + "/"
+        try await put(first, path: path + "0", index: 0)
+        let resumed = try await call("uploads", body: begin)
+        precondition(resumed.uploadId == id && resumed.resumed == true && resumed.uploadedChunks == [0])
+        try await put(last, path: path + "1", index: 1)
+        let completed = try await call(path + "complete", code: 201)
+        precondition(completed.stored == true)
+        print("PASS Swift sealed upload: live NAS key, ticket exchange, direct object and resumed two-part upload")
     }
 
     // Assemble a minimal synthetic JPEG EXIF maker note. ImageIO strips

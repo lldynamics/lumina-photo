@@ -8,6 +8,7 @@ import { api } from '../lib/api';
 import { confirmCollectionDeletion } from '../lib/collectionDeletion';
 import { findAlbumById, findFolderNode } from '../lib/folderTree';
 import { decodeNavFromSearch } from '../lib/navUrl';
+import { tagLabel } from '../lib/tagSpaces';
 import type { TimelineGranularity } from '../lib/preferences';
 import { intersectToolbarFilter, type AdvancedFilter } from '../lib/timelineFilter';
 import type { ViewportAnchor } from '../lib/timelineLayoutEngine';
@@ -31,6 +32,7 @@ export interface NavDestination {
   activeAlbumId: number | null;
   activeSmartAlbumId: number | null;
   activePersonId: number | null;
+  activeTagId: number | null;
   activeTagPath: string | null;
 }
 
@@ -40,6 +42,7 @@ const INITIAL_NAV: NavDestination = {
   activeAlbumId: null,
   activeSmartAlbumId: null,
   activePersonId: null,
+  activeTagId: null,
   activeTagPath: null,
 };
 
@@ -58,11 +61,13 @@ function readInitialNavFromHistory(authScope: string): NavDestination {
       activeAlbumId?: number | null;
       activeSmartAlbumId?: number | null;
       activePersonId?: number | null;
+      activeTagId?: number | null;
       activeTagPath?: string | null;
     } | null;
     if (st?.luminaNav && st.authScope !== authScope) return INITIAL_NAV;
     if (!st?.luminaNav || !st.section || !RESTORABLE_SECTIONS.has(st.section)) {
-      return decodeNavFromSearch(window.location.search) ?? INITIAL_NAV;
+      const decoded = decodeNavFromSearch(window.location.search);
+      return decoded ? { ...decoded, activeTagId: decoded.activeTagId ?? null } : INITIAL_NAV;
     }
     return {
       section: st.section,
@@ -73,7 +78,8 @@ function readInitialNavFromHistory(authScope: string): NavDestination {
       activeAlbumId: typeof st.activeAlbumId === 'number' ? st.activeAlbumId : null,
       activeSmartAlbumId: typeof st.activeSmartAlbumId === 'number' ? st.activeSmartAlbumId : null,
       activePersonId: typeof st.activePersonId === 'number' ? st.activePersonId : null,
-      activeTagPath: typeof st.activeTagPath === 'string' ? st.activeTagPath : null,
+      activeTagId: typeof st.activeTagId === 'number' ? st.activeTagId : null,
+      activeTagPath: st.activeTagId == null && typeof st.activeTagPath === 'string' ? st.activeTagPath : null,
     };
   } catch {
     return INITIAL_NAV;
@@ -208,7 +214,9 @@ function useNavigationController() {
       selectAlbum: (albumId: number) => navigate('album', { activeAlbumId: albumId }),
       selectFamily: (albumId: number | null) => navigate('family', { activeAlbumId: albumId }),
       selectSmartAlbum,
-      selectTag: (tagPath: string) => navigate('tag', { activeTagPath: tagPath }),
+      selectTag: (tagPath: string, tagId?: number) => navigate('tag', {
+        activeTagId: tagId ?? null, activeTagPath: tagId === undefined ? tagPath : null,
+      }),
       jumpToPerson: (personId: number) => navigate('people', { activePersonId: personId }),
       selectMobileSection: (s: NavSection) => {
         const { nav: cur, catalog: cat } = latestRef.current;
@@ -239,12 +247,12 @@ function useNavigationController() {
       restoreNavState: (st: {
         section?: NavSection; activeFolder: ActiveFolderSelection | null;
         activeAlbumId: number | null; activeSmartAlbumId: number | null;
-        activePersonId: number | null; activeTagPath: string | null;
+        activePersonId: number | null; activeTagId: number | null; activeTagPath: string | null;
       }) => setNav((prev) => ({
         section: st.section ?? prev.section,
         activeFolder: st.activeFolder, activeAlbumId: st.activeAlbumId,
         activeSmartAlbumId: st.activeSmartAlbumId, activePersonId: st.activePersonId,
-        activeTagPath: st.activeTagPath,
+        activeTagId: st.activeTagId, activeTagPath: st.activeTagId === null ? st.activeTagPath : null,
       })),
       resetNavigation: (fullReset: boolean) => {
         savedAnchorsByEntryRef.current.clear();
@@ -317,32 +325,41 @@ function useNavigationController() {
         const { catalog: cat } = latestRef.current;
         try {
           const prevTag = cat.tags.find((t) => t.id === id);
+          if (!prevTag || !isCurrent()) return false;
           const cleanNew = newPath.trim().replace(/^\/+|\/+$/g, '').replace(/\/+/g, '/');
-          const { tags } = await api.updateTag(id, { path: cleanNew });
-          if (!cat.isCurrent()) return;
+          const { tags } = await api.updateTag(id, { path: cleanNew }, cat.tagSpacesSupported);
+          if (!cat.isCurrent()) return false;
           cat.setTags(tags);
-          if (prevTag) setNav(cur => {
+          if (!prevTag.space || prevTag.space === 'shared') setNav(cur => {
             const path = cur.activeTagPath;
-            if (cur.section !== 'tag' || !path || (path !== prevTag.path && !path.startsWith(`${prevTag.path}/`))) return cur;
+            if (cur.section !== 'tag' || cur.activeTagId !== null || !path ||
+                (path !== prevTag.path && !path.startsWith(`${prevTag.path}/`))) return cur;
             return { ...cur, activeTagPath: cleanNew + path.slice(prevTag.path.length) };
           });
           cat.refreshCatalog('tags', { updated: ['tags'] });
-          cat.showToast(`标签已更新为 #${cleanNew}`);
-        } catch (err) { cat.showToast((err as Error).message); }
+          cat.showToast('已更新标签');
+          return true;
+        } catch (err) { cat.showToast((err as Error).message); return false; }
       },
       deleteTag: async (id: number) => {
         const { catalog: cat } = latestRef.current;
         try {
           const prevTag = cat.tags.find((t) => t.id === id);
-          const preview = await api.previewCollectionDeletion('tags', id);
+          if (!prevTag || !isCurrent()) return;
+          const preview = await api.previewCollectionDeletion('tags', id, cat.tagSpacesSupported);
           if (!cat.isCurrent()) return;
-          const version = await confirmCollectionDeletion('tags', id, prevTag?.path, preview, ask);
+          const version = await confirmCollectionDeletion('tags', id, prevTag.path, preview,
+            (message, label) => ask(cat.tagSpacesSupported ? tagLabel(prevTag, cat.tags) + '\n' + message : message, label));
           if (!version || !cat.isCurrent()) return;
-          const { tags } = await api.deleteTag(id, version);
+          const { tags } = await api.deleteTag(id, version, cat.tagSpacesSupported);
           if (!cat.isCurrent()) return;
           cat.setTags(tags);
-          if (prevTag) setNav(cur => cur.section === 'tag' && cur.activeTagPath &&
-            (cur.activeTagPath === prevTag.path || cur.activeTagPath.startsWith(`${prevTag.path}/`)) ? INITIAL_NAV : cur);
+          setNav(cur => {
+            if (cur.section !== 'tag') return cur;
+            if (cur.activeTagId !== null) return tags.some(t => t.id === cur.activeTagId) ? cur : INITIAL_NAV;
+            return (!prevTag.space || prevTag.space === 'shared') && cur.activeTagPath &&
+              (cur.activeTagPath === prevTag.path || cur.activeTagPath.startsWith(`${prevTag.path}/`)) ? INITIAL_NAV : cur;
+          });
           cat.refreshCatalog('tags', { updated: ['tags'] });
           cat.showToast('已删除标签');
         } catch (err) { cat.showToast((err as Error).message); }
@@ -366,11 +383,16 @@ function useNavigationController() {
     () => catalog.smartAlbums.find((s) => s.id === nav.activeSmartAlbumId) ?? null,
     [catalog.smartAlbums, nav.activeSmartAlbumId],
   );
+  const tagById = useMemo(() => new Map(catalog.tagSpacesSupported ? catalog.tags.map(t => [t.id, t] as const) : []),
+    [catalog.tags, catalog.tagSpacesSupported]);
+  const activeTag = nav.activeTagId === null ? undefined : tagById.get(nav.activeTagId);
 
   const baseFilter = useMemo<MediaFilterParams>(() => {
+    const selectedTag = advanced.tagId === undefined ? undefined : tagById.get(advanced.tagId);
     const f = intersectToolbarFilter(
       nav.section === 'smartAlbum' ? activeSmartAlbum?.filter : undefined,
-      { ...advanced, mediaType: mediaTypeFilter || undefined, minRating, screenshotsOnly, search: searchMode === 'keyword' ? debouncedSearch : '' },
+      { ...advanced, tagPath: selectedTag?.path ?? advanced.tagPath, mediaType: mediaTypeFilter || undefined,
+        minRating, screenshotsOnly, search: searchMode === 'keyword' ? debouncedSearch : '' },
       nav.section,
     );
     if (nav.section === 'inbox') f.inboxOnly = true;
@@ -395,11 +417,27 @@ function useNavigationController() {
       f.personId = nav.activePersonId;
     }
     else if (nav.section === 'tag') {
-      if (nav.activeTagPath !== null && (!f.tagPath || f.tagPath === nav.activeTagPath)) f.tagPath = nav.activeTagPath;
-      else f.matchNone = true;
+      const path = activeTag?.path ?? nav.activeTagPath;
+      if (!path || (f.tagPath && f.tagPath !== path) ||
+        (activeTag && f.tagId !== undefined && f.tagId !== activeTag.id)) f.matchNone = true;
+      else {
+        f.tagPath = path;
+        if (activeTag) f.tagId = activeTag.id;
+      }
     } else if (nav.section === 'trash') f.trashedOnly = true;
+    // Missing access or an older server must never silently broaden an
+    // identity-based filter into a same-named path in another namespace.
+    if ((f.tagId !== undefined && !tagById.has(f.tagId)) ||
+        (nav.section === 'tag' && nav.activeTagId !== null && !activeTag) ||
+        (selectedTag?.space === 'personal' && ((nav.section === 'smartAlbum' && activeSmartAlbum?.filter.tagPath) ||
+          (nav.section === 'tag' && nav.activeTagId === null)))) {
+      f.matchNone = true;
+      delete f.tagId;
+      delete f.tagPath;
+    }
+    if (f.tagId !== undefined) delete f.tagPath;
     return f;
-  }, [advanced, mediaTypeFilter, minRating, screenshotsOnly, debouncedSearch, searchMode, nav, includeSubfolders, activeSmartAlbum]);
+  }, [advanced, mediaTypeFilter, minRating, screenshotsOnly, debouncedSearch, searchMode, nav, includeSubfolders, activeSmartAlbum, activeTag, tagById]);
 
   // Do not expose a previous view's count during a filter change or reload.
   const countKey = JSON.stringify([nav.section, baseFilter, catalog.reloadToken, catalog.privacyRefreshNonce]);
@@ -443,10 +481,10 @@ function useNavigationController() {
       case 'trash': return '回收站';
       case 'album': return currentAlbumNode ? `精选集 · ${currentAlbumNode.name}` : '虚拟精选集';
       case 'smartAlbum': return activeSmartAlbum?.name ?? '动态智能相册';
-      case 'tag': return nav.activeTagPath ? `#${nav.activeTagPath}` : '标签';
+      case 'tag': return activeTag ? tagLabel(activeTag, catalog.tags) : nav.activeTagPath ? `#${nav.activeTagPath}` : '标签';
       default: return '全部照片与视频';
     }
-  }, [nav.section, nav.activeFolder, nav.activeTagPath, currentFolderInfo, currentAlbumNode, activeSmartAlbum]);
+  }, [nav.section, nav.activeFolder, nav.activeTagPath, currentFolderInfo, currentAlbumNode, activeSmartAlbum, activeTag, catalog.tags]);
 
   const { isViewingLockedFolder, activeFolderLockState } = useMemo(() => {
     if (nav.section !== 'folderAlbum' || !nav.activeFolder) {
@@ -490,7 +528,8 @@ function useNavigationController() {
   }), [actions, setSearchInput, semantic.patchMedia, semantic.removeMedia, semantic.reset]);
 
   const state = useMemo(() => ({
-    ...nav, hasFilters, inboxHeaderHidden, mobileMenuOpen, includeSubfolders, sidebarCompact, immersive,
+    ...nav, activeTagPath: activeTag?.path ?? nav.activeTagPath,
+    hasFilters, inboxHeaderHidden, mobileMenuOpen, includeSubfolders, sidebarCompact, immersive,
     debouncedSearch, searchMode, mediaTypeFilter, minRating, advanced, screenshotsOnly, density,
     // The reporter must stay bound to the filter that requested the count.
     reportedCount, setTotalCount, mapPhotosVisible, scrollToTopToken,
@@ -501,7 +540,7 @@ function useNavigationController() {
     currentFolderInfo, currentAlbumNode, sectionTitle,
     isViewingLockedFolder, activeFolderLockState, showOnboarding,
   }), [
-    nav, hasFilters, inboxHeaderHidden, mobileMenuOpen, sidebarCompact, immersive, includeSubfolders, debouncedSearch, searchMode,
+    nav, activeTag, hasFilters, inboxHeaderHidden, mobileMenuOpen, sidebarCompact, immersive, includeSubfolders, debouncedSearch, searchMode,
     advanced, mediaTypeFilter, minRating, screenshotsOnly, density, reportedCount, setTotalCount, mapPhotosVisible,
     scrollToTopToken, semantic.search, restoredAnchor, activeSmartAlbum, baseFilter, currentFolderInfo,
     currentAlbumNode, sectionTitle, isViewingLockedFolder, activeFolderLockState, showOnboarding,

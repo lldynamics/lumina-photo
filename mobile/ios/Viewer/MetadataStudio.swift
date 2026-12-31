@@ -293,13 +293,18 @@ struct TagPickerSheet: View {
     @Environment(GalleryStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     let targets: [RemotePhoto]
-    private var mediaIDs: [Int] { targets.map(\.id) }
-    @State var selectedPaths: Set<String>
-    let onChanged: (Set<String>) -> Void
+    let assigned: [MediaTag]?
+    let onChanged: () -> Void
 
-    @State private var allTags = [MediaTag]()
+    @State private var selectedIDs = Set<Int>()
+    @State private var session: TagSession?
+    private var allTags: [MediaTag] {
+        guard let catalog = session?.catalog else { return [] }
+        guard targets.count == 1 else { return catalog.tags }
+        let active = (assigned ?? []).filter { selectedIDs.contains($0.id) }
+        return catalog.tags + catalog.detailRemovals(active)
+    }
     @State private var filterText = ""
-    @State private var newTagText = ""
     @State private var loading = true
     @State private var busy = false
     @State private var issue: String?
@@ -313,12 +318,11 @@ struct TagPickerSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("新建并添加标签") {
-                    HStack {
-                        TextField("支持多级路径，如 旅行/日本", text: $newTagText)
-                            .textInputAutocapitalization(.never)
-                        Button("添加") { Task { await addNewTag() } }
-                            .disabled(MediaTag.normalizedPath(newTagText).isEmpty || busy)
+                if let session {
+                    Section("新建并添加标签") {
+                        NewTagFields(spaces: session.catalog.supportsSpaces, prompt: "支持多级路径，如 旅行/日本", action: "添加") { path, space in
+                            await apply(path, space: space)
+                        }
                     }
                 }
                 if let issue {
@@ -327,18 +331,20 @@ struct TagPickerSheet: View {
                 Section("现有标签") {
                     if loading {
                         ProgressView("正在载入标签…")
+                    } else if session == nil {
+                        Button("重试") { Task { await reload() } }
                     } else if allTags.isEmpty {
                         Text("暂无标签，可在上方新建。").foregroundStyle(.secondary)
                     } else if visibleTags.isEmpty {
                         Text("没有匹配的标签。").foregroundStyle(.secondary)
                     } else {
                         ForEach(visibleTags) { tag in
-                            let active = selectedPaths.contains(tag.path)
+                            let active = selectedIDs.contains(tag.id)
                             Button {
-                                Task { await toggle(tag.path, currentlyActive: active) }
+                                Task { _ = await apply(tag.path, space: tag.visibility, selected: tag) }
                             } label: {
                                 HStack {
-                                    Label(tag.path, systemImage: "tag")
+                                    Label(tag.displayName, systemImage: "tag")
                                         .foregroundStyle(.primary)
                                     Spacer()
                                     if let count = tag.itemCount {
@@ -352,23 +358,32 @@ struct TagPickerSheet: View {
                     }
                 }
             }
+            .disabled(busy || store.offline || store.api?.session.isReadOnly == true)
+            .interactiveDismissDisabled(busy)
+            .onChange(of: store.api?.unlockEpoch) { _, _ in dismiss() }
+            .onChange(of: store.api?.connectionID) { _, _ in dismiss() }
+            .onChange(of: assigned, initial: true) { _, tags in
+                // A path-only add can resolve to one of several protected IDs.
+                if let tags { selectedIDs = Set(tags.map(\.id)) }
+            }
             .navigationTitle("管理标签").navigationBarTitleDisplayMode(.inline)
             .searchable(text: $filterText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "筛选标签")
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() }.disabled(busy) }
             }
             .task { await reload() }
         }
     }
 
     private func reload() async {
+        session = nil
         guard let api = store.api, !store.offline else { loading = false; issue = "未连接到 NAS。"; return }
         loading = true
         defer { loading = false }
         do {
             let fresh = try await api.fetchTags()
             guard api.matchesAccess(store.api) else { return }
-            allTags = fresh
+            session = TagSession(api: api, catalog: fresh)
             issue = nil
         } catch {
             issue = error.localizedDescription
@@ -376,43 +391,25 @@ struct TagPickerSheet: View {
         }
     }
 
-    private func addNewTag() async {
-        let clean = MediaTag.normalizedPath(newTagText)
-        guard !clean.isEmpty, let api = store.api, !store.offline else { return }
+    private func apply(_ path: String, space: MediaTag.Space, selected: MediaTag? = nil) async -> Bool {
+        guard !busy, let session else { return false }
+        let remove = selected.map { selectedIDs.contains($0.id) } ?? false
         busy = true
         issue = nil
         defer { busy = false }
         do {
-            let pages = try await api.checkMetadataTargets(targets)
-            guard api.matchesAccess(store.api) else { return }
-            try await api.batchTag(mediaIDs, tagPath: clean, remove: false, expectedEditPages: pages)
-            guard api.matchesAccess(store.api) else { return }
-            selectedPaths.insert(clean)
-            newTagText = ""
-            onChanged(selectedPaths)
-            allTags = (try? await api.fetchTags()) ?? allTags
+            if let id = try await session.apply(to: targets, path: path, space: space, selected: selected,
+                                                remove: remove, assigned: assigned ?? [], store: store) {
+                if remove { selectedIDs.remove(id) } else { selectedIDs.insert(id) }
+            }
+            onChanged()
+            await reload()
+            return true
         } catch {
+            self.session = nil
             issue = error.localizedDescription
-            await store.handle(error, scope: api.session.scope)
-        }
-    }
-
-    private func toggle(_ path: String, currentlyActive: Bool) async {
-        guard let api = store.api, !store.offline else { return }
-        busy = true
-        issue = nil
-        defer { busy = false }
-        do {
-            let pages = try await api.checkMetadataTargets(targets)
-            guard api.matchesAccess(store.api) else { return }
-            try await api.batchTag(mediaIDs, tagPath: path, remove: currentlyActive, expectedEditPages: pages)
-            guard api.matchesAccess(store.api) else { return }
-            if currentlyActive { selectedPaths.remove(path) } else { selectedPaths.insert(path) }
-            onChanged(selectedPaths)
-            allTags = (try? await api.fetchTags()) ?? allTags
-        } catch {
-            issue = error.localizedDescription
-            await store.handle(error, scope: api.session.scope)
+            await store.handle(error, scope: session.api.session.scope)
+            return false
         }
     }
 }

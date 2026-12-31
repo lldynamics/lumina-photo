@@ -11,6 +11,7 @@ interface NavHistoryState {
   activeAlbumId: number | null;
   activeSmartAlbumId: number | null;
   activePersonId: number | null;
+  activeTagId: number | null;
   activeTagPath: string | null;
   overlayOpen: boolean;
 }
@@ -22,6 +23,7 @@ interface UseNavHistoryParams {
   activeAlbumId: number | null;
   activeSmartAlbumId: number | null;
   activePersonId: number | null;
+  activeTagId: number | null;
   activeTagPath: string | null;
   overlayOpen: boolean;
   redactFolderUrl?: boolean;
@@ -34,6 +36,7 @@ interface UseNavHistoryParams {
     activeAlbumId: number | null;
     activeSmartAlbumId: number | null;
     activePersonId: number | null;
+    activeTagId: number | null;
     activeTagPath: string | null;
     closeOverlays: boolean;
   }) => void;
@@ -46,6 +49,7 @@ export function useNavHistory({
   activeAlbumId,
   activeSmartAlbumId,
   activePersonId,
+  activeTagId,
   activeTagPath,
   overlayOpen,
   redactFolderUrl = false,
@@ -82,7 +86,7 @@ export function useNavHistory({
         return false;
       }
     };
-    const targetUrlFor = (st: Pick<NavHistoryState, 'section' | 'activeFolder' | 'activeAlbumId' | 'activeSmartAlbumId' | 'activePersonId' | 'activeTagPath'>): string | undefined => {
+    const targetUrlFor = (st: Pick<NavHistoryState, 'section' | 'activeFolder' | 'activeAlbumId' | 'activeSmartAlbumId' | 'activePersonId' | 'activeTagId' | 'activeTagPath'>): string | undefined => {
       if (preserveLaunchQuery()) return undefined;
       return encodeNavToUrl(st, { redactFolder: redactFolderUrl, currentPathname: window.location.pathname });
     };
@@ -104,6 +108,7 @@ export function useNavHistory({
         (cur.activeAlbumId ?? null) === activeAlbumId &&
         (cur.activeSmartAlbumId ?? null) === activeSmartAlbumId &&
         (cur.activePersonId ?? null) === activePersonId &&
+        (cur.activeTagId ?? null) === activeTagId &&
         (cur.activeTagPath ?? null) === activeTagPath,
     );
 
@@ -121,6 +126,7 @@ export function useNavHistory({
         activeAlbumId,
         activeSmartAlbumId,
         activePersonId,
+        activeTagId,
         activeTagPath,
         overlayOpen,
       };
@@ -140,6 +146,7 @@ export function useNavHistory({
         activeAlbumId,
         activeSmartAlbumId,
         activePersonId,
+        activeTagId,
         activeTagPath,
         overlayOpen: false,
       };
@@ -174,6 +181,7 @@ export function useNavHistory({
         activeAlbumId,
         activeSmartAlbumId,
         activePersonId,
+        activeTagId,
         activeTagPath,
         overlayOpen,
       };
@@ -192,6 +200,7 @@ export function useNavHistory({
         activeAlbumId,
         activeSmartAlbumId,
         activePersonId,
+        activeTagId,
         activeTagPath,
         overlayOpen,
       };
@@ -219,6 +228,7 @@ export function useNavHistory({
       activeAlbumId,
       activeSmartAlbumId,
       activePersonId,
+      activeTagId,
       activeTagPath,
       overlayOpen,
     };
@@ -262,6 +272,7 @@ export function useNavHistory({
     activeAlbumId,
     activeSmartAlbumId,
     activePersonId,
+    activeTagId,
     activeTagPath,
     overlayOpen,
     authScope,
@@ -301,6 +312,7 @@ export function useNavHistory({
       const targetAlbumId = st.activeAlbumId ?? null;
       const targetSmartAlbumId = st.activeSmartAlbumId ?? null;
       const targetPersonId = st.activePersonId ?? null;
+      const targetTagId = st.activeTagId ?? null;
       const targetTagPath = st.activeTagPath ?? null;
       const targetOverlayOpen = Boolean(st.overlayOpen);
 
@@ -315,6 +327,7 @@ export function useNavHistory({
           activeAlbumId: targetAlbumId,
           activeSmartAlbumId: targetSmartAlbumId,
           activePersonId: targetPersonId,
+          activeTagId: targetTagId,
           activeTagPath: targetTagPath,
           overlayOpen: false,
         };
@@ -332,6 +345,7 @@ export function useNavHistory({
         (prev.activeAlbumId ?? null) !== targetAlbumId ||
         (prev.activeSmartAlbumId ?? null) !== targetSmartAlbumId ||
         (prev.activePersonId ?? null) !== targetPersonId ||
+        (prev.activeTagId ?? null) !== targetTagId ||
         (prev.activeTagPath ?? null) !== targetTagPath ||
         (prev.overlayOpen && !targetOverlayOpen);
 
@@ -349,6 +363,7 @@ export function useNavHistory({
         activeAlbumId: targetAlbumId,
         activeSmartAlbumId: targetSmartAlbumId,
         activePersonId: targetPersonId,
+        activeTagId: targetTagId,
         activeTagPath: targetTagPath,
         closeOverlays: !targetOverlayOpen,
       });

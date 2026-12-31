@@ -4,6 +4,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
+import { personalTagOwner } from '../db/queryFilters.js';
 import {
   trustedProxyPeer,
   extractClientIp,
@@ -206,6 +207,10 @@ export function setRequestAuth(req: FastifyRequest, auth: AuthStatusResponse): v
 
 export function getRequestAuth(req: FastifyRequest): AuthStatusResponse | null {
   return requestAuthMap.get(req) ?? null;
+}
+
+export function getPersonalTagOwner(req: FastifyRequest): number | undefined {
+  return personalTagOwner(getRequestAuth(req));
 }
 
 export function getAllowedLibraryIds(req: FastifyRequest): number[] | null {

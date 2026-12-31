@@ -159,7 +159,7 @@ struct PhotoDetails: View {
                                 ScrollView(.horizontal) {
                                     HStack(spacing: 6) {
                                         ForEach(tagList) { tag in
-                                            Text(tag.path)
+                                            Text(tag.displayName)
                                                 .font(.caption.weight(.medium))
                                                 .foregroundStyle(.primary)
                                                 .padding(.horizontal, 9).padding(.vertical, 4)
@@ -237,7 +237,7 @@ struct PhotoDetails: View {
         }
         .sheet(isPresented: $editingTags) {
             if let remote = item.remote {
-                TagPickerSheet(targets: [remote], selectedPaths: Set((detail.tags ?? []).map(\.path))) { _ in
+                TagPickerSheet(targets: [remote], assigned: detail.tags) {
                     metaRefresh += 1
                 }
             }
@@ -251,7 +251,7 @@ struct PhotoDetails: View {
                 metaRefresh += 1
             }
         }
-        .task(id: "\(item.id)-\(metaRefresh)") {
+        .task(id: "\(item.id)-\(metaRefresh)-\(store.api?.unlockEpoch.uuidString ?? "")-\(store.api?.connectionID.uuidString ?? "")") {
             detail = Detail()
             name = nil
             bytes = nil
@@ -264,8 +264,9 @@ struct PhotoDetails: View {
             }
             if let remote = item.remote, let api = store.api, !store.offline {
                 do {
-                    let fresh: Detail = try await api.get("media/\(remote.id)")
+                    var fresh: Detail = try await api.get("media/\(remote.id)", ["spaces": "1"])
                     guard !Task.isCancelled, api.matchesAccess(store.api), !api.session.isLocked else { return }
+                    fresh.tags = fresh.tags.map(MediaTag.disambiguated)
                     detail = fresh
                 } catch {
                     guard !Task.isCancelled, api.matchesAccess(store.api) else { return }

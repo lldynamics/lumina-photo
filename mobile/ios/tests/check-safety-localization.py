@@ -62,6 +62,10 @@ print(f"Verified {len(warnings)} deletion warnings and Photos add permission")
 
 privacy = [
     ("Transfer/TransferView.swift", "后台传输前会核对接收端", ("iOS", "redirects", "reverse proxy")),
+    ("Transfer/TransferView.swift", "升级后，旧版后台会话设置已停用", ("disabled", "fingerprint again", "Automatic backup settings are unchanged")),
+    ("Transfer/TransferView.swift", "只将加密后的上传内容", ("Only encrypted uploads", "regular session", "older receiver")),
+    ("Transfer/TransferView.swift", "请在 NAS 本机查询指纹", ("full SHA-256 fingerprint", "NAS itself", "administrator", "Cancel")),
+    ("Transfer/TransferView.swift", "NAS 公钥已变化", ("public key has changed", "administrator", "new fingerprint")),
     ("Transfer/TransferView.swift", "接收端为 ", ("Automatic backup will stop", "all photos", "server")),
     ("Storage/TrashView.swift", "作为安全留底保留在磁盘上", ("recovery", "not been freed")),
     ("Family/FamilyProject.swift", "原作品含不可用的项目", ("rebuild", "replace the original layout")),
@@ -76,3 +80,21 @@ for path, marker, terms in privacy:
     if any(term not in strings.get(key, {}).get("en", "") for term in terms):
         raise SystemExit(f"Incomplete English warning for {key!r}")
 print(f"Verified {len(privacy)} privacy, transfer and replacement warnings")
+
+receiver_identity = [
+    ("TransferView", "Toggle", "我已核对完整指纹", ("full fingerprint", "matches")),
+    ("TransferView", "Button", "保存公钥并开启后台会话", ("Save public key", "enable background transfers")),
+    ("TransferView", "String", "未取得有效的后台上传公钥", ("Update the NAS receiver", "Automatic backup", "regular session")),
+    ("LuminaTransfer", "String", "NAS 后台上传公钥已变化或不可用", ("has changed", "unavailable", "fingerprint", "Backup Settings")),
+    ("UploadModel", "String", "无法保存 NAS 公钥", ("save", "Unlock")),
+]
+for filename, kind, marker, terms in receiver_identity:
+    source = (root / "Transfer" / f"{filename}.swift").read_text()
+    prefix = "String(localized: " if kind == "String" else f"{kind}("
+    match = re.search(re.escape(prefix) + r'"([^"\n]*' + re.escape(marker) + r'[^"\n]*)"', source)
+    if not match:
+        raise SystemExit(f"Missing receiver identity message in {filename}: {marker}")
+    translated = strings.get(match[1], {})
+    if marker not in translated.get("zh-Hans", "") or any(term not in translated.get("en", "") for term in terms):
+        raise SystemExit(f"Incomplete receiver identity message for {match[1]!r}")
+print(f"Verified {len(receiver_identity)} receiver identity messages and controls")

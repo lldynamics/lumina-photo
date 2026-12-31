@@ -4,14 +4,124 @@ import CryptoKit
 import Security
 
 struct MediaTag: Codable, Identifiable, Equatable, Sendable {
+    enum Space: String, Codable, Sendable {
+        case shared, personal, protected
+
+        var label: String {
+            switch self {
+            case .shared: String(localized: "共享标签")
+            case .personal: String(localized: "个人标签")
+            case .protected: String(localized: "受保护标签")
+            }
+        }
+    }
+
     let id: Int
     let path: String
     var color: String?
     var itemCount: Int?
+    var space: Space?
+    var showID = false
+    enum CodingKeys: String, CodingKey { case id, path, color, itemCount, space }
+
+    // Unlocking a folder can make previously disjoint names visible together.
+    static func disambiguated(_ tags: [Self]) -> [Self] {
+        struct Name: Hashable { let space: Space; let path: String }
+        var seen = Set<Name>()
+        var repeated = Set<Name>()
+        for tag in tags {
+            let key = Name(space: tag.visibility, path: tag.path)
+            if !seen.insert(key).inserted { repeated.insert(key) }
+        }
+        guard !repeated.isEmpty else { return tags }
+        return tags.map { tag in
+            var copy = tag
+            copy.showID = repeated.contains(Name(space: tag.visibility, path: tag.path))
+            return copy
+        }
+    }
+
+    var visibility: Space { space ?? .shared }
+    var displayName: String {
+        let name = space.map { $0.label + " · " + path } ?? path
+        return name + (showID || space == .protected ? " #\(id)" : "")
+    }
+
+    func query(spaces: Bool) -> [String: String] {
+        guard id > 0, !path.isEmpty, spaces || visibility == .shared else { return ["matchNone": "1"] }
+        // If the service changes mid-session, a legacy timeline ignores tagId but honors matchNone.
+        return spaces ? ["tagId": String(id), "matchNone": "1", "requireTagId": "1"] : ["tagPath": path]
+    }
+
+    func album(spaces: Bool) -> AlbumLink {
+        AlbumLink(id: "tag-\(id)", title: displayName, count: itemCount ?? 0, symbol: "tag",
+                  filter: query(spaces: spaces), tagSpace: visibility)
+    }
 
     static func normalizedPath(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "/").joined(separator: "/")
     }
+}
+
+struct MediaTagCatalog: Decodable, Sendable {
+    let tags: [MediaTag]
+    var tagSpacesSupported: Bool?
+    var id: Int?
+    var supportsSpaces: Bool { tagSpacesSupported == true }
+    var endpoint: String { supportsSpaces ? "tags/spaces" : "tags" }
+
+    func checked() throws -> Self {
+        guard Set(tags.map(\.id)).count == tags.count,
+              tags.allSatisfy({ $0.id > 0 && !$0.path.isEmpty && (supportsSpaces || $0.visibility == .shared) })
+        else { throw GalleryError.invalid }
+        return Self(tags: MediaTag.disambiguated(tags), tagSpacesSupported: tagSpacesSupported, id: id)
+    }
+
+    func validate(_ tag: MediaTag) throws {
+        guard let current = tags.first(where: { $0.id == tag.id }),
+              current.path == tag.path, current.visibility == tag.visibility,
+              supportsSpaces || current.visibility == .shared else { throw GalleryError.mismatch }
+    }
+
+    // An excluded folder can still be opened directly. Its labels may be
+    // removed from that photo, without becoming reusable catalog choices.
+    func detailRemovals(_ assigned: [MediaTag]) -> [MediaTag] {
+        guard supportsSpaces, !assigned.isEmpty else { return [] }
+        let listed = Set(tags.map(\.id))
+        return assigned.filter { $0.id > 0 && !$0.path.isEmpty && !listed.contains($0.id) }
+    }
+
+    func createSpace(_ requested: MediaTag.Space) throws -> MediaTag.Space? {
+        guard requested != .protected, supportsSpaces || requested == .shared else { throw GalleryError.access }
+        return supportsSpaces ? requested : nil
+    }
+
+    // A nil result requires an explicit scoped POST. Never retry by path.
+    func edit(path: String, space: MediaTag.Space, selected: MediaTag?) throws -> MediaTagEdit? {
+        guard !path.isEmpty else { throw GalleryError.invalid }
+        if let selected {
+            try validate(selected)
+            guard selected.path == path, selected.visibility == space else { throw GalleryError.mismatch }
+            return supportsSpaces ? .identified(selected) : .byPath(path)
+        }
+        guard try createSpace(space) != nil else { return .byPath(path) }
+        let matching = tags.filter { $0.path == path && $0.visibility == space }
+        guard matching.count <= 1 else { throw GalleryError.mismatch }
+        if let tag = matching.first { return .identified(tag) }
+        // Let the NAS place a new shared label in the protected folder when required.
+        return space == .shared ? .byPath(path) : nil
+    }
+
+    func created(path: String, space: MediaTag.Space) throws -> MediaTag {
+        guard let id, let tag = tags.first(where: { $0.id == id }),
+              tag.path == path, tag.visibility == space else { throw GalleryError.mismatch }
+        return tag
+    }
+}
+
+enum MediaTagEdit: Sendable {
+    case byPath(String)
+    case identified(MediaTag)
 }
 
 struct HistoricalEstimatePayload: Codable, Equatable, Sendable {

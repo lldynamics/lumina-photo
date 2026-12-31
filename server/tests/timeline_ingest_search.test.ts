@@ -380,7 +380,7 @@ describe('Security, Day-Mode, Chunked Upload, Auto-Ingest & Vector Search Regres
     const extractedDbPath = path.join(rootDir, 'extracted-backup.db');
     await extractZipEntryToFile(
       path.join(cfg.backupsDir, backupName),
-      'lumina.db',
+      'lumina-v5.db',
       extractedDbPath,
     );
     const bakDb = openDatabase(extractedDbPath);
@@ -592,7 +592,7 @@ describe('Security, Day-Mode, Chunked Upload, Auto-Ingest & Vector Search Regres
     const extracted = path.join(rootDir, 'case-conflict-src.db');
     await extractZipEntryToFile(
       path.join(cfg.backupsDir, bakName),
-      'lumina.db',
+      'lumina-v5.db',
       extracted,
     );
     const tmpDb = openDatabase(extracted);
@@ -614,7 +614,7 @@ describe('Security, Day-Mode, Chunked Upload, Auto-Ingest & Vector Search Regres
     const done = finished(out);
     const zip = new ZipArchive();
     zip.pipe(out);
-    zip.file(extracted, { name: 'lumina.db' });
+    zip.file(extracted, { name: 'lumina-v5.db' });
     await zip.finalize();
     await done;
     await fsPromises.rm(extracted, { force: true });

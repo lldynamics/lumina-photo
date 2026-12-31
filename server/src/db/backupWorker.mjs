@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { workerData } from 'node:worker_threads';
 import { dropCatalogArtifacts } from './catalogArtifacts.mjs';
+import { tagLibraryScopes } from './backupTagScope.mjs';
 
 const { source, snapshot, metadata, version } = workerData;
 if (source) {
@@ -18,6 +19,24 @@ const db = new DatabaseSync(snapshot);
 try {
   db.exec('PRAGMA foreign_keys=ON; BEGIN;');
   dropCatalogArtifacts(db);
+  // Capture only anonymous identity and visibility evidence before removing
+  // users (which cascades to tag_accounts) and folder passwords.
+  if (db.prepare('PRAGMA user_version').get().user_version !== 5) throw new Error('备份数据库版本不兼容');
+  {
+    db.exec(`
+      DROP TABLE IF EXISTS backup_tag_accounts;
+      DROP TABLE IF EXISTS backup_tag_libraries;
+      DROP TABLE IF EXISTS backup_tag_privacy;
+      CREATE TABLE backup_tag_accounts AS SELECT user_id,uid FROM tag_accounts
+        WHERE EXISTS (SELECT 1 FROM tags WHERE space='personal:' || user_id);
+      CREATE TABLE backup_tag_libraries(library_id INTEGER PRIMARY KEY, stable_id TEXT, audience TEXT, restricted INTEGER);
+      CREATE TABLE backup_tag_privacy AS SELECT library_id,folder_path,is_excluded,
+        lock_passcode_hash IS NOT NULL AS locked FROM folder_privacy
+        WHERE lock_passcode_hash IS NOT NULL OR is_excluded=1;
+    `);
+    const save = db.prepare('INSERT INTO backup_tag_libraries VALUES (?,?,?,?)');
+    for (const [id, scope] of tagLibraryScopes(db)) save.run(id, scope.stableId, scope.audience, Number(scope.restricted));
+  }
   db.exec(`
     DELETE FROM media_embeddings;
     DELETE FROM import_receipts;
@@ -60,7 +79,7 @@ try {
   const tables = {
     smartAlbums: 'SELECT * FROM smart_albums',
     albums: 'SELECT * FROM albums',
-    tags: 'SELECT * FROM tags',
+    tags: "SELECT * FROM tags WHERE space='shared'",
     curatedMedia: `SELECT id, library_id, rel_path, filename, file_size, mtime_ms, full_hash, quick_hash, live_photo_size, live_photo_rel_path, is_favorite, rating, notes, location_name, taken_at, estimated_period, estimate_basis, scan_date
       FROM media
       WHERE deleted_at IS NULL AND (is_favorite = 1 OR rating > 0 OR notes IS NOT NULL OR estimated_period IS NOT NULL OR scan_date IS NOT NULL)`,

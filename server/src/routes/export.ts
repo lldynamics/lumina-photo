@@ -8,6 +8,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
 import { toNumber } from '../db/connection.js';
 import { buildScopedMediaFilter, buildWhereClause, sanitizeMediaFilterParams } from '../db/queries.js';
+import { bindTagViewer } from '../db/queryFilters.js';
 import { createMacMetadataBatch, type MacMetadataWriter } from '../media/fileMetadata.js';
 import { transferMediaFiles } from '../media/fileTransfer.js';
 import { resolveSafeFolderDir } from '../media/folderAlbums.js';
@@ -21,7 +22,7 @@ import { appStorageExclusion, isPathWithinAllowedRoots, resolveSafeMediaPath } f
 import { appendZipBuffer, appendZipFile } from '../media/zipEntries.js';
 import { requireFreeSpace } from '../services/diskSpace.js';
 import type { ExportQuality, ExportRequest, LocalExportResult, MediaFilterParams, MediaType } from '../types.js';
-import { getAllowedLibraryIds, getRequestAuth } from './auth.js';
+import { getAllowedLibraryIds, getPersonalTagOwner, getRequestAuth } from './auth.js';
 import { parsePositiveIdArray, safeZipFilename, streamMediaZipArchive } from './routeUtils.js';
 
 interface ExportMediaRow {
@@ -66,6 +67,7 @@ function resolveExportMediaList(
   req: ExportRequest,
   allowedLibraryIds?: number[] | null,
   unlockedKeys?: ReadonlySet<string> | readonly string[],
+  personalOwner?: number,
 ): ExportMediaRow[] {
   // Local retries derive suffixes from row order. Capture dates are editable,
   // so use stable IDs for a folder/filter and the caller's order for a selection.
@@ -110,6 +112,21 @@ function resolveExportMediaList(
     }
   } else {
     const rawFilter = req.filter && typeof req.filter === 'object' ? req.filter : undefined;
+    // Saved rules reject tag IDs. Export is a live request, so bind the
+    // selector to the current account on each lookup, including downloads.
+    const { tagId, requireTagId, ...criteria } = rawFilter ?? {};
+    if (tagId !== undefined && (!Number.isSafeInteger(tagId) || tagId <= 0 ||
+        (criteria.tagPath !== undefined && (typeof criteria.tagPath !== 'string' || !criteria.tagPath.trim())))) {
+      throw Object.assign(new Error('标签筛选条件无效'), { statusCode: 400 });
+    }
+    if (requireTagId !== undefined) {
+      if (requireTagId !== true || criteria.matchNone !== true || tagId === undefined) {
+        throw Object.assign(new Error('标签筛选条件不完整'), { statusCode: 400 });
+      }
+      // Remove only the wire guard, before sanitization. An invalid saved
+      // condition must still produce its own matchNone result.
+      delete criteria.matchNone;
+    }
     const finiteCoords =
       typeof rawFilter?.minLat === 'number' && Number.isFinite(rawFilter.minLat) &&
       typeof rawFilter?.maxLat === 'number' && Number.isFinite(rawFilter.maxLat) &&
@@ -118,13 +135,15 @@ function resolveExportMediaList(
         ? { minLat: rawFilter.minLat, maxLat: rawFilter.maxLat, minLng: rawFilter.minLng, maxLng: rawFilter.maxLng }
         : undefined;
     const filter: MediaFilterParams = {
-      ...sanitizeMediaFilterParams(rawFilter),
+      ...sanitizeMediaFilterParams(criteria),
+      ...(tagId !== undefined ? { tagId } : {}),
       ...(rawFilter?.allPhotosView === true ? { allPhotosView: true } : {}),
       ...(rawFilter?.trashedOnly === true ? { trashedOnly: true } : {}),
       ...finiteCoords,
       unlockedFolderKeys: Array.isArray(unlockedKeys) ? unlockedKeys : unlockedKeys ? Array.from(unlockedKeys) : [],
       ...(Array.isArray(allowedLibraryIds) ? { allowedLibraryIds } : {}),
     };
+    bindTagViewer(filter, personalOwner);
     const where = buildWhereClause(db, filter);
     rows = queryExportRows(where.sql, where.params as Array<string | number>);
   }
@@ -232,7 +251,7 @@ export function registerExportRoutes(
     preparingOwners.add(owner);
     try {
       const allowed = getAllowedLibraryIds(req);
-      const items = resolveExportMediaList(db, body, allowed, getUnlockedFolderKeyList(req));
+      const items = resolveExportMediaList(db, body, allowed, getUnlockedFolderKeyList(req), getPersonalTagOwner(req));
       if (items.length === 0) return reply.code(400).send({ error: '没有可导出的照片或视频' });
 
       const warnings = selectionWarnings(body, items.length);
@@ -319,7 +338,7 @@ export function registerExportRoutes(
       const snapshot = exportSnapshot(items, body.includeLiveVideo);
       if (
         !sessionStillCurrent(req) ||
-        snapshot !== exportSnapshot(resolveExportMediaList(db, body, allowed, Array.from(readCurrentUnlocks(req))), body.includeLiveVideo)
+        snapshot !== exportSnapshot(resolveExportMediaList(db, body, allowed, readCurrentUnlocks(req), getPersonalTagOwner(req)), body.includeLiveVideo)
       ) {
         return reply.code(403).send({ error: '访问权限已变化，请重新操作' });
       }
@@ -342,7 +361,7 @@ export function registerExportRoutes(
     const allowed = getAllowedLibraryIds(req);
     const scope =
       allowed === null ? job.allowedLibraryIds : allowed.filter((id) => job.allowedLibraryIds === null || job.allowedLibraryIds.includes(id));
-    const items = resolveExportMediaList(db, job.req, scope, getUnlockedFolderKeys(req));
+    const items = resolveExportMediaList(db, job.req, scope, getUnlockedFolderKeys(req), getPersonalTagOwner(req));
     if (!items.length) return reply.code(404).send({ error: '导出项目已失效' });
     if (job.snapshot !== exportSnapshot(items, job.req.includeLiveVideo)) {
       return reply.code(409).send({ error: '导出项目已改变，请重新生成 ZIP' });
@@ -422,7 +441,7 @@ export function registerExportRoutes(
       assertNotOverlappingRegisteredLibraries(db, destRoot, '本地导出目标目录');
       assertNotOverlappingIngestWatchers(db, destRoot);
 
-      const items = resolveExportMediaList(db, body, getAllowedLibraryIds(req), getUnlockedFolderKeys(req));
+      const items = resolveExportMediaList(db, body, getAllowedLibraryIds(req), getUnlockedFolderKeys(req), getPersonalTagOwner(req));
       if (items.length === 0) return reply.code(400).send({ error: '没有可导出的照片或视频' }) as unknown as LocalExportResult;
 
       await fsPromises.mkdir(destRoot, { recursive: true });

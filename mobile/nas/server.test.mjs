@@ -2,11 +2,14 @@ import test from 'node:test';
 import {MAX_PROOF_MS,signTransfer,validTransfer} from './transferSigning.mjs';
 import {createReceiptStore,receiptIdentity} from './receipts.mjs';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,realpath,writeFile,readFile,stat,rm,unlink,symlink,readdir,rename} from 'node:fs/promises';
-import {readdirSync} from 'node:fs';
+import {chmod,mkdtemp,mkdir,realpath,writeFile,readFile,stat,rm,unlink,symlink,readdir,rename} from 'node:fs/promises';
+import {constants,readdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {createHash,randomBytes} from 'node:crypto';
+import {
+  createCipheriv, createHash, createHmac, createPrivateKey, createPublicKey,
+  diffieHellman, generateKeyPairSync, hkdfSync, randomBytes,
+} from 'node:crypto';
 import {once} from 'node:events';
 import {request} from 'node:http';
 import {setTimeout as sleep} from 'node:timers/promises';
@@ -591,6 +594,293 @@ test('bound writes reject a new target on the same receiver before staging, retr
     }
   }
 });
+
+// Independent wire client. Keep the fixed combined frame in sync with the
+// Swift fixture so changes to either side cannot silently change v1.
+function sealedFrame(status, ticket, meta, plain, privateKey, nonce=randomBytes(12)) {
+  const x=Buffer.from(status.sealedUploadKey,'base64').toString('base64url');
+  const publicKey=createPublicKey({format:'jwk',key:{kty:'OKP',crv:'X25519',x}});
+  const secret=diffieHellman({privateKey,publicKey});
+  const key=hkdfSync('sha256',secret,Buffer.from(ticket,'hex'),'lumina-sealed-upload-v1',32);
+  const cipher=createCipheriv('aes-256-gcm',key,nonce);
+  cipher.setAAD(Buffer.from([ticket,status.serverId,status.targetId,meta.path,meta.bytes,meta.sha256].join('\n')));
+  return Buffer.concat([nonce,cipher.update(plain),cipher.final(),cipher.getAuthTag()]);
+}
+
+test('sealed upload v1 matches the Swift fixed binary frame',()=>{
+  const sequence=(first,count)=>Buffer.from(Array.from({length:count},(_,i)=>first+i));
+  const privateKey=createPrivateKey({format:'jwk',key:{
+    kty:'OKP',crv:'X25519',d:sequence(0,32).toString('base64url'),
+    x:Buffer.from('j0DFrbaPJWJK5bIU6nZ6bslNgp09e14a0bpvPiE4KF8=','base64').toString('base64url'),
+  }});
+  const status={serverId:'12345678-1234-4567-8901-123456789abc',targetId:'a'.repeat(64),
+    sealedUploadKey:'NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlQ='};
+  const plain=Buffer.from('Lumina\0fixture\n');
+  const meta={...resource(plain),path:'objects/'+resource(plain).sha256};
+  const frame=sealedFrame(status,sequence(64,32).toString('hex'),meta,plain,privateKey,sequence(96,12));
+  assert.equal(frame.toString('hex'),'606162636465666768696a6b129fc32e981e75af8b2fb1188f14a1ae3b22c565378f129b6fddbc773f1508');
+});
+
+async function sealedFixture(t, withExport=false) {
+  const root=await mkdtemp(join(tmpdir(),'lumina-sealed-'));
+  const primary=join(root,'primary'),backup=join(root,'backup');
+  const exportDir=withExport ? join(root,'export') : undefined;
+  const pairingKey=randomBytes(32).toString('hex');
+  const id='5'.repeat(32);
+  function credential(device,issued=Date.now()) {
+    const prefix='lb2.'+device+'.iPhone.'+issued;
+    return 'Bearer '+prefix+'.'+createHmac('sha256',pairingKey).update(prefix).digest('hex');
+  }
+  const phone=credential(id),other=credential('6'.repeat(32));
+  let server,base;
+  async function stop(){
+    if (!server?.listening) return;
+    server.closeAllConnections();
+    await new Promise(resolve=>server.close(resolve));
+  }
+  t.after(async()=>{ await stop(); await rm(root,{recursive:true,force:true}); });
+  await mkdir(primary); await mkdir(backup);
+  if (exportDir) await mkdir(exportDir);
+  async function start(){
+    server=await receiver({primary,backup,token,syntheticOnly:true,pairingKey,exportDir});
+    server.listen(0,'127.0.0.1'); await once(server,'listening');
+    base='http://127.0.0.1:'+server.address().port+'/v1/';
+    return (await fetch(base+'status',{headers:{Authorization:phone}})).json();
+  }
+  const status=await start();
+  assert.match(status.sealedUploadKey,/^[A-Za-z0-9+/]{43}=$/);
+  const binding={'X-Lumina-Server-ID':status.serverId,'X-Lumina-Target-ID':status.targetId};
+  const cancel=id=>fetch(base+'bound/uploads/'+id,{method:'DELETE',headers:{Authorization:phone,...binding}});
+  const post=(path,body,auth=phone,headers=binding)=>fetch(base+path,{
+    method:'POST',headers:{'Content-Type':'application/json',...headers,...(auth ? {Authorization:auth} : {})},body:JSON.stringify(body),
+  });
+  const put=(ticket,body,headers={})=>fetch(base+'bound/sealed/'+ticket,{
+    method:'PUT',body,headers:{'Content-Type':'application/octet-stream',...headers},
+  });
+  async function duringPut({ticket,body},action) {
+    const accepted=once(server,'request');
+    const client=request(base+'bound/sealed/'+ticket,{
+      method:'PUT',headers:{'Content-Length':body.length,Connection:'close'},
+    });
+    try {
+      const result=once(client,'response');
+      client.write(body.subarray(0,12));
+      await accepted; // The receiver has already consumed the one-use ticket.
+      await action();
+      client.end(body.subarray(12));
+      const [res]=await result;
+      res.resume();
+      return res.statusCode;
+    } finally { client.destroy(); }
+  }
+  function prepare(plain,path='objects/'+resource(plain).sha256) {
+    const {privateKey,publicKey}=generateKeyPairSync('x25519');
+    const clientKey=Buffer.from(publicKey.export({format:'jwk'}).x,'base64url').toString('base64');
+    const meta={path,bytes:plain.length,sha256:resource(plain).sha256,clientKey};
+    const frame=(ticket,content=plain,identity=status)=>sealedFrame(identity,ticket,meta,content,privateKey);
+    return {meta,frame};
+  }
+  async function issue(plain,path,auth=phone) {
+    const {meta,frame}=prepare(plain,path);
+    const res=await post('bound/sealed',meta,auth);
+    assert.equal(res.status,201);
+    checkBinding(res);
+    const {ticket}=await res.json();
+    assert.match(ticket,/^[a-f0-9]{64}$/);
+    return {ticket,body:frame(ticket),frame};
+  }
+  function checkBinding(res){
+    for (const [key,value] of Object.entries(binding)) assert.equal(res.headers.get(key),value);
+  }
+  return {id,primary,exportDir,phone,other,status,binding,post,put,duringPut,prepare,issue,checkBinding,start,stop,cancel,credential};
+}
+
+// The receiver deliberately keeps its foreground-only mode on systems
+// without POSIX key storage. Exercise that path on every supported platform.
+const hasPrivateKeyStorage=Boolean(process.getuid && constants.O_NOFOLLOW);
+test('sealed upload requires a private key file and preserves the foreground route when unavailable',async t=>{
+  const {p,connect,send}=await transferFixture(t,false);
+  const key=join(p,'.lumina-sealed-upload.key');
+  if (hasPrivateKeyStorage) {
+    assert.ok((await (await send('status')).json()).sealedUploadKey);
+    await chmod(key,0o644);
+  } else {
+    await assert.rejects(stat(key),{code:'ENOENT'});
+  }
+  const foreground=await connect();
+  const status=await (await foreground('status')).json();
+  assert.equal(status.sealedUploadKey,undefined);
+  const headers={'X-Lumina-Server-ID':status.serverId,'X-Lumina-Target-ID':status.targetId};
+  assert.equal((await foreground('bound/sealed',{},headers)).status,503);
+  assert.equal((await foreground('bound/objects/'+resource(data).sha256,data,headers,'PUT')).status,201);
+  assert.deepEqual(await readFile(join(p,'objects',resource(data).sha256)),data);
+});
+
+if (hasPrivateKeyStorage) {
+  test('sealed upload only issues tickets to an authenticated bound client for valid byte ranges',async t=>{
+    const {post,prepare,binding,phone,primary}=await sealedFixture(t);
+    const {meta}=prepare(data);
+    assert.equal((await post('bound/sealed',meta,null)).status,401);
+    assert.equal((await post('bound/sealed',meta,phone,{})).status,412);
+    assert.equal((await post('bound/sealed',meta,phone,{...binding,'X-Lumina-Target-ID':'b'.repeat(64)})).status,412);
+    assert.equal((await post('sealed',meta,phone,{})).status,404);
+    for (const invalid of [{bytes:0},{bytes:16*1024**2+1},{bytes:1.5},{clientKey:undefined},{clientKey:'invalid'},
+      {clientKey:Buffer.alloc(32).toString('base64')},{sha256:resource(video).sha256},{path:'/'+meta.path},{path:'items/commit'}]) {
+      assert.equal((await post('bound/sealed',{...meta,...invalid})).status,400);
+    }
+    assert.deepEqual(await readdir(join(primary,'objects')),[]);
+  });
+
+  test('sealed upload grants only the issuing device ownership and consumes a concurrent retry once',async t=>{
+    const {issue,put,post,other,checkBinding,primary}=await sealedFixture(t);
+    const {ticket,body}=await issue(data);
+    assert.equal(body.length,data.length+28);
+    const replies=await Promise.all([put(ticket,body),put(ticket,body)]);
+    assert.deepEqual(replies.map(r=>r.status).sort(),[201,401]);
+    const created=replies.find(r=>r.status===201);
+    checkBinding(created);
+    assert.deepEqual(await created.json(),{stored:true,alreadyPresent:false});
+    const item={resources:[resource(data)]};
+    assert.equal((await (await post('bound/verify',item)).json()).complete,true);
+    assert.equal((await (await post('bound/verify',item,other)).json()).complete,false);
+    const retry=await issue(data);
+    const existing=await put(retry.ticket,retry.body);
+    assert.equal(existing.status,200);
+    assert.deepEqual(await existing.json(),{stored:true,alreadyPresent:true});
+    assert.deepEqual(await readFile(join(primary,'objects',resource(data).sha256)),data);
+  });
+
+  test('sealed upload errors never publish bytes or permit a second attempt with the same ticket',async t=>{
+    const {primary,issue,put,phone,binding,status}=await sealedFixture(t);
+    for (const headers of [{Authorization:phone},binding,{'X-Chunk-SHA256':resource(data).sha256}]) {
+      const {ticket,body}=await issue(data);
+      assert.equal((await put(ticket,body,headers)).status,400);
+      assert.equal((await put(ticket,body)).status,401);
+    }
+    for (const fault of ['length','tag','content','target']) {
+      const {ticket,body,frame}=await issue(data);
+      let bad=Buffer.from(body);
+      if (fault==='length') bad=body.subarray(1);
+      if (fault==='tag') bad[bad.length-1]^=1;
+      if (fault==='content') bad=frame(ticket,Buffer.alloc(data.length));
+      if (fault==='target') bad=frame(ticket,data,{...status,targetId:'f'.repeat(64)});
+      assert.equal((await put(ticket,bad)).status,fault==='length'?411:422,fault);
+      assert.equal((await put(ticket,body)).status,401,fault);
+    }
+    assert.deepEqual(await readdir(join(primary,'objects')),[]);
+  });
+
+  test('sealed upload cancellation retires pending tickets even if the same session ID is reused',async t=>{
+    const {primary,post,issue,put,duringPut,cancel}=await sealedFixture(t);
+    const begin=async()=>(await (await post('bound/uploads',resource(data))).json()).uploadId;
+    const id=await begin();
+    const pending=await issue(data,'uploads/'+id+'/0');
+    const active=await issue(data,'uploads/'+id+'/0');
+    assert.equal(await duringPut(active,async()=>{
+      assert.equal((await cancel(id)).status,200);
+      assert.equal(await begin(),id);
+    }),401);
+    assert.equal((await put(pending.ticket,pending.body)).status,401);
+    assert.deepEqual(await readdir(join(primary,'.chunks',id)),['meta.json']);
+  });
+
+  test('sealed upload rejects a replaced export mount during delivery and before issuing another ticket',async t=>{
+    const {primary,exportDir,post,issue,duringPut,prepare}=await sealedFixture(t,true);
+    const active=await issue(data);
+    assert.equal(await duringPut(active,async()=>{
+      await rename(exportDir,exportDir+'-old');
+      await mkdir(exportDir);
+    }),503);
+    assert.equal((await post('bound/sealed',prepare(data).meta)).status,503);
+    assert.deepEqual(await readdir(join(primary,'objects')),[]);
+    assert.deepEqual(await readdir(exportDir),[]);
+  });
+
+  test('sealed upload supports resumable chunks without exposing the chunk digest in the PUT reply',async t=>{
+    const {primary,post,put,issue,prepare,other,checkBinding}=await sealedFixture(t);
+    const first=Buffer.alloc(65536,13),plain=Buffer.concat([first,data]);
+    const request={...resource(plain,'video'),chunkSize:first.length};
+    const begin=()=>post('bound/uploads',request);
+    const {uploadId}=await (await begin()).json();
+    assert.ok(uploadId);
+    const path='uploads/'+uploadId+'/';
+    const {meta}=prepare(first,path+'0');
+    assert.equal((await post('bound/sealed',meta,other)).status,403);
+    assert.equal((await post('bound/sealed',{...meta,bytes:first.length-1})).status,400);
+    const chunk=await issue(first,path+'0');
+    const reply=await put(chunk.ticket,chunk.body);
+    assert.equal(reply.status,200);
+    checkBinding(reply);
+    assert.deepEqual(await reply.json(),{ok:true,index:0,receivedBytes:first.length});
+    const retry=await issue(first,path+'0');
+    assert.equal((await put(retry.ticket,retry.frame(retry.ticket,Buffer.alloc(first.length)))).status,422);
+    assert.deepEqual((await (await begin()).json()).uploadedChunks,[0]);
+    const last=await issue(data,path+'1');
+    assert.equal((await put(last.ticket,last.body)).status,200);
+    assert.equal((await post('bound/'+path+'complete',{})).status,201);
+    assert.deepEqual(await readFile(join(primary,'objects',request.sha256)),plain);
+    assert.deepEqual(await readdir(join(primary,'.chunks')),[]);
+  });
+
+  test('sealed upload tickets expire and device revocation immediately blocks pending writes',async t=>{
+    const {primary,post,issue,put,id,credential}=await sealedFixture(t);
+    const nearingExpiry=credential('7'.repeat(32),Date.now()-365*86_400_000+60_000);
+    const expiring=await issue(video,undefined,nearingExpiry);
+    const old=await issue(data);
+    const now=Date.now();
+    let current=now+61_000;
+    t.mock.method(Date,'now',()=>current);
+    assert.equal((await put(expiring.ticket,expiring.body)).status,401);
+    current=now+901_000;
+    assert.equal((await put(old.ticket,old.body)).status,401);
+    const pending=await issue(video);
+    assert.equal((await post('bound/devices/revoke',{id},'Bearer '+token)).status,200);
+    assert.equal((await put(pending.ticket,pending.body)).status,401);
+    assert.deepEqual(await readdir(join(primary,'objects')),[]);
+  });
+
+  test('sealed upload ticket limits are per device and expire without blocking the next batch',async t=>{
+    const {post,prepare,other}=await sealedFixture(t);
+    const request=auth=>post('bound/sealed',prepare(data).meta,auth);
+    for (let i=0;i<64;i++) {
+      const res=await request();
+      assert.equal(res.status,201);
+      await res.json();
+    }
+    assert.equal((await request()).status,429);
+    assert.equal((await request(other)).status,201);
+    const later=Date.now()+901_000;
+    t.mock.method(Date,'now',()=>later);
+    assert.equal((await request()).status,201);
+  });
+
+  test('sealed upload key persists across restart and damaged key material disables only sealed uploads',async t=>{
+    const {sealedFingerprint}=await import('./sealedUploads.mjs');
+    const {primary,start,stop,status,post,put,issue,prepare}=await sealedFixture(t);
+    const digest=resource(Buffer.from(status.sealedUploadKey,'base64')).sha256;
+    assert.equal(await sealedFingerprint(primary),digest);
+    const pending=await issue(data);
+    await stop();
+    assert.equal((await start()).sealedUploadKey,status.sealedUploadKey);
+    assert.equal((await put(pending.ticket,pending.body)).status,401);
+    const active=await issue(video);
+    const file=join(primary,'.lumina-sealed-upload.key');
+    assert.equal((await stat(file)).mode & 0o077,0);
+    await writeFile(file,'damaged');
+    assert.equal((await put(active.ticket,active.body)).status,401);
+    await assert.rejects(sealedFingerprint(primary));
+    await stop();
+    const next=await start();
+    assert.equal(next.ok,true);
+    assert.equal(next.sealedUploadKey,undefined);
+    assert.equal((await post('bound/sealed',prepare(data).meta)).status,503);
+    assert.equal(await readFile(file,'utf8'),'damaged');
+    await stop();
+    await unlink(file);
+    await assert.rejects(sealedFingerprint(primary),{code:'ENOENT'});
+    await assert.rejects(stat(file),{code:'ENOENT'});
+  });
+}
 
 test('verification saturation leaves eight uploads, receipt reads, prechecks and status available', {timeout:15000}, async t => {
   const pending = [];

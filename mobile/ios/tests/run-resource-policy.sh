@@ -8,7 +8,8 @@ xcrun swiftc -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/c
     ios/Core/Transfer/ResourcePolicy.swift ios/Core/Transfer/TransferPolicy.swift "$scratch/main.swift" -o "$scratch/resource"
 "$scratch/resource"
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-mac" \
-    ios/Core/Transfer/CoreQueue.swift ios/Core/Transfer/TransferStore.swift ios/Backup/BackupSample.swift ios/tests/backup-sample-fixtures.swift -o "$scratch/sample"
+    ios/Core/Transfer/CoreQueue.swift ios/Core/Transfer/TransferStore.swift ios/Core/Transfer/TransferPolicy.swift \
+    ios/Backup/BackupSample.swift ios/tests/backup-sample-fixtures.swift -o "$scratch/sample"
 "$scratch/sample" "$scratch" ../server/tests/fixtures/synthetic.heic
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -module-cache-path "$scratch/cache-mac" \
     ios/Transfer/SharedInbox.swift ios/tests/share-inbox-fixtures.swift -o "$scratch/share-inbox"

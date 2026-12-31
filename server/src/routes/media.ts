@@ -13,7 +13,6 @@ import type { AiManager } from '../ai/aiManager.js';
 import type { AppConfig } from '../config.js';
 import { toNumber, withTransaction } from '../db/connection.js';
 import {
-  getMediaDetail,
   getMediaItemsByIds,
   getOnlineMediaFilePaths,
   recomputeOrganizedFlag,
@@ -58,12 +57,13 @@ export function registerMediaRoutes(
     cfg, db, scanner, ai, mediaAccessStillCurrent, filterStillAccessibleMediaIds,
     sessionStillCurrent, readCurrentUnlocks,
   );
-  const { assertCurrentAccess, resolveMediaRequest } = context;
+  const { assertCurrentAccess, resolveMediaRequest, readDetail } = context;
 
   app.get<{ Params: { id: string } }>('/api/media/:id', { config: { minRole: 'viewer' } }, async (req, reply) => {
     const access = resolveMediaRequest(req, reply);
     if (!access) return;
-    const detail = getMediaDetail(db, access.id, access.allowed, getUnlockedFolderKeys(req));
+    reply.header('Cache-Control', 'private, no-store');
+    const detail = readDetail(req, access.id, access.allowed);
     if (!detail) return reply.code(404).send({ error: '未找到该照片或视频' });
     return { ...detail, checkedPhotoEdits: true };
   });
@@ -133,7 +133,7 @@ export function registerMediaRoutes(
     if (!split) return reply.code(409).send({ error: '配对文件已变化或无法访问，请重新连接图库并刷新' });
     assertCurrentAccess(req, id);
     const indexed = Boolean(db.prepare('SELECT 1 FROM media WHERE library_id=? AND rel_path=? AND deleted_at IS NULL').get(libraryId, livePhotoRelPath));
-    return { media: getMediaDetail(db, id, allowed, readCurrentUnlocks(req)), videoIndexed: indexed };
+    return { media: readDetail(req, id, allowed), videoIndexed: indexed };
   });
 
   registerMediaDelivery(app, context);
@@ -206,7 +206,7 @@ export function registerMediaRoutes(
       });
     }
 
-    return getMediaDetail(db, id, access.allowed, getUnlockedFolderKeys(req));
+    return readDetail(req, id, access.allowed);
   });
 
   const activity = registerMediaBatch(app, {

@@ -98,7 +98,7 @@ async function fixture(t: TestContext) {
     assert.equal(response.statusCode, 200, response.body);
     const filename = response.json().backup.filename as string;
     const dbPath = path.join(root, filename + '.db');
-    await extractZipEntryToFile(path.join(cfg.backupsDir, filename), 'lumina.db', dbPath);
+    await extractZipEntryToFile(path.join(cfg.backupsDir, filename), 'lumina-v5.db', dbPath);
     return { filename, dbPath };
   };
   const restore = async (filename: string) => {
@@ -228,7 +228,7 @@ test('a backup preserves indexed primary and motion identities despite equal-len
     const zip = new ZipArchive();
     zip.pipe(stream);
     const complete = finished(stream);
-    zip.file(dbPath, { name: 'lumina.db' });
+    zip.file(dbPath, { name: 'lumina-v5.db' });
     await zip.finalize();
     await complete;
 

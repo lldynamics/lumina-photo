@@ -72,7 +72,7 @@ test('metadata archive excludes live sessions and audit details without changing
     `);
     const archive = await createBackupArchive(cfg, db, 'lumina-backup');
     const file = path.join(dataDir, 'export.db');
-    await extractZipEntryToFile(path.join(cfg.backupsDir, archive.filename), 'lumina.db', file);
+    await extractZipEntryToFile(path.join(cfg.backupsDir, archive.filename), 'lumina-v5.db', file);
     const exported = openDatabase(file);
     try {
       const counts = (source: typeof db) => ['user_sessions', 'audit_logs'].map(table =>

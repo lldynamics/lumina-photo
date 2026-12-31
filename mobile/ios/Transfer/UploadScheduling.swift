@@ -672,6 +672,9 @@ extension UploadModel {
     }
 
     static func isTemporary(_ error: Error) -> Bool {
+        // A ticket was already renewed once. Defer to the scheduler instead
+        // of starting another round of immediate retries for the same file.
+        if case TransferError.expiredUploadTicket = error { return true }
         if let url = error as? URLError {
             return [.timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
                     .dnsLookupFailed, .notConnectedToInternet].contains(url.code)

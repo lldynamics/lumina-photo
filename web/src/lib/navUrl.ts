@@ -7,6 +7,7 @@ export interface UrlNavTarget {
   activeSmartAlbumId: number | null;
   activePersonId: number | null;
   activeTagPath: string | null;
+  activeTagId?: number | null;
 }
 
 const VALID_URL_SECTIONS = new Set<NavSection>([
@@ -50,7 +51,9 @@ export function encodeNavToUrl(
       break;
     case 'tag':
       params.set('view', 'tag');
-      if (nav.activeTagPath) params.set('tag', nav.activeTagPath);
+      // Never embed a personal or protected name in a copied URL.
+      if (nav.activeTagId) params.set('tagId', String(nav.activeTagId));
+      else if (nav.activeTagPath) params.set('tag', nav.activeTagPath);
       break;
     case 'folderAlbum':
       params.set('view', 'folderAlbum');
@@ -106,6 +109,10 @@ export function decodeNavFromSearch(search: string): UrlNavTarget | null {
     return { ...base, activePersonId: parsePositiveInt(params.get('person')) };
   }
   if (section === 'tag') {
+    if (params.has('tagId')) {
+      const activeTagId = parsePositiveInt(params.get('tagId'));
+      return activeTagId ? { ...base, activeTagId } : null;
+    }
     const tag = params.get('tag')?.trim() ?? '';
     if (!tag) return null;
     return { ...base, activeTagPath: tag };

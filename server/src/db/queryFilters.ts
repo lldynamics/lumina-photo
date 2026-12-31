@@ -3,7 +3,7 @@ import { parsePeriodKey } from '../dateEstimate.js';
 import { buildAllPhotosVisibilitySql, buildPrivacySqlCondition, getBlockingLockRule, listFolderPrivacyRules } from '../media/folderPrivacy.js';
 import { normalizeFolderPath } from '../media/folderPath.js';
 import { RAW_EXTS } from '../media/formats.js';
-import type { MediaFilterParams, MediaItem, MediaType } from '../types.js';
+import type { AuthStatusResponse, MediaFilterParams, MediaItem, MediaType } from '../types.js';
 import { toNumber } from './connection.js';
 import { searchColumns, shortSearchReady, shortSearchToken } from './mediaFts.js';
 import { isFtsTrigramEnabled } from './schema.js';
@@ -37,6 +37,84 @@ export function buildScopedMediaFilter(
     hasPrivacy: Boolean(privCond.clause),
     hasScope: Array.isArray(allowedLibraryIds) || Boolean(privCond.clause),
   };
+}
+
+export function personalTagOwner(auth: AuthStatusResponse | null): number | undefined {
+  if (!auth?.authenticated || !auth.currentUser) return undefined;
+  const id = auth.currentUser.id;
+  return id === null ? 0 : Number.isSafeInteger(id) && id >= 0 ? id : undefined;
+}
+
+export function personalTagSpace(owner?: number): string | null {
+  return owner !== undefined && Number.isSafeInteger(owner) && owner >= 0 ? `personal:${owner}` : null;
+}
+
+// Never accept a viewer identity from JSON, query parameters or a stored
+// rule. Object spreads retain this symbol; a serialized filter loses access.
+const tagViewer = Symbol('tagViewer');
+type ScopedTagFilter = MediaFilterParams & { [tagViewer]?: string | null };
+export function bindTagViewer(filter: ScopedTagFilter, owner?: number) {
+  if (filter.tagId === undefined) return undefined;
+  const space = personalTagSpace(owner);
+  filter[tagViewer] = space;
+  return space;
+}
+
+// Bound the index scan even when SQLite does not optimize the OR. The
+// inner test excludes siblings such as "Trip!" between "Trip" and "Trip/".
+const tagBranch = 't.path>=? AND t.path<? AND (t.path=? OR t.path>=?)';
+const tagBounds = (path: string) => [path, path + '0', path, path + '/'];
+
+// Empty legacy tags remain available. Protected tags require a visible photo.
+export function visibleTagPredicate(scope: ReturnType<typeof buildScopedMediaFilter>) {
+  const links = 'FROM media_tags mt JOIN media m ON m.id=mt.media_id WHERE mt.tag_id=t.id';
+  return {
+    sql: `(EXISTS (SELECT 1 ${links} AND m.deleted_at IS NULL ${scope.andSql})
+      OR (t.space<>'protected' AND NOT EXISTS (SELECT 1 ${links} AND NOT (1 ${scope.andSql}))))`,
+    params: [...scope.params, ...scope.params],
+  };
+}
+
+export function visibleTagRows(
+  db: DatabaseSync, scope: ReturnType<typeof buildScopedMediaFilter>, personal: string | null,
+  branch?: { space: string; path: string },
+) {
+  if (branch) {
+    // A filtered page needs membership, not a full count for each label.
+    const visible = visibleTagPredicate(scope);
+    return db.prepare(`SELECT t.id, t.path FROM tags t
+      WHERE t.space IN ('shared','protected',?) AND t.space=? AND ${tagBranch}
+        AND ${visible.sql}`)
+      .all(personal, branch.space, ...tagBounds(branch.path), ...visible.params);
+  }
+  return db.prepare(`SELECT t.id, t.path, t.space, t.color, t.created_at,
+      COUNT(CASE WHEN m.deleted_at IS NULL ${scope.andSql} THEN m.id END) AS item_count
+    FROM tags t LEFT JOIN media_tags mt ON mt.tag_id=t.id LEFT JOIN media m ON m.id=mt.media_id
+    WHERE t.space IN ('shared','protected',?)
+    GROUP BY t.id HAVING item_count > 0 OR
+      (t.space <> 'protected' AND COUNT(m.id)=COUNT(CASE WHEN 1 ${scope.andSql} THEN m.id END))
+    ORDER BY t.path, t.id`).all(...scope.params, personal, ...scope.params);
+}
+
+function tagFilterIds(db: DatabaseSync, filter: ScopedTagFilter): number[] {
+  const path = filter.tagPath?.trim();
+  if (filter.tagId === undefined) {
+    if (!path) return [];
+    return db.prepare(`SELECT t.id FROM tags t WHERE t.space IN ('shared','protected') AND ${tagBranch}`)
+      .all(...tagBounds(path)).map(row => toNumber(row.id));
+  }
+  if (!Number.isSafeInteger(filter.tagId) || filter.tagId <= 0) return [];
+  const personal = filter[tagViewer] ?? null;
+  const root = db.prepare("SELECT path, space FROM tags WHERE id=? AND space IN ('shared','protected',?)")
+    .get(filter.tagId, personal);
+  if (!root || (path !== undefined && root.path !== path)) return [];
+  const scope = buildScopedMediaFilter(db, 'm', filter.allowedLibraryIds, { kind: 'global', unlockedKeys: filter.unlockedFolderKeys });
+  const branch = visibleTagRows(db, scope, personal, { space: String(root.space), path: String(root.path) });
+  if (!branch.some(row => toNumber(row.id) === filter.tagId)) return [];
+  // As in tag management, do not assign descendants to an arbitrary
+  // parent when two visible roots have the same name in the same space.
+  if (branch.some(row => row.path === root.path && toNumber(row.id) !== filter.tagId)) return [filter.tagId];
+  return branch.map(row => toNumber(row.id));
 }
 
 export function hasUnauthorizedLinkedMedia(
@@ -241,12 +319,8 @@ export function buildWhereClause(
     const ids = filter.includeSubAlbums !== false ? getDescendantAlbumIds(db, filter.albumId) : [filter.albumId];
     addJoinFilter(clauses, params, useDrivingSubquery, 'album_media', 'am', 'album_id', ids);
   }
-  if (filter.tagPath?.trim()) {
-    const cleanTag = filter.tagPath.trim();
-    const tagIds = (
-      db.prepare("SELECT id FROM tags WHERE path = ? OR instr(path, ?) = 1").all(cleanTag, `${cleanTag}/`) as Array<{ id: number | bigint }>
-    ).map((r) => toNumber(r.id));
-    addJoinFilter(clauses, params, useDrivingSubquery, 'media_tags', 'mt', 'tag_id', tagIds);
+  if (filter.tagId !== undefined || filter.tagPath?.trim()) {
+    addJoinFilter(clauses, params, useDrivingSubquery, 'media_tags', 'mt', 'tag_id', tagFilterIds(db, filter));
   }
   if (filter.personId !== undefined && filter.personId > 0) {
     addJoinFilter(clauses, params, useDrivingSubquery, 'media_faces', 'mf', 'person_id', [filter.personId]);
@@ -296,7 +370,7 @@ export function buildWhereClause(
     }
   }
 
-  const scopedCollectionView = filter.albumId !== undefined || filter.tagPath !== undefined || filter.personId !== undefined;
+  const scopedCollectionView = filter.albumId !== undefined || filter.tagId !== undefined || filter.tagPath !== undefined || filter.personId !== undefined;
   const privacyCond = filter.trashedOnly || filter.includeExcludedForVerify
     ? buildPrivacySqlCondition(db, 'm', { kind: 'locked_only', unlockedKeys: filter.unlockedFolderKeys })
     : filter.libraryId !== undefined && filter.folderPath !== undefined
@@ -373,7 +447,9 @@ const POS_INT_KEYS = ['personId', 'libraryId', 'albumId'] as const;
 
 export function invalidSavedFilter(raw: unknown): boolean {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
-  const { folderPath, search } = raw as Record<string, unknown>;
+  // An account-bound ID cannot be persisted in a shared smart album.
+  const { folderPath, search, tagId, requireTagId } = raw as Record<string, unknown>;
+  if (tagId !== undefined || requireTagId !== undefined) return true;
   if (typeof search === 'string' && search.includes('\0')) return true;
   if (folderPath === undefined || folderPath === '') return false;
   if (typeof folderPath !== 'string' || /[\x00-\x1f\x7f]/.test(folderPath)) return true;
@@ -435,12 +511,17 @@ export function isSmartAlbumFilterVisible(
   if (filter.albumId !== undefined && albumScopeDenied(db, [filter.albumId], allowedLibraryIds ?? null, unlockedKeys)) return false;
   if (filter.tagPath || filter.personId !== undefined) {
     const scope = buildScopedMediaFilter(db, 'm', allowedLibraryIds, { kind: 'global', unlockedKeys });
+    if (filter.tagPath) {
+      const path = filter.tagPath;
+      const shared = !scope.hasScope && db.prepare(`SELECT 1 FROM tags t WHERE t.space='shared'
+        AND ${tagBranch} LIMIT 1`).get(...tagBounds(path));
+      if (!shared && !db.prepare(`SELECT 1 FROM tags t JOIN media_tags mt ON mt.tag_id=t.id
+        JOIN media m ON m.id=mt.media_id WHERE t.space IN ('shared','protected') AND ${tagBranch}
+        AND m.deleted_at IS NULL ${scope.andSql} LIMIT 1`).get(...tagBounds(path), ...scope.params)) return false;
+    }
     if (scope.hasScope) {
       // Check each reference independently: the saved combination may
       // legitimately match nothing, even when both names are visible.
-      if (filter.tagPath && !db.prepare(`SELECT 1 FROM tags t JOIN media_tags mt ON mt.tag_id=t.id
-        JOIN media m ON m.id=mt.media_id WHERE (t.path=? OR instr(t.path,?)=1)
-        AND m.deleted_at IS NULL ${scope.andSql} LIMIT 1`).get(filter.tagPath, filter.tagPath + '/', ...scope.params)) return false;
       if (filter.personId !== undefined && !db.prepare(`SELECT 1 FROM media_faces f JOIN media m ON m.id=f.media_id
         WHERE f.person_id=? AND m.deleted_at IS NULL ${scope.andSql} LIMIT 1`).get(filter.personId, ...scope.params)) return false;
     }

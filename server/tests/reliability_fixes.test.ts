@@ -242,7 +242,7 @@ test('backup progress can cancel safely and cached hashes are invalidated on fil
   async function backupHash() {
     const archive = await createBackupArchive(cfg, db);
     const extracted = path.join(root, archive.filename + '.db');
-    await extractZipEntryToFile(path.join(cfg.backupsDir, archive.filename), 'lumina.db', extracted);
+    await extractZipEntryToFile(path.join(cfg.backupsDir, archive.filename), 'lumina-v5.db', extracted);
     const saved = new DatabaseSync(extracted);
     try { return saved.prepare('SELECT primary_hash FROM backup_fingerprints WHERE media_id=1').get()!.primary_hash; }
     finally { saved.close(); }

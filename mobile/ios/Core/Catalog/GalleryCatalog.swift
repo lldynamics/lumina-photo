@@ -63,6 +63,10 @@ struct AlbumLink: Identifiable, Sendable {
     var smart: SmartRule?
     var preserveOrder = false
     var serverCoverID: Int?
+    var tagSpace: MediaTag.Space?
+
+    // GalleryWall uses its album for share titles, drafts, scene restoration and saved positions.
+    var wallAlbum: Self? { tagSpace == .personal || tagSpace == .protected ? nil : self }
 
     func gallery(local: [LocalPhoto], remote: [RemotePhoto]) -> [GalleryItem] {
         guard preserveOrder, let ids else {
@@ -141,8 +145,11 @@ struct NASCollectionDeletion: Identifiable, Sendable {
     let id: Int
     let title: String
     let api: GalleryAPI
+    var tagSpace: MediaTag.Space?
 
-    var path: String { "\(kind.rawValue)/\(id)" }
+    var path: String {
+        kind == .tag && tagSpace != nil ? "tags/spaces/\(id)" : "\(kind.rawValue)/\(id)"
+    }
 
     func validate(_ preview: Preview) throws {
         guard id > 0, preview.id == id, preview.title == title else { throw Failure.changed }

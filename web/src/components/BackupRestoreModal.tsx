@@ -11,6 +11,15 @@ import { ModalShell } from './shared/ModalShell';
 import { DatabaseSnapshotsSection } from './DatabaseSnapshotsSection';
 import { EmptyState, Notice } from './shared/ui';
 
+function MergeWarnings({ result }: { result: BackupRestoreResult }) {
+  return <>
+    {result.legacyPrivacy && <p>旧版备份可能缺少文件夹锁和成员访问范围记录。请先核对目标图库的隐私设置。</p>}
+    {!!result.skippedPrivateMedia && <p>有 {result.skippedPrivateMedia} 条照片的访问范围无法核实，已从合并清单中排除。</p>}
+    {!!(result.skippedTags || result.skippedTagLinks) && <p>有 {result.skippedTags} 个标签、{result.skippedTagLinks} 条标签关联因身份、权限或照片无法核实而跳过。</p>}
+    {!!(result.skippedPrivateMedia || result.skippedTags || result.skippedTagLinks) && <p>请保留原备份，核对账号、图库和文件夹保护设置。</p>}
+  </>;
+}
+
 export const BackupRestoreModal: React.FC<{
   open: boolean;
   onClose: () => void;
@@ -229,7 +238,7 @@ export const BackupRestoreModal: React.FC<{
         </div>
 
         <p className="text-zinc-600 dark:text-zinc-300">
-          合并会按备份更新匹配照片的评分、备注等字段，并追加标签和精选集成员关系。系统会先保存当前整理数据的快照，再次导入快照时也按同样规则合并。
+          全局管理员下载的数据库备份包含成员的个人标签及其与照片的关联，请妥善保管。合并会按备份更新匹配照片的评分、备注等字段，并追加标签和精选集成员关系。系统会先保存当前整理数据的快照，再次导入快照时也按同样规则合并。
         </p>
 
         {restoringTarget && <p role="status">正在核对「{restoringTarget}」…</p>}
@@ -237,7 +246,8 @@ export const BackupRestoreModal: React.FC<{
           <section className="rounded-xl border border-amber-400 p-4 space-y-2 break-words" aria-label="合并预览">
             <h3 className="font-semibold">合并预览 · {typeof pending.source === 'string' ? pending.source : pending.source.name}</h3>
             <p>匹配 {pending.result.restoredMediaMeta} 条，未找到 {pending.result.missingMedia} 条，多重匹配 {pending.result.ambiguousMedia} 条。可恢复 {pending.result.restoredOriginals} 条母版关联，跳过 {pending.result.skippedOriginals} 条。</p>
-            <p>将覆盖匹配项的评分、收藏、备注等，追加标签和精选集成员。确认后重新核验文件并保存合并前快照。</p>
+            <p>将覆盖匹配项的评分、收藏、备注等，合并 {pending.result.restoredTags} 个标签并追加精选集成员。确认后重新核验文件并保存合并前快照。</p>
+            <MergeWarnings result={pending.result} />
             {!!pending.result.personConflicts && (
               <label className="block"><input type="checkbox" disabled={busy} checked={splitPeople} onChange={e => setSplitPeople(e.target.checked)} /> 将 {pending.result.personConflicts} 组冲突人物按备份拆分。默认保留 {pending.result.preservedFaces} 张人脸的当前归属。</label>
             )}
@@ -252,9 +262,10 @@ export const BackupRestoreModal: React.FC<{
             <div className="font-semibold flex items-center gap-1.5"><CheckCircle2 className="w-4 h-4 text-blue-500" />元数据已合并</div>
             <div>
               已合并 {restoreResult.restoredMediaMeta} 条照片整理记录、{restoreResult.restoredAlbums} 个精选集、{restoreResult.restoredTags} 个标签、{restoreResult.restoredSmartAlbums} 条智能相册。匹配到 {restoreResult.matchedFaces} 张已有的人脸。已恢复 {restoreResult.restoredPeople} 位人物、{restoreResult.restoredFaces} 项人脸归属，跳过 {restoreResult.skippedFaces} 项（其中 {restoreResult.preservedFaces} 项保留当前归属），检测到 {restoreResult.personConflicts} 组人物冲突。恢复 {restoreResult.restoredOriginals} 条母版关联，跳过 {restoreResult.skippedOriginals} 条。
-              {restoreResult.albumConflicts > 0 && `有 ${restoreResult.albumConflicts} 个旧相册因名称冲突或父相册无法确定而跳过。`}
+              {restoreResult.albumConflicts > 0 && `有 ${restoreResult.albumConflicts} 个相册因权限、名称冲突、父相册或标签规则无法确定而跳过。`}
               跳过 {restoreResult.missingMedia} 条未匹配记录、{restoreResult.ambiguousMedia} 条有多个匹配的记录。
             </div>
+            <MergeWarnings result={restoreResult} />
             <div className="text-[11px] opacity-80">已保存合并前快照 {restoreResult.safetyBackupFilename}</div>
           </Notice>
         )}

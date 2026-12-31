@@ -245,6 +245,7 @@ export async function moveOrCopyMediaToFolder(
   assertDestination?: (folderPath: string) => void,
   assertSource?: (id: number) => void,
   markOrganized = false,
+  personalOwner?: number,
 ): Promise<MoveToFolderResult> {
   const uniqueIds = Array.from(
     new Set(mediaIds.filter((id) => Number.isInteger(id) && id > 0)),
@@ -447,7 +448,7 @@ export async function moveOrCopyMediaToFolder(
                   createdAt: nowIso,
                   updatedAt: nowIso,
                 },
-                { copyTagsFromId: id },
+                { copyTagsFromId: id, personalOwner },
               );
               if (liveStat && verifiedHashes[1]) {
                 db.prepare(

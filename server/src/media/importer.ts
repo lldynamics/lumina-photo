@@ -4,9 +4,10 @@ import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
-import { toNumber, withTransaction } from '../db/connection.js';
+import { withTransaction } from '../db/connection.js';
 import { privacyCaseFold } from '../db/privacyCaseFold.js';
 import { insertMediaRecord, recomputeOrganizedFlag, syncMediaFtsBatch } from '../db/queries.js';
+import { resolveTagEdits } from '../db/tagSpaces.js';
 import type { ImportDuplicateInfo, ImportResult, LocalImportPreview, MediaType } from '../types.js';
 import { findDuplicateInLibrary, verifyMediaIdentity } from './dedup.js';
 import { transferMediaFiles, type BoundTransferSources } from './fileTransfer.js';
@@ -56,6 +57,7 @@ export interface PrecomputedFileHash {
 
 export interface ImportPostAssignOptions {
   assertAllowed?: () => void;
+  tagScope?: () => { allowed: number[] | null; unlocked: ReadonlySet<string> };
   albumId?: number | null;
   tagPaths?: readonly string[];
 }
@@ -395,6 +397,7 @@ function resolveArchiveDestFolder(
 function applyPostImportAssignInTx(
   db: DatabaseSync,
   mediaId: number,
+  libraryId: number,
   postAssign?: ImportPostAssignOptions,
 ): void {
   if (!postAssign) return;
@@ -417,20 +420,23 @@ function applyPostImportAssignInTx(
   }
 
   if (postAssign.tagPaths && postAssign.tagPaths.length > 0) {
-    const findTag = db.prepare('SELECT id FROM tags WHERE path = ?');
-    const insertTag = db.prepare('INSERT OR IGNORE INTO tags (path, color, created_at) VALUES (?, NULL, ?)');
+    // Background imports have no user session. Limit them to the destination
+    // library and never infer a personal tag from an uploaded name.
+    const { allowed, unlocked } = postAssign.tagScope?.() ?? { allowed: [libraryId], unlocked: new Set<string>() };
     const linkTag = db.prepare('INSERT OR IGNORE INTO media_tags (tag_id, media_id) VALUES (?, ?)');
     for (const tagPath of postAssign.tagPaths) {
       if (!tagPath) continue;
-      let row = findTag.get(tagPath) as { id: number | bigint } | undefined;
-      if (!row) {
-        insertTag.run(tagPath, nowIso);
-        row = findTag.get(tagPath) as { id: number | bigint } | undefined;
-      }
-      if (row) {
-        linkTag.run(toNumber(row.id), mediaId);
-        touchedOrg = true;
-        touchedTags = true;
+      const edits = resolveTagEdits(db, {
+        path: tagPath, mediaIds: [mediaId], remove: false, allowed, unlocked,
+      });
+      for (const edit of edits) {
+        if (edit.personal) throw new FolderOperationError('导入时不能分配个人标签', 403);
+        for (const id of edit.mediaIds) {
+          if (linkTag.run(edit.tagId, id).changes) {
+            touchedOrg = true;
+            touchedTags = true;
+          }
+        }
       }
     }
   }
@@ -489,7 +495,7 @@ async function storeImportedUnit(
             newId, verifiedHashes[1], fileMtimeMs(liveStat), fileRevision(liveStat),
           );
         }
-        applyPostImportAssignInTx(db, newId, postAssign);
+        applyPostImportAssignInTx(db, newId, libraryId, postAssign);
         clearDeletedFoldersForActiveWrite(db, libraryId, folder);
         didRecord?.(bytes, newId, verifiedHashes.join(':'));
       });

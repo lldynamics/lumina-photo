@@ -14,7 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       tini \
     && rm -rf /var/lib/apt/lists/*
 
-COPY mobile/nas/server.mjs mobile/nas/devices.mjs mobile/nas/receipts.mjs mobile/nas/transferSigning.mjs ./nas/
+COPY mobile/nas/server.mjs mobile/nas/devices.mjs mobile/nas/receipts.mjs mobile/nas/transferSigning.mjs mobile/nas/sealedUploads.mjs ./nas/
 
 RUN mkdir -p /transfer-primary /transfer-backup /ingest-inbox \
     && chown node:node /transfer-primary /transfer-backup /ingest-inbox \

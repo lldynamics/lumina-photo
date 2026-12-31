@@ -9,6 +9,7 @@ import type { SettingsTab } from '../components/SettingsModal';
 import type { TimelineRevealRequest } from '../components/VirtualTimeline';
 import { useNavHistory } from '../hooks/useNavHistory';
 import { api } from '../lib/api';
+import { mediaWithoutTags } from '../lib/tagEdits';
 import {
   buildContextMenuView,
   type AppContextMenuState,
@@ -69,7 +70,7 @@ function useOverlayController() {
     editing: SmartAlbum | null; initialFilter?: MediaFilterParams;
   } | null>(null);
   const [folderPickerState, setFolderPickerState] = useState<AppFolderPickerState | null>(null);
-  const [mobileSelectionSheet, setMobileSelectionSheet] = useState<'move' | 'organize' | 'album' | 'more' | null>(null);
+  const [mobileSelectionSheet, setMobileSelectionSheet] = useState<'move' | 'organize' | 'tag' | 'album' | 'more' | null>(null);
   const [contextMenu, setContextMenu] = useState<AppContextMenuState | null>(null);
   const [sidebarCreateTrigger, setSidebarCreateTrigger] = useState<{
     libraryId: number; parentPath: string; nonce: number;
@@ -109,7 +110,7 @@ function useOverlayController() {
         let it = s.loadedItemMapRef.current.get(id);
         if (!it) {
           try {
-            it = await api.getMediaDetail(id);
+            it = mediaWithoutTags(await api.getMediaDetail(id));
             if (!isCurrent()) return;
             s.loadedItemMapRef.current.set(id, it);
           } catch {
@@ -465,7 +466,8 @@ function useOverlayController() {
     authScope: catalog.authScope,
     section: nav.section, activeFolder: nav.activeFolder, activeAlbumId: nav.activeAlbumId,
     activeSmartAlbumId: nav.activeSmartAlbumId, activePersonId: nav.activePersonId,
-    activeTagPath: nav.activeTagPath, overlayOpen: anyOverlayOpen || nav.mobileMenuOpen,
+    activeTagId: nav.activeTagId, activeTagPath: nav.activeTagId === null ? nav.activeTagPath : null,
+    overlayOpen: anyOverlayOpen || nav.mobileMenuOpen,
     redactFolderUrl,
     onOverlayBack: () => reviewBackHandler.current?.() || triageBackHandler.current?.() || false,
     onEntryChange: (entryId, isPopRestore) => {
@@ -513,13 +515,20 @@ function useOverlayController() {
       onSelectFolderAlbum: nav.selectFolderAlbum,
       onDeleteFolderAlbum: (libraryId, folderPath) => void sel.deleteFolderAlbum(libraryId, folderPath),
       onRunBatch: sel.runBatchOnIds, onRequestPurge: setPurgeTarget,
+      onOpenTags: ids => {
+        if (!catalog.isCurrent() || !catalog.canEdit) return;
+        sel.setSelectedIds(new Set(ids));
+        setMobileSelectionSheet('tag');
+      },
       onOpenLightbox: (item, orderedItems) =>
         actions.openLightbox(item, orderedItems, { boundary: !['storage', 'semantic', 'duplicates'].includes(nav.section) }),
       onOpenLightboxCrop: (item, orderedItems) =>
         actions.openLightbox(item, orderedItems, { boundary: !['storage', 'semantic', 'duplicates'].includes(nav.section), crop: true }),
       onOpenCompare: (ids) => void actions.openCompareForIds(ids),
       onOpenBatchDate: actions.openBatchDateForIds,
-      onPatchRotated: (media) => {
+      onPatchRotated: (result) => {
+        if (!catalog.isCurrent()) return;
+        const media = mediaWithoutTags(result);
         sel.loadedItemMapRef.current.set(media.id, media);
         nav.patchSemanticMedia(media);
         sel.emitInlineMutation({

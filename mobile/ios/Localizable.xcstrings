@@ -1,6 +1,182 @@
 {
   "sourceLanguage": "zh-Hans",
   "strings": {
+    "标签": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tags"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标签"
+          }
+        }
+      }
+    },
+    "仅支持在线 NAS 项目": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Online NAS items only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅支持在线 NAS 项目"
+          }
+        }
+      }
+    },
+    "输入标签，如 家庭/出游": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter a tag, such as Family/Trips"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入标签，如 家庭/出游"
+          }
+        }
+      }
+    },
+    "支持多级路径，如 旅行/日本": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nested paths, such as Travel/Japan"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支持多级路径，如 旅行/日本"
+          }
+        }
+      }
+    },
+    "多级标签，例如 风景/海边": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nested tags, such as Landscape/Beach"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "多级标签，例如 风景/海边"
+          }
+        }
+      }
+    },
+    "打标签": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tag"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打标签"
+          }
+        }
+      }
+    },
+    "个人标签": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personal tag"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "个人标签"
+          }
+        }
+      }
+    },
+    "共享标签": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shared tag"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享标签"
+          }
+        }
+      }
+    },
+    "受保护标签": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Protected tag"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受保护标签"
+          }
+        }
+      }
+    },
+    "标签范围": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tag visibility"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标签范围"
+          }
+        }
+      }
+    },
+    "仅永久移除你的个人标签及其子标签。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only your personal tag and its subtags will be permanently removed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅永久移除你的个人标签及其子标签。"
+          }
+        }
+      }
+    },
     "实况照片": {
       "localizations": {
         "en": {
@@ -19069,6 +19245,278 @@
           "stringUnit": {
             "state": "translated",
             "value": "请先锁定隐私文件夹，再复制图片。"
+          }
+        }
+      }
+    },
+    "后台会话传输": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Background session transfers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台会话传输"
+          }
+        }
+      }
+    },
+    "正在核对主接收端身份…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking the primary receiver’s identity…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在核对主接收端身份…"
+          }
+        }
+      }
+    },
+    "重新核对 NAS 公钥指纹": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the NAS public key fingerprint again"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新核对 NAS 公钥指纹"
+          }
+        }
+      }
+    },
+    "升级后，旧版后台会话设置已停用。请重新核对 NAS 公钥指纹。自动备份设置不变。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The previous background session setting was disabled after the update. Verify the NAS public key fingerprint again. Automatic backup settings are unchanged."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "升级后，旧版后台会话设置已停用。请重新核对 NAS 公钥指纹。自动备份设置不变。"
+          }
+        }
+      }
+    },
+    "只将加密后的上传内容交给 iOS 后台会话。未确认公钥或使用旧版接收端时，自动备份可继续使用普通会话。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only encrypted uploads are handed to the iOS background session. Automatic backup can still use a regular session with an older receiver or until you confirm its public key."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只将加密后的上传内容交给 iOS 后台会话。未确认公钥或使用旧版接收端时，自动备份可继续使用普通会话。"
+          }
+        }
+      }
+    },
+    "主接收端": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Primary receiver"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主接收端"
+          }
+        }
+      }
+    },
+    "公钥指纹（SHA-256）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Public key fingerprint (SHA-256)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公钥指纹（SHA-256）"
+          }
+        }
+      }
+    },
+    "NAS 公钥已变化。请先向管理员确认更换原因，再核对新指纹。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The NAS public key has changed. Ask your administrator why it changed before verifying the new fingerprint."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS 公钥已变化。请先向管理员确认更换原因，再核对新指纹。"
+          }
+        }
+      }
+    },
+    "请在 NAS 本机查询指纹，或向管理员核对下方完整 SHA-256 指纹。若不一致，请取消。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare the full SHA-256 fingerprint below with the one shown on the NAS itself or provided by your administrator. Cancel if they do not match."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在 NAS 本机查询指纹，或向管理员核对下方完整 SHA-256 指纹。若不一致，请取消。"
+          }
+        }
+      }
+    },
+    "我已核对完整指纹，确认一致": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I checked the full fingerprint and it matches"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我已核对完整指纹，确认一致"
+          }
+        }
+      }
+    },
+    "保存公钥并开启后台会话": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save public key and enable background transfers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存公钥并开启后台会话"
+          }
+        }
+      }
+    },
+    "核对 NAS 身份": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify NAS identity"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核对 NAS 身份"
+          }
+        }
+      }
+    },
+    "未取得有效的后台上传公钥。请更新 NAS 接收端后重试。自动备份可继续使用普通会话。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No valid public key for background uploads was received. Update the NAS receiver and try again. Automatic backup can still use a regular session."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未取得有效的后台上传公钥。请更新 NAS 接收端后重试。自动备份可继续使用普通会话。"
+          }
+        }
+      }
+    },
+    "NAS 后台上传公钥已变化或不可用。请在备份设置中重新核对公钥指纹。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The NAS public key for background uploads has changed or is unavailable. Verify its fingerprint again in Backup Settings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS 后台上传公钥已变化或不可用。请在备份设置中重新核对公钥指纹。"
+          }
+        }
+      }
+    },
+    "NAS 后台上传票据已过期，任务已保留，稍后可继续。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The NAS background upload ticket expired. Your task is saved and can resume later."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS 后台上传票据已过期，任务已保留，稍后可继续。"
+          }
+        }
+      }
+    },
+    "无法保存 NAS 公钥，请解锁设备后重试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save the NAS public key. Unlock your device and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存 NAS 公钥，请解锁设备后重试。"
+          }
+        }
+      }
+    },
+    "钥匙串移除未完成，请解锁后重试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not finish removing Keychain items. Unlock your device and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "钥匙串移除未完成，请解锁后重试。"
           }
         }
       }

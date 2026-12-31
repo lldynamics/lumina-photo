@@ -10,7 +10,12 @@ const pendingGeocode = 'gps_lat IS NOT NULL AND gps_lng IS NOT NULL AND location
 let ftsTrigramEnabled = true;
 export const isFtsTrigramEnabled = () => ftsTrigramEnabled;
 
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
+
+const tagColumnsV5 = `
+  id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, color TEXT, created_at TEXT NOT NULL,
+  space TEXT NOT NULL DEFAULT 'shared',
+  uid TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16))))`;
 
 export function getSchemaVersion(db: DatabaseSync): number {
   return toNumber((db.prepare('PRAGMA user_version').get() as { user_version?: number | bigint } | undefined)?.user_version);
@@ -67,6 +72,113 @@ function applyMigrationV3(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_media_screenshots ON media(deleted_at, is_screenshot, taken_at_ts DESC, id DESC)
       WHERE deleted_at IS NULL AND is_screenshot = 1;
   `);
+}
+
+function protectUnlinkedTags(db: DatabaseSync) {
+  // An empty shared tag is public. Before its last link disappears, retain
+  // the restricted scope of the old media, even during foreign-key cascades.
+  const limited = (library: string) => `EXISTS (
+    SELECT 1 FROM users u WHERE u.allowed_library_ids IS NOT NULL AND u.allowed_library_ids!=''
+      AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(u.allowed_library_ids)
+        THEN u.allowed_library_ids ELSE '[]' END) WHERE typeof(key)='integer' AND value=${library})
+  )`;
+  const privateFolder = (root: string) => `EXISTS (
+    SELECT 1 FROM folder_privacy fp WHERE fp.library_id=m.library_id
+      AND (fp.is_excluded=1 OR fp.lock_passcode_hash IS NOT NULL)
+      AND lumina_tag_folder_match(${root},m.folder_path,fp.folder_path)
+  )`;
+  const restricted = (media: string) => `EXISTS (
+    SELECT 1 FROM media m JOIN libraries l ON l.id=m.library_id WHERE m.id=${media}
+      AND (${limited('m.library_id')} OR ${privateFolder('l.root_path')})
+  )`;
+  const lastLink = (tag: string, media: string) => `NOT EXISTS (
+    SELECT 1 FROM media_tags other WHERE other.tag_id=${tag} AND other.media_id!=${media}
+  )`;
+  for (const [name, event, changed] of [
+    ['unlink', 'DELETE', '1'],
+    ['reassign', 'UPDATE OF tag_id,media_id', '(OLD.tag_id!=NEW.tag_id OR OLD.media_id!=NEW.media_id)'],
+  ]) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS lumina_catalog_tag_${name} BEFORE ${event} ON media_tags
+      WHEN ${changed} AND ${lastLink('OLD.tag_id', 'OLD.media_id')} AND ${restricted('OLD.media_id')}
+      BEGIN UPDATE tags SET space='protected' WHERE id=OLD.tag_id AND space='shared'; END`);
+  }
+  // Unary + keeps SQLite from scanning the entire (space,path) index per
+  // deletion. Drive these updates from the affected media's tag IDs.
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS lumina_catalog_tag_media BEFORE DELETE ON media
+      WHEN EXISTS (SELECT 1 FROM media_tags WHERE media_id=OLD.id) AND ${restricted('OLD.id')}
+      BEGIN UPDATE tags SET space='protected' WHERE +space='shared' AND id IN (
+        SELECT mt.tag_id FROM media_tags mt WHERE mt.media_id=OLD.id AND ${lastLink('mt.tag_id', 'OLD.id')}
+      ); END;
+    CREATE TRIGGER IF NOT EXISTS lumina_catalog_tag_library BEFORE DELETE ON libraries
+      WHEN ${limited('OLD.id')} OR EXISTS (SELECT 1 FROM folder_privacy WHERE library_id=OLD.id
+        AND (is_excluded=1 OR lock_passcode_hash IS NOT NULL))
+      BEGIN UPDATE tags SET space='protected' WHERE +space='shared' AND id IN (
+        SELECT mt.tag_id FROM media m JOIN media_tags mt ON mt.media_id=m.id
+        WHERE m.library_id=OLD.id AND (${limited('OLD.id')} OR ${privateFolder('OLD.root_path')})
+      ) AND NOT EXISTS (
+        SELECT 1 FROM media_tags mt JOIN media m ON m.id=mt.media_id
+        WHERE mt.tag_id=tags.id AND m.library_id!=OLD.id
+      ); END;
+  `);
+}
+
+function applyMigrationV5(db: DatabaseSync): void {
+  // Recheck under BEGIN IMMEDIATE. Another opener may have migrated this
+  // catalog while this connection was waiting for the write lock.
+  const version = getSchemaVersion(db);
+  if (version === 5) return;
+  if (version !== 4) throw new Error('数据库架构版本已变化，请重新启动相册服务');
+  const columns = new Set(db.prepare('PRAGMA table_info(tags)').all().map(row => row.name));
+  if (columns.has('space') !== columns.has('uid')) throw new Error('标签表结构不完整，已停止升级');
+  if (!columns.has('space')) {
+    // UNIQUE(path) is a table constraint. Copy both tables under the same
+    // lock so dropping the old parent cannot cascade through the live links.
+    db.exec(`
+      CREATE TABLE tags_v5 (${tagColumnsV5});
+      INSERT INTO tags_v5(id, path, color, created_at) SELECT id, path, color, created_at FROM tags;
+      INSERT INTO sqlite_sequence(name, seq)
+        SELECT 'tags_v5', seq FROM sqlite_sequence WHERE name='tags'
+          AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='tags_v5');
+      UPDATE sqlite_sequence SET seq=MAX(seq, COALESCE((SELECT seq FROM sqlite_sequence WHERE name='tags'),0))
+        WHERE name='tags_v5';
+      CREATE TABLE media_tags_v5 (
+        tag_id INTEGER NOT NULL REFERENCES tags_v5(id) ON DELETE CASCADE,
+        media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE, PRIMARY KEY (tag_id, media_id)
+      );
+      INSERT INTO media_tags_v5(tag_id,media_id) SELECT tag_id,media_id FROM media_tags;
+      DROP TABLE media_tags;
+      DROP TABLE tags;
+      ALTER TABLE tags_v5 RENAME TO tags;
+      ALTER TABLE media_tags_v5 RENAME TO media_tags;
+      CREATE INDEX idx_media_tags_media ON media_tags(media_id);
+    `);
+    if (db.prepare('PRAGMA foreign_key_check(media_tags)').get()) throw new Error('标签关联校验失败，已停止升级');
+  }
+  // Paths can coincide in disjoint visibility scopes. Keep a separate
+  // identity for cross-backup merges, including accounts on snapshot forks.
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_tags_space_path ON tags(space, path);
+    CREATE INDEX IF NOT EXISTS idx_tags_path ON tags(path);
+    INSERT OR IGNORE INTO app_settings(key,value,updated_at)
+      VALUES('tag_catalog_uid',lower(hex(randomblob(16))),datetime('now'));
+    CREATE TABLE IF NOT EXISTS tag_accounts (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      uid TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16))))
+    );
+    INSERT INTO tag_accounts(user_id) SELECT id FROM users WHERE id>0
+      AND NOT EXISTS (SELECT 1 FROM tag_accounts WHERE user_id=users.id);
+    CREATE TRIGGER IF NOT EXISTS tag_account_created AFTER INSERT ON users WHEN NEW.id>0
+      BEGIN
+        SELECT RAISE(ABORT, '成员编号仍关联历史个人标签') WHERE EXISTS (
+          SELECT 1 FROM tags WHERE space='personal:' || NEW.id
+        );
+        INSERT INTO tag_accounts(user_id) VALUES(NEW.id);
+      END;
+  `);
+  protectUnlinkedTags(db);
+  initCatalogRevisions(db);
+  db.exec('PRAGMA user_version = 5');
 }
 
 function upsertSetting(db: DatabaseSync, key: string, value: string, nowIso: string): void {
@@ -189,7 +301,7 @@ function migrateSchema(db: DatabaseSync, existingVersion: number, newDatabase: b
       media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE, added_at TEXT NOT NULL, PRIMARY KEY (album_id, media_id)
     );
     CREATE INDEX IF NOT EXISTS idx_album_media_media ON album_media(media_id);
-    CREATE TABLE IF NOT EXISTS tags (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, color TEXT, created_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS tags (${tagColumnsV5});
     CREATE TABLE IF NOT EXISTS media_tags (
       tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
       media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE, PRIMARY KEY (tag_id, media_id)
@@ -575,6 +687,7 @@ function migrateSchema(db: DatabaseSync, existingVersion: number, newDatabase: b
       db.exec('PRAGMA user_version = 4');
     });
   }
+  migrate(() => applyMigrationV5(db));
   backfillOfflineLocationsIfNeeded(db);
   migrate(() => migrateFtsTableIfNeeded(db));
   seedDefaultSmartAlbumsIfNeeded(db);

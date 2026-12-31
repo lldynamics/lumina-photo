@@ -91,8 +91,38 @@ final class UploadModel: ObservableObject {
     @Published var keepScreenAwake = UserDefaults.standard.object(forKey: "lumina.upload.keepScreenAwake") as? Bool ?? true {
         didSet { UserDefaults.standard.set(keepScreenAwake, forKey: "lumina.upload.keepScreenAwake") }
     }
-    @Published var useBackgroundSession = UserDefaults.standard.bool(forKey: "lumina.upload.useBackgroundSession") {
-        didSet { UserDefaults.standard.set(useBackgroundSession, forKey: "lumina.upload.useBackgroundSession") }
+    // Legacy consent was global and allowed cleartext request bodies. It must
+    // never grant permission to a new receiver or opt into sealed transfers.
+    private static let backgroundScopesKey = SealedUpload.consentKey
+    private static let legacyBackgroundKey = "lumina.upload.useBackgroundSession"
+    @Published private(set) var confirmedBackgroundScopes: Set<String>
+    var needsBackgroundConfirmation: Bool {
+        UserDefaults.standard.bool(forKey: Self.legacyBackgroundKey)
+    }
+    var useBackgroundSession: Bool {
+        guard !queueEndpoint.isEmpty, let scope = transferRules.expectedScope(for: queueEndpoint),
+              confirmedBackgroundScopes.contains(scope),
+              let key = try? CredentialStore.readBackgroundPin(scope: scope) else { return false }
+        return !key.isEmpty
+    }
+    func disableBackgroundSession(scope: String) {
+        guard confirmedBackgroundScopes.remove(scope) != nil else { return }
+        UserDefaults.standard.set(confirmedBackgroundScopes.sorted(), forKey: Self.backgroundScopesKey)
+    }
+    func confirmBackgroundSession(scope: String, key: String, previous: String?) throws {
+        guard UIApplication.shared.applicationState == .active, !queueEndpoint.isEmpty,
+              queueEndpoint == CredentialStore.loadEndpoint(), transferRules.expectedScope(for: queueEndpoint) == scope,
+              try CredentialStore.readBackgroundPin(scope: scope) == previous else { throw TransferError.changedTarget }
+        _ = try SealedUpload.fingerprint(serverKey: key)
+        guard CredentialStore.saveBackgroundPin(key, scope: scope),
+              try CredentialStore.readBackgroundPin(scope: scope) == key else {
+            throw NSError(domain: "LuminaBackup", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: String(localized: "无法保存 NAS 公钥，请解锁设备后重试。")
+            ])
+        }
+        UserDefaults.standard.removeObject(forKey: Self.legacyBackgroundKey)
+        confirmedBackgroundScopes.insert(scope)
+        UserDefaults.standard.set(confirmedBackgroundScopes.sorted(), forKey: Self.backgroundScopesKey)
     }
     @Published var mediaKindFilter: MediaKindFilter = .all
     @Published var dateRangeFilter: DateRangeFilter = .all
@@ -147,6 +177,7 @@ final class UploadModel: ObservableObject {
     var restoreFailed: Bool { restoreIssue != nil }
 
     init() {
+        confirmedBackgroundScopes = Set(UserDefaults.standard.stringArray(forKey: Self.backgroundScopesKey) ?? [])
         restore(endpoint: CredentialStore.loadEndpoint())
     }
     #endif

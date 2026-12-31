@@ -118,7 +118,7 @@ function registry(db,secret,lifetime,checkRegistry) {
     catch { debugFallback('devices.updateStatistics'); }
   };
   return {
-    authenticate(header) {
+    authenticate(header,context) {
       const m=/^Bearer ((lb[12])\.([a-f0-9]{32})\.(iPhone|iPad)(?:\.(\d{13}))?)\.([a-f0-9]{64})$/.exec(header);
       if (!m || (m[2]==='lb2')!==Boolean(m[5]) ||
           !timingSafeEqual(createHmac('sha256',secret).update(m[1]).digest(),Buffer.from(m[6],'hex'))) return null;
@@ -131,6 +131,7 @@ function registry(db,secret,lifetime,checkRegistry) {
         add.run(id,m[4],now);
         if (lookup.get(id)?.revoked!==0) return null;
       } else if (now-row.seen>60000) informational(touch,id);
+      if (context) context.expiresAt=issued+lifetime;
       return id;
     },
     active(id) { checkRegistry(); return lookup.get(id)?.revoked===0; },

@@ -157,7 +157,7 @@ test('smart albums do not expose person and tag references visible only inside l
   db.exec(`INSERT INTO people(id,name,created_at,updated_at) VALUES(1,'p','','');
     INSERT INTO media_faces(media_id,person_id,box_x,box_y,box_w,box_h,confidence,embedding,created_at)
       VALUES(1,1,0,0,1,1,1,X'00','');
-    INSERT INTO tags VALUES(1,'parent/child',NULL,'');
+    INSERT INTO tags(id,path,color,created_at) VALUES(1,'parent/child',NULL,'');
     INSERT INTO media_tags VALUES(1,1);
     INSERT INTO smart_albums(name,filter_json,created_at,updated_at)
       VALUES('person','{"personId":1}','',''),('tag','{"tagPath":"parent"}','','')`);

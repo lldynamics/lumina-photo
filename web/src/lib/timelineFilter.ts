@@ -1,7 +1,7 @@
 import type { MediaFilterParams, NavSection } from './types';
 
 export type AdvancedFilter = Pick<MediaFilterParams, 'dateFrom' | 'dateTo' | 'rawOnly' | 'hasLivePhotoOnly' |
-  'city' | 'location' | 'groupPhotosOnly' | 'outsideAlbumsOnly' | 'personId' | 'tagPath'>;
+  'city' | 'location' | 'groupPhotosOnly' | 'outsideAlbumsOnly' | 'personId' | 'tagPath' | 'tagId'>;
 
 export function intersectToolbarFilter(
   saved: MediaFilterParams | undefined,
@@ -24,6 +24,10 @@ export function intersectToolbarFilter(
     const value = toolbar[field]?.trim();
     if (value && result[field] && result[field] !== value) result.matchNone = true;
     else if (value) result[field] = value;
+  }
+  if (toolbar.tagId !== undefined) {
+    if (result.tagId !== undefined && result.tagId !== toolbar.tagId) result.matchNone = true;
+    else result.tagId = toolbar.tagId;
   }
   if (toolbar.personId) {
     if (result.personId && result.personId !== toolbar.personId) result.matchNone = true;

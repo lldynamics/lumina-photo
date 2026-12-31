@@ -11,6 +11,7 @@ import {
 import { api } from '../../lib/api';
 import { checkedTrash } from '../../lib/checkedTrash';
 import { batchCatalogChange } from '../../lib/catalogRefresh';
+import type { BatchEditOptions } from '../../lib/tagEdits';
 import type {
   BatchActionType,
   MediaDetail,
@@ -147,10 +148,7 @@ export function useLightboxEdits({
   );
 
   const applyBatch = useCallback(
-    async (
-      action: BatchActionType,
-      extra?: { albumId?: number; tagPath?: string; rating?: number },
-    ) => {
+    async (action: BatchActionType, extra?: BatchEditOptions) => {
       if (!currentItem || !canEdit || trashingIdsRef.current.has(currentItem.id)) return;
       const targetId = currentItem.id;
       if (action === 'trash') trashingIdsRef.current.add(targetId);
@@ -166,7 +164,11 @@ export function useLightboxEdits({
                   current: () => active.current && activeDetailId.current === targetId,
                 })
               : await api.batchMedia({ mediaIds: [targetId], action, ...extra });
-          return { res, refreshed: action === 'trash' ? null : await api.getMediaDetail(targetId) };
+          return {
+            res,
+            refreshed:
+              action === 'trash' || !active.current ? null : await api.getMediaDetail(targetId),
+          };
         });
         if (!active.current) return;
         if (!refreshed) {

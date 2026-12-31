@@ -762,7 +762,7 @@ describe('Security, Folder Deletion Lifecycle, Privacy Oracle, People & Storage 
     const backup = await createBackupArchive(cfg, db, 'v4-privacy-check');
     const zipPath = path.join(cfg.backupsDir, backup.filename);
     const snapPath = path.join(rootDir, 'v4-snap.db');
-    await extractZipEntryToFile(zipPath, 'lumina.db', snapPath);
+    await extractZipEntryToFile(zipPath, 'lumina-v5.db', snapPath);
     const snapDb = openDatabase(snapPath);
     try {
       const fpRow = snapDb

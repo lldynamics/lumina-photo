@@ -47,6 +47,7 @@ export {
   isSecureRequest,
   setRequestAuth,
   getRequestAuth,
+  getPersonalTagOwner,
   getAllowedLibraryIds,
   isLibraryAllowed,
   isGlobalAdmin,

@@ -2,8 +2,8 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AiManager } from '../ai/aiManager.js';
 import type { AppConfig } from '../config.js';
-import { getMediaFilePaths, getOnlineMediaFilePaths } from '../db/queries.js';
-import { getAllowedLibraryIds } from './auth.js';
+import { getMediaDetail, getMediaFilePaths, getOnlineMediaFilePaths } from '../db/queries.js';
+import { getAllowedLibraryIds, getPersonalTagOwner } from './auth.js';
 import { requirePositiveId } from './routeUtils.js';
 import { getUnlockedFolderKeys, getMediaPrivacyForRequest } from '../media/folderPrivacy.js';
 import { UnsafePathError } from '../media/osTrash.js';
@@ -23,6 +23,11 @@ export function createMediaContext(
     if (mediaAccessStillCurrent && !mediaAccessStillCurrent(req, id, includeDeleted)) {
       throw new UnsafePathError('访问权限已变化');
     }
+  };
+
+  const readDetail = (req: FastifyRequest, id: number, allowed: number[] | null) => {
+    const includePersonal = (req.query as { spaces?: unknown }).spaces === '1';
+    return getMediaDetail(db, id, allowed, readCurrentUnlocks(req), includePersonal ? getPersonalTagOwner(req) : undefined);
   };
 
   const resolveMediaRequest = (req: FastifyRequest, reply: FastifyReply) => {
@@ -53,7 +58,7 @@ export function createMediaContext(
 
   return {
     cfg, db, scanner, ai, mediaAccessStillCurrent, filterStillAccessibleMediaIds,
-    sessionStillCurrent, readCurrentUnlocks, assertCurrentAccess, resolveMediaRequest, resolveOnlineInfo,
+    sessionStillCurrent, readCurrentUnlocks, readDetail, assertCurrentAccess, resolveMediaRequest, resolveOnlineInfo,
   };
 }
 

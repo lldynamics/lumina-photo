@@ -5,16 +5,27 @@ import type { DatabaseSync } from 'node:sqlite';
 import { buildPrivacySqlCondition, getBlockingLockForFolder, listFolderPrivacyRules } from '../media/folderPrivacy.js';
 import { rootAvailable } from '../media/libraryRoots.js';
 import { resolveSafeMediaPath } from '../media/osTrash.js';
-import type { AlbumNode, Library, MediaDetail, MediaType, SmartAlbum, TagItem } from '../types.js';
+import type { AlbumNode, Library, MediaDetail, MediaType, SmartAlbum, TagItem, TagSpace } from '../types.js';
 import { catalogRevision, catalogSummaryCache } from './catalogRevisions.js';
 import { toNumber, withTransaction } from './connection.js';
-import { buildScopedMediaFilter, buildWhereClause, isSmartAlbumFilterVisible, mapMediaRow, parseStoredMediaFilter } from './queryFilters.js';
+import {
+  buildScopedMediaFilter, buildWhereClause, isSmartAlbumFilterVisible, mapMediaRow, parseStoredMediaFilter,
+  personalTagSpace, visibleTagRows,
+} from './queryFilters.js';
 
 const smartAlbumsCacheMap = new WeakMap<DatabaseSync, Map<string, { revKey: string; items: SmartAlbum[] }>>();
 const readAlbumTreeCache = catalogSummaryCache<AlbumNode[]>(['albums', 'media', 'privacy'], 16);
 const readTagsCache = catalogSummaryCache<TagItem[]>(['tags', 'media', 'privacy'], 16);
 const optStr = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
 const optNum = (v: unknown): number | null => (v === null || v === undefined ? null : toNumber(v));
+
+function tagRef(row: Record<string, unknown>, explicit: boolean) {
+  const space: TagSpace = row.space === 'shared' || row.space === 'protected' ? row.space : 'personal';
+  return {
+    id: toNumber(row.id), path: String(row.path), color: optStr(row.color),
+    ...(explicit || space !== 'shared' ? { space } : {}),
+  };
+}
 
 function cloneAlbumNodes(nodes: AlbumNode[]): AlbumNode[] {
   return nodes.map((n) => ({ ...n, children: cloneAlbumNodes(n.children) }));
@@ -116,6 +127,7 @@ export function getMediaDetail(
   id: number,
   allowedLibraryIds?: number[] | null,
   unlockedKeys?: ReadonlySet<string>,
+  personalOwner?: number,
 ): MediaDetail | null {
   const row = db.prepare('SELECT m.*, l.root_path, l.root_identity FROM media m LEFT JOIN libraries l ON l.id = m.library_id WHERE m.id = ?').get(id) as
     | Record<string, unknown>
@@ -126,8 +138,9 @@ export function getMediaDetail(
     .prepare('SELECT a.id, a.name FROM albums a JOIN album_media am ON am.album_id = a.id WHERE am.media_id = ? ORDER BY a.name ASC')
     .all(id) as Array<Record<string, unknown>>;
   const tags = db
-    .prepare('SELECT t.id, t.path, t.color FROM tags t JOIN media_tags mt ON mt.tag_id = t.id WHERE mt.media_id = ? ORDER BY t.path ASC')
-    .all(id) as Array<Record<string, unknown>>;
+    .prepare(`SELECT t.id, t.path, t.color, t.space FROM tags t JOIN media_tags mt ON mt.tag_id=t.id
+      WHERE mt.media_id=? AND t.space IN ('shared','protected',?) ORDER BY t.path, t.id`)
+    .all(id, personalTagSpace(personalOwner));
   const aiRow = db.prepare('SELECT ocr_text FROM media_ai_state WHERE media_id = ?').get(id) as { ocr_text: string | null } | undefined;
   const embedRow = db.prepare('SELECT 1 AS ok FROM media_embeddings WHERE media_id = ? LIMIT 1').get(id);
   const faceRows = db
@@ -166,7 +179,7 @@ export function getMediaDetail(
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
     albums: albums.map((a) => ({ id: toNumber(a.id), name: String(a.name) })),
-    tags: tags.map((t) => ({ id: toNumber(t.id), path: String(t.path), color: optStr(t.color) })),
+    tags: tags.map(tag => tagRef(tag, personalOwner !== undefined)),
     ocrText: aiRow?.ocr_text ?? null,
     hasEmbedding: Boolean(embedRow),
     hasOriginalBackup: (() => {
@@ -330,27 +343,16 @@ export function getAlbumTree(db: DatabaseSync, allowedLibraryIds?: number[] | nu
   return cloneAlbumNodes(cached);
 }
 
-export function getTagsWithCounts(db: DatabaseSync, allowedLibraryIds?: number[] | null, unlockedKeys?: ReadonlySet<string>): TagItem[] {
+export function getTagsWithCounts(
+  db: DatabaseSync, allowedLibraryIds?: number[] | null, unlockedKeys?: ReadonlySet<string>, personalOwner?: number,
+): TagItem[] {
   const scope = buildScopedMediaFilter(db, 'm', allowedLibraryIds, { kind: 'global', unlockedKeys });
-  const scopeKey = JSON.stringify([scope.andSql, scope.params, scope.hasScope]);
+  const personal = personalTagSpace(personalOwner);
+  const scopeKey = JSON.stringify([scope.andSql, scope.params, scope.hasScope, personal]);
   const cached = readTagsCache(db, scopeKey, () => {
-    const rows = db
-      .prepare(
-        `SELECT t.*, COUNT(m.id) - COUNT(CASE WHEN 1 ${scope.andSql} THEN m.id END) AS hidden_count, COUNT(CASE WHEN m.deleted_at IS NULL ${scope.andSql} THEN m.id END) AS item_count
-         FROM tags t LEFT JOIN media_tags mt ON mt.tag_id = t.id LEFT JOIN media m ON m.id = mt.media_id
-         GROUP BY t.id ORDER BY t.path ASC`,
-      )
-      .all(...scope.params, ...scope.params) as Array<Record<string, unknown>>;
-
-    return rows
-      .filter((r) => !scope.hasScope || toNumber(r.hidden_count) === 0 || toNumber(r.item_count) > 0)
-      .map((r) => ({
-        id: toNumber(r.id),
-        path: String(r.path),
-        color: optStr(r.color),
-        itemCount: toNumber(r.item_count),
-        createdAt: String(r.created_at),
-      }));
+    return visibleTagRows(db, scope, personal).map((row) => ({
+      ...tagRef(row, personal !== null), itemCount: toNumber(row.item_count), createdAt: String(row.created_at),
+    }));
   });
   return cached.map((item) => ({ ...item }));
 }
@@ -361,7 +363,8 @@ export function recomputeOrganizedFlag(db: DatabaseSync, mediaIds: number[]): vo
     `UPDATE media SET is_organized = CASE
        WHEN manual_organized = 1 OR is_favorite = 1 OR rating > 0
          OR EXISTS (SELECT 1 FROM album_media am WHERE am.media_id = media.id)
-         OR EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id)
+         OR EXISTS (SELECT 1 FROM media_tags mt JOIN tags t ON t.id=mt.tag_id
+                    WHERE mt.media_id = media.id AND t.space IN ('shared','protected'))
        THEN 1 ELSE 0 END
      WHERE id IN (SELECT value FROM json_each(?))`,
   ).run(JSON.stringify(mediaIds));

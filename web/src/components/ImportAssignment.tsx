@@ -1,4 +1,5 @@
 import { Album, Cpu, Tag, X } from 'lucide-react';
+import { useCatalog } from '../context/CatalogContext';
 import { useUploadQueue } from '../context/UploadQueueContext';
 import type { flattenAlbumOptions } from '../lib/folderTree';
 import type { TagItem } from '../lib/types';
@@ -20,6 +21,10 @@ export function ImportAssignment({
   isAdmin: boolean;
 }) {
   const q = useUploadQueue();
+  const { tagSpacesSupported } = useCatalog();
+  // Imports bind paths, never a personal or protected tag ID. The server
+  // chooses the destination's label scope after resolving the target folder.
+  const suggested = tags.filter(tag => (tag.space ?? 'shared') === 'shared' && !q.assignTagPaths.includes(tag.path)).slice(0, 8);
   const commitTagDraft = (rawInput: string) => {
     const parts = rawInput
       .split(/[,，\n]+/)
@@ -66,6 +71,7 @@ export function ImportAssignment({
           <Field label="同时打标签（回车或逗号添加）">
             <div className="flex gap-1.5">
               <input
+                autoComplete="off"
                 value={tagDraft}
                 disabled={disabled}
                 onChange={(e) => setTagDraft(e.target.value)}
@@ -95,7 +101,8 @@ export function ImportAssignment({
           </Field>
         </div>
 
-        {(q.assignTagPaths.length > 0 || tags.length > 0) && (
+        {tagSpacesSupported && <p className="text-zinc-500">导入标签按目标文件夹归入共享或受保护范围。个人标签可在导入后添加。</p>}
+        {(q.assignTagPaths.length > 0 || suggested.length > 0) && (
           <div className="flex flex-wrap items-center gap-1.5">
             {q.assignTagPaths.map((tp) => (
               <span
@@ -116,10 +123,7 @@ export function ImportAssignment({
               </span>
             ))}
             {!disabled &&
-              tags
-                .filter((t) => !q.assignTagPaths.includes(t.path))
-                .slice(0, 8)
-                .map((t) => (
+              suggested.map((t) => (
                   <button
                     key={t.id}
                     type="button"

@@ -2,6 +2,7 @@ import { debuglog } from 'node:util';
 import {openDevices,pairingKeyFromFile,pairingLifetime,stagingLease} from './devices.mjs';
 import {createReceiptStore, syncPath} from './receipts.mjs';
 import {inboxKey} from './transferSigning.mjs';
+import {createSealedUploads,openSealedFrame,sealedFingerprint} from './sealedUploads.mjs';
 import {BlockList,isIP} from 'node:net';
 import {createServer} from 'node:http';
 import {createHash, randomUUID, timingSafeEqual} from 'node:crypto';
@@ -444,6 +445,7 @@ export async function receiver({
   // Sessions hold the still missing parts plus one assembly. A completed part
   // moves from the reservation to actual disk use, which statfs already sees.
   const sessions = new Map();
+  let sealed;
   const pending = new Map();
   const blockSize = (await statfs(p)).bsize;
   let lastPrune = 0, pruning;
@@ -515,6 +517,7 @@ export async function receiver({
   function reservation(id, meta, uploaded) {
     const remaining = meta.bytes - uploaded.reduce((sum, i) => sum + expectedChunkBytes(meta, i), 0);
     return {id, owner:meta.owner, bytes:meta.bytes, remaining, uploaded:new Set(uploaded),
+      generation:sessions.get(id)?.generation ?? Symbol(),
       sidecars:(meta.totalChunks-uploaded.length)*blockSize, inFlight:new Map()};
   }
   async function retire(id) {
@@ -525,6 +528,7 @@ export async function receiver({
     const retiring=join(chunksRoot,'.retiring-'+randomUUID());
     await rename(path,retiring);
     sessions.delete(id);
+    sealed?.retire(id);
     await syncPath(chunksRoot, true);
     await rm(retiring,{recursive:true,force:true}).catch(()=>debugFallback('server.removeRetiredSession'));
   }
@@ -776,6 +780,7 @@ export async function receiver({
     lease?.close();
     throw err;
   }
+  sealed=await createSealedUploads(p,ps,receipts,shutdown.signal);
   const key=Buffer.from('Bearer '+token);
   const limiter = createAuthRateLimiter(authMaxFailures, authWindowMs);
   // Keep capacity for four iOS upload workers sending two chunks each, even
@@ -809,10 +814,22 @@ export async function receiver({
       req.resume();
       return json(res, 429, {error: 'too_many_requests'});
     }
+    // Do not interpret a ticket as a bearer. It authorizes only a single PUT
+    // to the validated path stored during the authenticated foreground POST.
+    const ticket=req.method==='PUT' && /^\/v1\/bound\/sealed\/([a-f0-9]{64})$/.exec(req.url);
+    const grant=ticket && sealed?.take(ticket[1]);
+    if (ticket && ['authorization','x-lumina-server-id','x-lumina-target-id','x-chunk-sha256'].some(k=>req.headers[k]!==undefined)) {
+      req.resume(); return json(res,400,{error:'invalid_sealed_headers'});
+    }
     const header=Buffer.from(req.headers.authorization??'');
-    const master=header.length===key.length && timingSafeEqual(key,header);
+    const master=ticket ? Boolean(grant && !grant.device) : header.length===key.length && timingSafeEqual(key,header);
+    const credential={};
     let device;
-    try { if (!master && devices) device=devices.authenticate(req.headers.authorization); }
+    try {
+      if (ticket) {
+        if (grant?.device && devices?.active(grant.device)) device=grant.device;
+      } else if (!master && devices) device=devices.authenticate(req.headers.authorization,credential);
+    }
     catch { req.resume(); return json(res,503,{error:'devices_unavailable'}); }
     if (!master && !device) {
       if (limiter.isBlocked(ip)) {
@@ -834,13 +851,13 @@ export async function receiver({
     const expectedServer = req.headers['x-lumina-server-id'];
     const expectedTarget = req.headers['x-lumina-target-id'];
     if (bound || expectedServer !== undefined || expectedTarget !== undefined) {
-      if (expectedServer !== receipts.serverId || expectedTarget !== receipts.targetId) {
+      if (!grant && (expectedServer !== receipts.serverId || expectedTarget !== receipts.targetId)) {
         req.resume();
         return json(res,412,{error:'target_mismatch'});
       }
       res.setHeader('X-Lumina-Server-ID',receipts.serverId);
       res.setHeader('X-Lumina-Target-ID',receipts.targetId);
-      if (bound) url.pathname = '/v1/' + url.pathname.slice('/v1/bound/'.length);
+      if (bound) url.pathname = '/v1/' + (grant ? grant.path : url.pathname.slice('/v1/bound/'.length));
     }
     const pool = requestPool(url.pathname);
     if (running[pool] >= limits[pool]) { req.resume(); return json(res,503,{error:'busy'}); }
@@ -849,7 +866,7 @@ export async function receiver({
       if (!deviceRequests.has(device)) deviceRequests.set(device,new Set());
       deviceRequests.get(device).add(req);
     }
-    let release, releaseSpace;
+    let release, releaseSpace, plaintext;
     try {
 
       if (!master && (url.pathname==='/v1/devices' || url.pathname==='/v1/devices/revoke')) {
@@ -863,7 +880,8 @@ export async function receiver({
         req.resume();
         return json(res,503,{error:'storage_unavailable'});
       }
-      if (exportRoot && (url.pathname==='/v1/items/commit' || url.pathname.startsWith('/v1/receipts/')) &&
+      if (exportRoot && (grant || (bound && url.pathname==='/v1/sealed') ||
+          url.pathname==='/v1/items/commit' || url.pathname.startsWith('/v1/receipts/')) &&
           !await exportMounted()) {
         req.resume();
         return json(res,503,{error:'export_unavailable'});
@@ -876,6 +894,7 @@ export async function receiver({
         const id=(await readJSON(req))?.id;
         if (typeof id!=='string' || !/^[a-f0-9]{32}$/.test(id) || id===device) return json(res,400,{error:'invalid_device'});
         devices.revoke(id);
+        sealed?.revoke(id);
         for (const active of deviceRequests.get(id) ?? []) active.destroy();
         await revokeSessions(id);
         return json(res,200,{ok:true});
@@ -904,6 +923,7 @@ export async function receiver({
           serverId:receipts.serverId,
           targetId:receipts.targetId,
           boundWritesSupported:true,
+          sealedUploadKey:sealed?.publicKey,
           devicesSupported:master && Boolean(devices),
           verifyBatchSupported:true,
           precheckSupported:true,
@@ -918,6 +938,32 @@ export async function receiver({
           catalogConnected: Boolean(catalog),
           exportEnabled: Boolean(exportRoot),
         });
+      }
+
+      if (bound && req.method==='POST' && url.pathname==='/v1/sealed') {
+        if (!sealed) { req.resume(); return json(res,503,{error:'sealed_unavailable'}); }
+        const body=await readJSON(req,2048);
+        const issued=await sealed.issue(body,device,credential.expiresAt,async (path,bytes)=>{
+          const part=/^uploads\/([^/]+)\/(0|[1-9]\d{0,3})$/.exec(path);
+          if (!part || !UPLOAD_ID_RE.test(part[1])) throw Object.assign(new Error('Invalid part'),{status:400});
+          const [,id,index]=part;
+          const generation=sessions.get(id)?.generation;
+          if (!generation) throw Object.assign(new Error('Missing session'),{status:404});
+          const meta=await readMeta(id);
+          if (meta.owner!==owner) throw Object.assign(new Error('Wrong device'),{status:403});
+          if (expectedChunkBytes(meta,Number(index))!==bytes) throw Object.assign(new Error('Invalid part size'),{status:400});
+          return generation;
+        });
+        if (device && !devices.active(device)) {
+          sealed.revoke(device);
+          return json(res,401,{error:'unauthorized'});
+        }
+        return json(res,201,issued);
+      }
+      if (grant) {
+        plaintext=await openSealedFrame(req,grant);
+        if (!sealed.current(grant) || (device && !devices.active(device))) return json(res,401,{error:'unauthorized'});
+        if (!await primaryOnline() || (exportRoot && !await exportMounted())) return json(res,503,{error:'storage_unavailable'});
       }
 
       if (req.method==='POST' && url.pathname==='/v1/restore/sample') {
@@ -1070,12 +1116,13 @@ export async function receiver({
         if (meta.owner !== owner) { req.resume(); return json(res,403,{error:'upload_owner_mismatch'}); }
         const expected = expectedChunkBytes(meta, index);
         if (expected <= 0) {req.resume(); return json(res, 400, {error: 'invalid_chunk_index'});}
-        const length = Number(req.headers['content-length']);
+        const length = grant?.bytes ?? Number(req.headers['content-length']);
         if (!Number.isSafeInteger(length) || length !== expected) {
           req.resume(); return json(res, 411, {error: 'invalid_chunk_length'});
         }
         const hold = sessions.get(uploadId);
         if (!hold) { req.resume(); return json(res,409,{error:'resume_required'}); }
+        if (grant && hold.generation!==grant.generation) return json(res,401,{error:'unauthorized'});
         const fresh = !hold.uploaded.has(index);
         releaseSpace = await reserveSpace(p, fresh ? 0 : expected+blockSize);
         if (!releaseSpace) {
@@ -1083,7 +1130,7 @@ export async function receiver({
         }
         const tmpPart = join(sessionDir, `.part-${index}-${randomUUID()}`);
         const finalPart = join(sessionDir, `part-${index}`);
-        const clientHash = req.headers['x-chunk-sha256'];
+        const clientHash = grant?.sha256 ?? req.headers['x-chunk-sha256'];
         if (clientHash !== undefined && !HASH.test(clientHash)) {
           req.resume(); return json(res,400,{error:'invalid_chunk_hash'});
         }
@@ -1104,11 +1151,12 @@ export async function receiver({
             const releaseReservation=releaseSpace;
             releaseSpace=()=>{ hold.inFlight.delete(index); releaseReservation(); };
           }
-          await pipeline(req, counter, writer);
+          await pipeline(plaintext ? [plaintext] : req, counter, writer);
           if (received !== expected) return [422, {error: 'chunk_length_mismatch'}];
           const sha256 = chunkHasher.digest('hex');
           if (clientHash && clientHash !== sha256) return [422, {error:'chunk_hash_mismatch'}];
           await writeFile(tmpPart + '.sha256', sha256, {flag:'wx', mode:0o600, flush:true});
+          if (grant && (!sealed.current(grant) || (device && !devices.active(device)))) return [401,{error:'unauthorized'}];
           if (fresh) hold.inFlight.get(index).sidecar=blockSize;
           await rename(tmpPart, finalPart);
           await rename(tmpPart + '.sha256', finalPart + '.sha256');
@@ -1119,7 +1167,7 @@ export async function receiver({
             hold.uploaded.add(index);
             hold.remaining -= expected;
           }
-          return [200, {ok: true, index, receivedBytes: received, sha256}];
+          return [200, {ok: true, index, receivedBytes: received, sha256:grant ? undefined : sha256}];
         });
       }
 
@@ -1207,7 +1255,7 @@ export async function receiver({
       // Whole-file direct upload: PUT /v1/objects/:sha256
       const match=url.pathname.match(/^\/v1\/objects\/([a-f0-9]{64})$/);
       if (req.method==='PUT' && match) {
-        const hash=match[1], length=Number(req.headers['content-length']);
+        const hash=match[1], length=grant?.bytes ?? Number(req.headers['content-length']);
         if (!Number.isSafeInteger(length) || length<1 || length>MAX_DIRECT) {
           req.resume(); return json(res,411,{error:'valid_content_length_required'});
         }
@@ -1230,9 +1278,9 @@ export async function receiver({
           h.update(chunk); callback(null,chunk);
         }});
         return await finishUpload(res, [temp], async () => {
-          await pipeline(req,t,createWriteStream(temp,{flush:true,flags:'wx',mode:0o600}));
+          await pipeline(plaintext ? [plaintext] : req,t,createWriteStream(temp,{flush:true,flags:'wx',mode:0o600}));
           if (bytes!==length || h.digest('hex')!==hash) return [422, {error:'content_mismatch'}];
-          if (device && !devices.active(device)) return [401,{error:'unauthorized'}];
+          if ((grant && !sealed.current(grant)) || (device && !devices.active(device))) return [401,{error:'unauthorized'}];
           const result=await publishVerifiedObject(temp,hash,length);
           if (device && result[1].stored) devices.uploaded(device,hash,length);
           return result;
@@ -1285,6 +1333,7 @@ export async function receiver({
     } catch (err) {
       if (!res.headersSent && !res.destroyed) json(res,err.status??500,{error:err.status===400?'bad_request':'not_verified'});
     } finally {
+      plaintext?.fill(0);
       release?.();
       releaseSpace?.();
       if (device) {
@@ -1321,7 +1370,13 @@ export function receiverAddress(env) {
   return {host,port};
 }
 
-if (process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href) {
+async function main() {
+  if (process.argv.includes('--sealed-fingerprint')) {
+    const primary=process.env.LUMINA_TRANSFER_INBOX;
+    if (!primary || !isAbsolute(primary)) throw new Error('Set LUMINA_TRANSFER_INBOX to the absolute primary path');
+    console.log(await sealedFingerprint(primary));
+    return;
+  }
   const address=receiverAddress(process.env);
   const root=process.env.LUMINA_TRANSFER_INBOX;
   const backup=process.env.LUMINA_TRANSFER_BACKUP;
@@ -1355,3 +1410,5 @@ if (process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1]))
     server.listen(address,()=>console.log('Transfer receiver ready (' + mode + '); use an authenticated trusted HTTPS reverse proxy for device access'));
   }
 }
+
+if (process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href) await main();

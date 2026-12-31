@@ -37,8 +37,15 @@ extension TransferView {
             connectionFailed(TransferError.changedTarget.localizedDescription)
             return
         }
+        if let scope = manager.rules.expectedScope(for: endpoint), AssetPart.hasDigestFormat(scope) {
+            work.disableBackgroundSession(scope: scope)
+            guard CredentialStore.deleteBackgroundPin(scope: scope) else {
+                manager.diagnostics = String(localized: "钥匙串移除未完成，请解锁后重试。")
+                return
+            }
+        }
         guard CredentialStore.deleteToken(account: endpoint), CredentialStore.deleteToken() else {
-            manager.diagnostics = "钥匙串移除未完成，请解锁后重试。"
+            manager.diagnostics = String(localized: "钥匙串移除未完成，请解锁后重试。")
             return
         }
         manager.rules.automatic = BackupPlanSettings()
@@ -169,6 +176,7 @@ extension TransferView {
             connectionFailed("无法切换钥匙串账户。")
             return
         }
+        if tokenChanged { work.disableBackgroundSession(scope: scope) }
         if !manager.rules.endpoints.contains(key) { manager.rules.endpoints.append(key) }
         manager.rules.receiverScopes[key] = scope
         if endpoint != key || token != client.token {

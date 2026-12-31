@@ -61,6 +61,7 @@ struct ServerStatus: Codable, Sendable {
     var exportReady: Bool?
     var primaryReady: Bool?
     var independentFilesystem: Bool?
+    var sealedUploadKey: String?
 
     var readyForRelease: Bool {
         ok && !syntheticOnly && backupMounted && boundWritesSupported == true &&

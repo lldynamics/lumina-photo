@@ -102,6 +102,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
   const [albumScope, setAlbumScope] = useState<string | null>(null);
   const [smartAlbums, setSmartAlbums] = useState<SmartAlbum[]>([]);
   const [tags, setTags] = useState<TagItem[]>([]);
+  const [tagSpacesSupported, setTagSpacesSupported] = useState(false);
   const [memories, setMemories] = useState<MemoryYearGroup[]>([]);
   const [memoriesFallback, setMemoriesFallback] = useState(false);
   const scanStore = useSignalStore<ScanProgressEvent>(IDLE_SCAN);
@@ -193,6 +194,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
     setAlbumScope(null);
     setSmartAlbums([]);
     setTags([]);
+    setTagSpacesSupported(false);
     setMemories([]);
     setMemoriesFallback(false);
     setScan(IDLE_SCAN);
@@ -334,7 +336,10 @@ export function useLibraryRealtime(onDataReload: () => void) {
       case 'smartAlbums':
         return requests.load(resource, api.getSmartAlbums, value => setSmartAlbums(value.smartAlbums), onRefreshError);
       case 'tags':
-        return requests.load(resource, api.getTags, value => setTags(value.tags), onRefreshError);
+        return requests.load(resource, api.getTags, value => {
+          setTagSpacesSupported(value.tagSpacesSupported === true);
+          setTags(value.tags);
+        }, onRefreshError);
       case 'memories':
         return requests.load(resource, api.getMemories, value => {
           setMemories(value.memories);
@@ -353,6 +358,11 @@ export function useLibraryRealtime(onDataReload: () => void) {
   }, [requests, makeRefreshErrorHandler, scope, setScan, setAiStatus, remoteAccessRevision]);
 
   const refreshCatalog = useCallback((change: CatalogChange, options?: CatalogRefreshOptions) => {
+    if (change === 'folderLocked' || (change === 'all' && options?.invalidatePending)) {
+      setTags([]);
+      setSmartAlbums([]);
+      setTagSpacesSupported(false);
+    }
     if (options?.invalidatePending) requests.cancelAll();
     for (const resource of options?.updated ?? []) requests.cancel(resource);
     requests.enqueue(catalogResources(change, options), refreshResource);
@@ -660,7 +670,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
     albums,
     albumScope,
     smartAlbums,
-    tags,
+    tags, tagSpacesSupported,
     memories,
     memoriesFallback,
     diskLevel,
@@ -668,7 +678,7 @@ export function useLibraryRealtime(onDataReload: () => void) {
     aiStore,
   }), [
     scope, authStatus, authChecked, authError, checkAuthStatus, libraries, librariesLoaded, folderTrees, stats,
-    folderScope, albums, albumScope, smartAlbums, tags, memories, memoriesFallback, diskLevel, scanStore, aiStore,
+    folderScope, albums, albumScope, smartAlbums, tags, tagSpacesSupported, memories, memoriesFallback, diskLevel, scanStore, aiStore,
     guarded, privacyRefreshNonce, remoteAccessRevision, confirmingFolders, checked,
   ]);
 }

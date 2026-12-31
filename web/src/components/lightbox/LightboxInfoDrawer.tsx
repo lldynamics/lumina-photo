@@ -10,6 +10,8 @@ import { api } from '../../lib/api';
 import type { CatalogChange } from '../../lib/catalogRefresh';
 import { flattenAlbumOptions, flattenFolderTrees, formatFolderKey, parseFolderKey } from '../../lib/folderTree';
 import { faceThumbUrl, formatBytes, toDatetimeLocalValue } from '../../lib/format';
+import { selectedTag, typedTag, type BatchEditOptions } from '../../lib/tagEdits';
+import { tagLabelMap } from '../../lib/tagSpaces';
 import type {
   AlbumNode, BatchActionType, LibraryFolderTree, LibraryStats,
   MediaDetail, MediaItem, MediaMetadataPatch, PersonSummary, TagItem,
@@ -25,6 +27,7 @@ interface LightboxInfoDrawerProps {
   folderTrees: LibraryFolderTree[];
   albums: AlbumNode[];
   tags: TagItem[];
+  tagSpacesSupported?: boolean;
   showFaceBoxes: boolean;
   onToggleFaceBoxes: () => void;
   hoveredFaceId: number | null;
@@ -34,7 +37,7 @@ interface LightboxInfoDrawerProps {
   onCloseDrawer: () => void;
   onCloseLightbox: () => void;
   onDetailUpdated: (updated: MediaDetail) => void;
-  onApplyBatch: (action: BatchActionType, extra?: { albumId?: number; tagPath?: string; rating?: number }) => Promise<void>;
+  onApplyBatch: (action: BatchActionType, extra?: BatchEditOptions) => Promise<void>;
   onApplySingleUpdate: (payload: MediaMetadataPatch, opts?: { rethrow?: boolean }) => Promise<void>;
   onMoveToFolder?: (mediaId: number, targetLibraryId: number, targetFolderPath: string) => Promise<void>;
   onSetFolderCover?: (libraryId: number, folderPath: string, mediaId: number) => Promise<void>;
@@ -47,7 +50,7 @@ interface LightboxInfoDrawerProps {
 const DARK_FIELD = 'w-full min-w-0 px-2.5 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 outline-none';
 
 export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
-  detail, detailFailed, onRetryDetail, readOnly, savingMeta, folderTrees, albums, tags,
+  detail, detailFailed, onRetryDetail, readOnly, savingMeta, folderTrees, albums, tags, tagSpacesSupported = false,
   showFaceBoxes, onToggleFaceBoxes, hoveredFaceId, onHoverFace, editingFaceId, onChangeEditingFaceId,
   onCloseDrawer, onCloseLightbox, onDetailUpdated, onApplyBatch, onApplySingleUpdate,
   onMoveToFolder, onSetFolderCover, onJumpToPerson, onFindVisualSimilar, onMutated, onNotify,
@@ -56,6 +59,18 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
   const [dateDraft, setDateDraft] = useState<string | null>(null);
   const savedDate = detail ? toDatetimeLocalValue(detail.takenAt) : '';
   const [tagInput, setTagInput] = useState('');
+  // Detail may precede the catalogue, or contain a folder-scoped tag not
+  // available to the global picker. Both sources participate in name checks.
+  const knownTags = useMemo(() => {
+    const byId = new Map([...tags, ...(detail?.tags ?? [])].map(tag => [tag.id, tag]));
+    return Array.from(byId.values());
+  }, [detail?.tags, tags]);
+  const tagDraft = typedTag(tagInput, knownTags, tagSpacesSupported);
+  const tagLabels = useMemo(() => tagLabelMap(knownTags), [knownTags]);
+  const availableTags = useMemo(() => {
+    const attached = new Set(detail?.tags.map(tag => tag.id));
+    return tags.filter(tag => !attached.has(tag.id));
+  }, [detail, tags]);
   const [peopleOptions, setPeopleOptions] = useState<PersonSummary[] | null>(null);
   const [reassignTargetId, setReassignTargetId] = useState('__new__');
   const [reassignNewName, setReassignNewName] = useState('');
@@ -192,34 +207,42 @@ export const LightboxInfoDrawer: React.FC<LightboxInfoDrawerProps> = ({
               <div className="text-zinc-400 font-medium">标签</div>
               <div className="flex flex-wrap gap-1.5">
                 {detail.tags.map((t) => (
-                  <span key={t.id} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300">
-                    <Tag className="w-3 h-3" />{t.path}
+                  <span key={t.id} className="inline-flex max-w-full break-all items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300">
+                    <Tag className="w-3 h-3 shrink-0" />{tagLabels.get(t.id)}
                     {!readOnly && (
-                      <button type="button" aria-label={`移除标签「${t.path}」`} onClick={() => void onApplyBatch('removeTag', { tagPath: t.path })} className="p-1.5 -my-1.5 hover:text-white"><X className="w-3 h-3" /></button>
+                      <button type="button" aria-label={`移除标签「${tagLabels.get(t.id)}」`} onClick={() => void onApplyBatch('removeTag', selectedTag(t, tagSpacesSupported))} className="p-1.5 -my-1.5 hover:text-white"><X className="w-3 h-3" /></button>
                     )}
                   </span>
                 ))}
               </div>
+              {!readOnly && availableTags.length > 0 && (
+                <select aria-label="添加已有标签" className={DARK_FIELD} value="" onChange={event => {
+                  const tag = availableTags.find(t => t.id === Number(event.target.value));
+                  if (!tag) return;
+                  setTagInput('');
+                  void onApplyBatch('addTag', selectedTag(tag, tagSpacesSupported));
+                }}>
+                  <option value="">+ 添加已有标签...</option>
+                  {availableTags.map(tag => <option key={tag.id} value={tag.id}>{tagLabels.get(tag.id)}</option>)}
+                </select>
+              )}
               {!readOnly && (
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    const clean = tagInput.trim();
-                    if (!clean) return;
-                    void onApplyBatch('addTag', { tagPath: clean });
+                    if (!tagDraft.edit) return;
+                    void onApplyBatch('addTag', tagDraft.edit);
                     setTagInput('');
                   }}
                   className="flex gap-1.5"
                 >
-                  <input aria-label="新标签" list="lumina-tag-suggestions" value={tagInput} onChange={(e) => setTagInput(e.target.value)} placeholder="添加标签 (如 旅行/京都)" className={`${DARK_FIELD} flex-1 focus:border-emerald-500`} />
-                  <datalist id="lumina-tag-suggestions">
-                    {tags.map((t) => <option key={t.id} value={t.path} />)}
-                  </datalist>
-                  <button type="submit" aria-label="添加标签" className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white flex items-center">
+                  <input aria-label="新标签" autoComplete="off" value={tagInput} onChange={(e) => setTagInput(e.target.value)} placeholder="添加标签 (如 旅行/京都)" className={`${DARK_FIELD} flex-1 focus:border-emerald-500`} />
+                  <button type="submit" disabled={!tagDraft.edit} aria-label="添加标签" className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white flex items-center">
                     <Plus className="w-3.5 h-3.5" />
                   </button>
                 </form>
               )}
+              {!readOnly && tagDraft.error && <p role="status" className="text-amber-300">{tagDraft.error}</p>}
             </div>
           )}
 

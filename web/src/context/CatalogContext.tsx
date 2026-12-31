@@ -40,7 +40,7 @@ function useCatalogController() {
   const [reloadToken, setReloadToken] = useState(0);
   const triggerReload = useCallback(() => setReloadToken((t) => t + 1), []);
   const realtime = useLibraryRealtime(triggerReload);
-  const { authStatus, setFolderTrees, setAlbums, setTags, privacyRefreshNonce, isCurrent } = realtime;
+  const { authStatus, setFolderTrees, setAlbums, setTags, tagSpacesSupported, refreshCatalog, privacyRefreshNonce, isCurrent } = realtime;
 
   const privateSession = useMemo(
     () => realtime.folderScope !== realtime.authScope || hasUnlockedFolders(realtime.folderTrees),
@@ -193,9 +193,19 @@ function useCatalogController() {
         try { const res = await api.updateAlbum(albumId, { name }); setAlbums(res.albums); showToast(`已重命名为「${name}」`); }
         catch (err) { showToast((err as Error).message); }
       },
-      createTag: async (p: string) => {
-        try { setTags((await api.createTag(p)).tags); }
-        catch (err) { showToast((err as Error).message); }
+      createTag: async (path: string, space: 'shared' | 'personal' = 'shared') => {
+        if (!isCurrent()) return false;
+        if (space === 'personal' && !tagSpacesSupported) {
+          showToast('当前服务不支持个人标签，请刷新后重试');
+          return false;
+        }
+        try {
+          const { tags } = await api.createTag(path, undefined, tagSpacesSupported ? space : undefined);
+          if (!isCurrent()) return false;
+          setTags(tags);
+          refreshCatalog('tags', { updated: ['tags'], timeline: false });
+          return true;
+        } catch (err) { showToast((err as Error).message); return false; }
       },
       setFolderCover: async (libraryId: number, folderPath: string, mediaId: number) => {
         try {
@@ -212,7 +222,7 @@ function useCatalogController() {
         }
       },
     };
-  }, [triggerReload, setFolderTrees, setAlbums, setTags, setToasts, isCurrent]);
+  }, [triggerReload, setFolderTrees, setAlbums, setTags, tagSpacesSupported, refreshCatalog, setToasts, isCurrent]);
 
   return useMemo(() => ({
     ...realtime, ...actions, privateSession, privacyWrite, privacyWriteStore, completePrivacyRefresh,

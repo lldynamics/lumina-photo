@@ -685,39 +685,68 @@ extension GalleryAPI {
         guard count > 0, result.ok && result.affected == count else { throw GalleryError.mismatch }
     }
 
-    func fetchTags() async throws -> [MediaTag] {
-        struct Response: Decodable { let tags: [MediaTag] }
-        let res: Response = try await get("tags")
-        return res.tags
+    func fetchTags() async throws -> MediaTagCatalog {
+        let result: MediaTagCatalog = try await get("tags", ["spaces": "1"])
+        return try result.checked()
     }
 
-    func createTag(path: String, color: String? = nil) async throws -> [MediaTag] {
-        struct Body: Encodable { let path: String; let color: String? }
-        struct Response: Decodable { let tags: [MediaTag] }
-        let data = try await mutate("tags", Body(path: path, color: color))
-        return try JSONDecoder().decode(Response.self, from: data).tags
+    func createTag(path: String, space: MediaTag.Space, catalog: MediaTagCatalog,
+                   color: String? = nil) async throws -> MediaTagCatalog {
+        struct Body: Encodable { let path: String; let color: String?; let space: MediaTag.Space? }
+        guard !session.isReadOnly, !path.isEmpty else { throw GalleryError.access }
+        let body = try Body(path: path, color: color, space: catalog.createSpace(space))
+        let data = try await mutate(catalog.endpoint, body)
+        let fresh = try JSONDecoder().decode(MediaTagCatalog.self, from: data).checked()
+        guard fresh.supportsSpaces == catalog.supportsSpaces else { throw GalleryError.mismatch }
+        if catalog.supportsSpaces { _ = try fresh.created(path: path, space: space) }
+        return fresh
     }
 
-    func updateTag(id: Int, path: String? = nil, color: String? = nil) async throws -> [MediaTag] {
+    func updateTag(_ tag: MediaTag, catalog: MediaTagCatalog,
+                   path: String? = nil, color: String? = nil) async throws -> MediaTagCatalog {
         struct Body: Encodable { let path: String?; let color: String? }
-        struct Response: Decodable { let tags: [MediaTag] }
-        let data = try await mutate("tags/\(id)", Body(path: path, color: color), method: "PATCH")
-        return try JSONDecoder().decode(Response.self, from: data).tags
+        guard !session.isReadOnly else { throw GalleryError.access }
+        try catalog.validate(tag)
+        let data = try await mutate("\(catalog.endpoint)/\(tag.id)", Body(path: path, color: color), method: "PATCH")
+        let fresh = try JSONDecoder().decode(MediaTagCatalog.self, from: data).checked()
+        guard fresh.supportsSpaces == catalog.supportsSpaces else { throw GalleryError.mismatch }
+        return fresh
     }
 
-    private struct MetadataBatch: Encodable {
+    struct MetadataBatch: Encodable {
         let action: String
         let mediaIds: [Int]
         var tagPath: String?
+        var tagId: Int?
+        var expectedTagPath: String?
         var rating: Int?
         var albumId: Int?
         var expectedEditPages: [String]?
         let requireAll = true
+
+        static func tag(_ edit: MediaTagEdit, mediaIds: [Int], remove: Bool, pages: [String]?) throws -> Self {
+            var body = Self(action: remove ? "removeTag" : "addTag", mediaIds: mediaIds, expectedEditPages: pages)
+            switch edit {
+            case .byPath(let path):
+                guard !path.isEmpty else { throw GalleryError.invalid }
+                body.tagPath = path
+            case .identified(let tag):
+                // A pre-spaces server must reject this request instead of creating a shared tag.
+                guard tag.id > 0, !tag.path.isEmpty else { throw GalleryError.invalid }
+                body.tagId = tag.id
+                body.expectedTagPath = tag.path
+            }
+            return body
+        }
     }
 
     func batchTag(_ mediaIds: [Int], tagPath: String, remove: Bool = false, expectedEditPages: [String]? = nil) async throws {
-        let request = MetadataBatch(action: remove ? "removeTag" : "addTag", mediaIds: mediaIds,
-                                    tagPath: tagPath, expectedEditPages: expectedEditPages)
+        try await batchTag(mediaIds, edit: .byPath(tagPath), remove: remove, expectedEditPages: expectedEditPages)
+    }
+
+    func batchTag(_ mediaIds: [Int], edit: MediaTagEdit, remove: Bool, expectedEditPages: [String]?) async throws {
+        guard !session.isReadOnly else { throw GalleryError.access }
+        let request = try MetadataBatch.tag(edit, mediaIds: mediaIds, remove: remove, pages: expectedEditPages)
         try Self.confirmBatch(try await mutate("media/batch", request), count: mediaIds.count)
     }
 

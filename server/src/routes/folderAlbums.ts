@@ -31,7 +31,7 @@ import {
   revokeFolderUnlocks,
   setRequestUnlockedFolders,
 } from '../media/folderPrivacy.js';
-import { getAllowedLibraryIds, getRequestAuth, isGlobalAdmin, isLibraryAllowed, isSecureRequest } from './auth.js';
+import { getAllowedLibraryIds, getPersonalTagOwner, getRequestAuth, isGlobalAdmin, isLibraryAllowed, isSecureRequest } from './auth.js';
 import { filterIdsToAllowedLibraries, requirePositiveId, resolveScopedMediaIds, writeFolderUnlockCookie } from './routeUtils.js';
 
 export function registerFolderAlbumRoutes(
@@ -322,6 +322,7 @@ export function registerFolderAlbumRoutes(
           if (!matchesSnapshot([id])) throw new FolderOperationError('来源照片已变化，请重新选择', 409);
         },
         markOrganized,
+        getPersonalTagOwner(req),
       );
       if (mode === 'move' && result.movedCount > 0 && aiManager) {
         const movedRows = db

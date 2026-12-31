@@ -1,6 +1,7 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { toNumber } from './connection.js';
 import { syncMediaFts } from './mediaFts.js';
+import { personalTagSpace } from './queryFilters.js';
 
 interface MediaInsertRecord {
   libraryId: number;
@@ -163,7 +164,7 @@ export function cloneMediaRow(
   row: Record<string, unknown>,
   overrides: Partial<MediaInsertRecord> &
     Pick<MediaInsertRecord, 'libraryId' | 'relPath' | 'folderPath' | 'filename' | 'fileSize' | 'mtimeMs'>,
-  opts?: { copyTagsFromId?: number; syncFts?: boolean },
+  opts?: { copyTagsFromId?: number; personalOwner?: number; syncFts?: boolean },
 ): number {
   const newId = insertMediaRecord(
     db,
@@ -218,12 +219,18 @@ export function cloneMediaRow(
   if (opts?.copyTagsFromId !== undefined) {
     let tagStmt = copyTagsStmtCache.get(db);
     if (!tagStmt) {
+      // Copies get only the acting account's private labels. Protected
+      // labels stay inside the original folder. The source is never changed.
       tagStmt = db.prepare(
-        'INSERT OR IGNORE INTO media_tags (tag_id, media_id) SELECT tag_id, ? FROM media_tags WHERE media_id = ?',
+        `INSERT OR IGNORE INTO media_tags (tag_id, media_id)
+         SELECT mt.tag_id, ? FROM media_tags mt JOIN tags t ON t.id=mt.tag_id
+         JOIN media source ON source.id=mt.media_id
+         WHERE mt.media_id=? AND (t.space='shared' OR t.space=? OR
+           (t.space='protected' AND source.library_id=? AND source.folder_path=?))`,
       );
       copyTagsStmtCache.set(db, tagStmt);
     }
-    tagStmt.run(newId, opts.copyTagsFromId);
+    tagStmt.run(newId, opts.copyTagsFromId, personalTagSpace(opts.personalOwner), overrides.libraryId, overrides.folderPath);
   }
 
   if (opts?.syncFts) syncMediaFts(db, newId);

@@ -90,8 +90,12 @@ export function createImportContext(
     }
     const tagPaths = parseTagPathsInput(rawTagPaths);
     if (!albumId && tagPaths.length === 0) return undefined;
+    const auth = getRequestAuth(req);
     return {
       albumId, tagPaths,
+      tagScope: auth?.authenticated && auth.currentUser
+        ? () => ({ allowed: getAllowedLibraryIds(req), unlocked: readCurrentUnlocks(req) })
+        : undefined,
       assertAllowed: () => {
         if (!sessionStillCurrent(req) || (albumId && albumHasUnauthorizedMedia(db, [albumId], getAllowedLibraryIds(req), readCurrentUnlocks(req)))) {
           throw new FolderOperationError('导入权限已变化', 403);

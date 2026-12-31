@@ -27,7 +27,7 @@ SELECT
         SELECT GROUP_CONCAT(t.path, ' ')
         FROM media_tags mt
         JOIN tags t ON t.id = mt.tag_id
-        WHERE mt.media_id = m.id
+        WHERE mt.media_id = m.id AND t.space = 'shared'
       ),
       ''
     ) || ' ' ||

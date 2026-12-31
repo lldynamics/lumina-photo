@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { FolderPlus } from 'lucide-react';
 import { formatFolderKey, type FlatAlbumOption, type FlatFolderOption } from '../../lib/folderTree';
+import { selectedTag, typedTag, type TagEdit } from '../../lib/tagEdits';
+import { tagLabelMap } from '../../lib/tagSpaces';
 import type { TagItem } from '../../lib/types';
 import { SegmentedControl } from './ui';
 
@@ -176,12 +178,16 @@ export const AlbumPickerList: React.FC<{
 
 export const TagPickerContent: React.FC<{
   tags: TagItem[];
+  tagSpacesSupported?: boolean;
   variant: 'popover' | 'sheet';
-  onApplyTag: (action: 'addTag' | 'removeTag', tagPath: string) => void | Promise<void>;
-}> = ({ tags, variant, onApplyTag }) => {
+  onApplyTag: (action: 'addTag' | 'removeTag', edit: TagEdit) => void | Promise<void>;
+}> = ({ tags, tagSpacesSupported = false, variant, onApplyTag }) => {
   const [mode, setMode] = useState<'add' | 'remove'>('add');
   const [input, setInput] = useState('');
   const isSheet = variant === 'sheet';
+  const draft = typedTag(input, tags, tagSpacesSupported);
+  const labels = React.useMemo(() => tagLabelMap(tags), [tags]);
+  const choose = (tag: TagItem) => onApplyTag(mode === 'add' ? 'addTag' : 'removeTag', selectedTag(tag, tagSpacesSupported));
 
   return (
     <div className={isSheet ? 'space-y-2' : 'space-y-1.5'}>
@@ -198,14 +204,14 @@ export const TagPickerContent: React.FC<{
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            const clean = input.trim();
-            if (!clean) return;
+            if (!draft.edit) return;
             setInput('');
-            await onApplyTag('addTag', clean);
+            await onApplyTag('addTag', draft.edit);
           }}
           className={isSheet ? 'flex gap-1.5' : 'flex gap-1'}
         >
           <input
+            aria-label="新标签" autoComplete="off"
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder={isSheet ? '输入新标签，如 旅行/海边' : '输入如 旅行/京都...'}
@@ -215,17 +221,18 @@ export const TagPickerContent: React.FC<{
                 : 'flex-1 text-xs px-2 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 outline-none'
             }
           />
-          <button type="submit" className={isSheet ? 'px-3 py-2 rounded-xl bg-emerald-600 text-white font-medium' : 'px-2 py-1 rounded-lg text-xs bg-emerald-600 text-white'}>
+          <button type="submit" disabled={!draft.edit} className={isSheet ? 'px-3 py-2 rounded-xl bg-emerald-600 text-white font-medium' : 'px-2 py-1 rounded-lg text-xs bg-emerald-600 text-white'}>
             添加
           </button>
         </form>
       )}
+      {mode === 'add' && draft.error && <p role="status" className="text-xs text-amber-700 dark:text-amber-300">{draft.error}</p>}
       {isSheet ? (
         tags.length > 0 && (
           <div className="flex flex-wrap gap-1.5">
             {tags.map((t) => (
-              <button key={t.id} type="button" onClick={() => void onApplyTag(mode === 'add' ? 'addTag' : 'removeTag', t.path)} className="px-2.5 py-1 rounded-full border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800">
-                {mode === 'remove' ? '− ' : '+ '}#{t.path}
+              <button key={t.id} type="button" onClick={() => void choose(t)} className="max-w-full break-all px-2.5 py-1 rounded-full border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800">
+                {mode === 'remove' ? '− ' : '+ '}{labels.get(t.id)}
               </button>
             ))}
           </div>
@@ -233,8 +240,8 @@ export const TagPickerContent: React.FC<{
       ) : (
         <div className="max-h-48 overflow-y-auto space-y-0.5">
           {tags.map((t) => (
-            <button key={t.id} type="button" onClick={() => void onApplyTag(mode === 'add' ? 'addTag' : 'removeTag', t.path)} className="w-full text-left px-2 py-1.5 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded truncate flex items-center justify-between">
-              <span>{mode === 'remove' ? '− ' : '+ '}#{t.path}</span>
+            <button key={t.id} type="button" onClick={() => void choose(t)} className="w-full text-left px-2 py-1.5 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded flex items-center justify-between">
+              <span className="break-all">{mode === 'remove' ? '− ' : '+ '}{labels.get(t.id)}</span>
               <span className="text-zinc-400">{t.itemCount}</span>
             </button>
           ))}

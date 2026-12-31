@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 import Network
 import Photos
@@ -106,6 +107,132 @@ struct UploadRedirectPolicy: Sendable {
     func allowsBackground(_ url: URL?) -> Bool {
         guard let key = origin(url) else { return false }
         return !redirected.contains(key)
+    }
+}
+
+/// One authenticated reservation and one bounded AES-GCM frame per background PUT.
+/// Only Request goes to the foreground ticket endpoint. The background task
+/// receives the encrypted file, never the client's private key or the original.
+struct SealedUpload: Sendable {
+    static let maxBytes = 16 * 1024 * 1024
+    static let overhead = 12 + 16
+    static let consentKey = "lumina.upload.sealedBackgroundScopes.v1"
+
+    // A running queue may outlive a change to the switch. Check the live
+    // receiver-specific consent again at handoff, independently of its pin.
+    static func isConfirmed(scope: String, defaults: UserDefaults = .standard) -> Bool {
+        isHex32(scope) && defaults.stringArray(forKey: consentKey)?.contains(scope) == true
+    }
+
+    struct Request: Encodable, Sendable {
+        let path: String
+        let bytes: Int
+        let sha256: String
+        let clientKey: String
+    }
+
+    enum Failure: Error { case invalidKey, invalidRequest, invalidTicket, changedSource, invalidFrame }
+
+    let request: Request
+    private let serverID: String
+    private let targetID: String
+    private let sharedSecret: SharedSecret
+
+    private static func receiver(_ encoded: String) throws -> Curve25519.KeyAgreement.PublicKey {
+        guard encoded.utf8.count == 44, let raw = Data(base64Encoded: encoded),
+              raw.count == 32, raw.base64EncodedString() == encoded, raw.contains(where: { $0 != 0 })
+        else { throw Failure.invalidKey }
+        return try Curve25519.KeyAgreement.PublicKey(rawRepresentation: raw)
+    }
+
+    private static func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func fingerprint(serverKey: String) throws -> String {
+        digest(try receiver(serverKey).rawRepresentation)
+    }
+
+    private static func isHex32(_ text: String) -> Bool {
+        text.utf8.count == 64 && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    static func isValidTicket(_ ticket: String) -> Bool { isHex32(ticket) }
+
+    // Construct a new request instead of stripping selected headers from
+    // the authenticated foreground request. Only the ticket can travel with it.
+    func backgroundRequest(base: URL, ticket: String, allowsCellular: Bool) throws -> URLRequest {
+        guard Self.isValidTicket(ticket) else { throw Failure.invalidTicket }
+        guard base.scheme?.lowercased() == "https", let host = base.host, !host.isEmpty,
+              base.user == nil, base.password == nil, base.query == nil, base.fragment == nil
+        else { throw Failure.invalidRequest }
+        var put = URLRequest(url: base.appending(path: "v1/bound/sealed/" + ticket),
+                             cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 600)
+        put.httpMethod = "PUT"
+        put.httpShouldHandleCookies = false
+        put.allowsCellularAccess = allowsCellular
+        put.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        put.setValue(String(request.bytes + Self.overhead), forHTTPHeaderField: "Content-Length")
+        return put
+    }
+
+    private static func isChunk(_ path: String) -> Bool {
+        let pattern = #"^uploads/[a-f0-9]{64}-[1-9][0-9]{0,10}(?:-[a-f0-9]{32})?/(?:0|[1-9][0-9]{0,3})\z"#
+        guard path.utf8.count <= 128, path.range(of: pattern, options: .regularExpression) != nil,
+              let index = path.split(separator: "/").last.flatMap({ Int($0) }) else { return false }
+        return index < 4096
+    }
+
+    init(serverKey: String, serverID: String, targetID: String, path: String, bytes: Int, sha256: String,
+         clientKey: Curve25519.KeyAgreement.PrivateKey = .init()) throws {
+        guard UUID(uuidString: serverID) != nil, Self.isHex32(targetID), Self.isHex32(sha256),
+              (1...Self.maxBytes).contains(bytes), path == "objects/" + sha256 || Self.isChunk(path)
+        else { throw Failure.invalidRequest }
+        self.serverID = serverID
+        self.targetID = targetID
+        request = Request(path: path, bytes: bytes, sha256: sha256, clientKey: clientKey.publicKey.rawRepresentation.base64EncodedString())
+        sharedSecret = try clientKey.sharedSecretFromKeyAgreement(with: Self.receiver(serverKey))
+    }
+
+    // The deterministic frame primitive is also checked against a Node.js
+    // reference vector. The file writer always supplies a fresh random nonce.
+    func frame(_ plaintext: Data, ticket: String, nonce: AES.GCM.Nonce) throws -> Data {
+        try Task.checkCancellation()
+        guard Self.isValidTicket(ticket) else { throw Failure.invalidTicket }
+        guard plaintext.count == request.bytes, Self.digest(plaintext) == request.sha256 else { throw Failure.changedSource }
+        var salt = Data(capacity: 32)
+        var start = ticket.startIndex
+        while start < ticket.endIndex {
+            let end = ticket.index(start, offsetBy: 2)
+            guard let byte = UInt8(ticket[start..<end], radix: 16) else { throw Failure.invalidTicket }
+            salt.append(byte)
+            start = end
+        }
+        let key = sharedSecret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt,
+                                                       sharedInfo: Data("lumina-sealed-upload-v1".utf8), outputByteCount: 32)
+        let fields = [ticket, serverID, targetID, request.path, String(request.bytes), request.sha256]
+        try Task.checkCancellation()
+        let box = try AES.GCM.seal(plaintext, using: key, nonce: nonce, authenticating: Data(fields.joined(separator: "\n").utf8))
+        guard let combined = box.combined, combined.count == request.bytes + Self.overhead else { throw Failure.invalidFrame }
+        return combined
+    }
+
+    func seal(file: URL, ticket: String, to output: URL) throws {
+        try Task.checkCancellation()
+        guard Self.isValidTicket(ticket) else { throw Failure.invalidTicket }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var plaintext = Data(capacity: request.bytes)
+        while plaintext.count < request.bytes {
+            try Task.checkCancellation()
+            guard let block = try handle.read(upToCount: request.bytes - plaintext.count), !block.isEmpty
+            else { throw Failure.changedSource }
+            plaintext.append(block)
+        }
+        if let tail = try handle.read(upToCount: 1), !tail.isEmpty { throw Failure.changedSource }
+        let encrypted = try frame(plaintext, ticket: ticket, nonce: AES.GCM.Nonce())
+        try Task.checkCancellation()
+        try encrypted.write(to: output, options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
     }
 }
 
