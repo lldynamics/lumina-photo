@@ -137,12 +137,17 @@ test('NAS archive and every regular file are readable by a different container u
   fs.mkdirSync(path.dirname(path.join(root,format)),{recursive:true});
   fs.copyFileSync(new URL('../../scripts/database-snapshot.mjs',import.meta.url),path.join(root,command));
   fs.copyFileSync(new URL('../src/db/snapshotFormat.mjs',import.meta.url),path.join(root,format));
+  const native = ['server','devices','receipts','transferSigning','sealedUploads','httpsServer','recoverChunks','legacyReceiptAudit']
+    .map(module => 'mobile/nas/'+module+'.mjs');
+  fs.mkdirSync(path.join(root,'mobile/nas'),{recursive:true});
+  for (const file of native) fs.copyFileSync(new URL('../../'+file,import.meta.url),path.join(root,file));
+  fs.writeFileSync(path.join(root,'mobile/nas/private.key'),'do not package');
   const archive = execFileSync('python3',[script],{encoding:'utf8'}).trim();
   assert.equal(fs.statSync(archive).mode & 0o777,0o644);
   const check = [
     'import sys, zipfile, hashlib, pathlib',
     'z=zipfile.ZipFile(sys.argv[1])',
-    'assert len(z.infolist())==5',
+    'assert len(z.infolist())==3+len(sys.argv[3:])',
     'assert {f.filename.split("/",1)[1] for f in z.infolist()}=={"server/dist/index.js","web/dist/index.html","SHA256SUMS.txt",*sys.argv[3:]}',
     'assert all((f.external_attr>>16)==0o100644 and f.compress_type==zipfile.ZIP_DEFLATED for f in z.infolist())',
     'name=next(n for n in z.namelist() if n.endswith("/SHA256SUMS.txt"))',
@@ -155,7 +160,9 @@ test('NAS archive and every regular file are readable by a different container u
     '    target.write_bytes(z.read(name.split("/")[0]+"/"+key))',
   ].join('\n');
   const offline = path.join(root,'offline');
-  execFileSync('python3',['-c',check,archive,offline,command,format]);
+  execFileSync('python3',['-c',check,archive,offline,command,format,...native]);
+  execFileSync(process.execPath,['--input-type=module','-e',
+    'await Promise.all(process.argv.slice(2).map(name=>import("./"+name)))','offline-import',...native],{cwd:offline});
   // The archive-only restore tool must not need a checkout, application server or installed dependencies.
   const source = path.join(root, 'source');
   fs.mkdirSync(source);

@@ -15,6 +15,7 @@ import { extractMediaMetadata, readPhotoDateForMigration } from '../metadata.js'
 import { resolveSafeMediaPath } from '../osTrash.js';
 import { detachTrashedRecord, matchesTrashHash } from '../trashIdentity.js';
 import type { ScanCatalog } from './catalog.js';
+import type { PairingResult } from './livePhotos.js';
 import type { PairedDiscoveredFile, PendingLivePair, PendingUpsert, ScanSession } from './types.js';
 
 function metadataQueue(scan: ScanSession) {
@@ -44,7 +45,7 @@ function metadataQueue(scan: ScanSession) {
     motionMtime?: number;
   }> = [];
   const flushMetaUpdates = () => {
-    if (pendingMetaUpdates.length === 0 || !stillMounted()) return;
+    if (pendingMetaUpdates.length === 0 || scan.stopped() || !stillMounted()) return;
     const nowIso = new Date().toISOString();
     withTransaction(db, () => {
       for (const u of pendingMetaUpdates) {
@@ -91,10 +92,12 @@ async function migrateDates(
       legacyDates,
       Math.min(4, cfg.scanConcurrency),
       async ({ id, file }) => {
+        if (scan.stopped()) return;
         try {
           const date = await readPhotoDateForMigration(file.absPath);
           const current = await fsPromises.lstat(file.absPath, { bigint: true });
           if (
+            scan.stopped() ||
             !current.isFile() ||
             fileRevision(current) !== fileRevision(file.stat) ||
             !stillMounted()
@@ -127,7 +130,7 @@ interface DiscoveryOptions {
   reconnect: boolean;
   forcePrune?: boolean;
   verifyIndex?: boolean;
-  pair(files: DiscoveredFile[], pending: PendingLivePair[]): Promise<PairedDiscoveredFile[]>;
+  pair(files: DiscoveredFile[], pending: PendingLivePair[]): Promise<PairingResult>;
   onFile(folderPath: string): void;
   onDirectory(): void;
 }
@@ -155,6 +158,7 @@ export async function collectChanges(
     : null;
   const legacyDates: Array<{ id: number; file: DiscoveredFile }> = [];
   const seenRelPaths = new Set<string>();
+  const deferredRelPaths = new Set<string>();
   const changedMotions: PairedDiscoveredFile[] = [];
   const pendingUpserts: PendingUpsert[] = [];
   const trashProof = db.prepare(
@@ -165,11 +169,20 @@ export async function collectChanges(
   const rememberFaceHash = db.prepare(`UPDATE media SET full_hash=? WHERE id=? AND full_hash IS NULL
     AND indexed_file_revision=? AND deleted_at IS NULL`);
   for (const filesInDir of byDir.values()) {
-    const paired = await opts.pair(filesInDir, pendingPairs);
+    if (scan.stopped()) return;
+    const { paired, deferred } = await opts.pair(filesInDir, pendingPairs);
+    // A cancelled probe leaves unexamined movies in the unpaired list.
+    // Do not interpret that partial result as a request to split a Live Photo.
+    if (scan.stopped()) return;
+    for (const relPath of deferred) {
+      seenRelPaths.add(relPath);
+      deferredRelPaths.add(relPath);
+    }
     const independentMovies = new Set(
       paired.filter((file) => file.classified.mediaType === 'video').map((file) => file.relPath),
     );
     for (const f of paired) {
+      if (scan.stopped()) return;
       seenRelPaths.add(f.relPath);
       scan.progress.scannedFiles++;
       scan.progress.currentFile = f.filename;
@@ -219,7 +232,12 @@ export async function collectChanges(
         } catch {
           continue;
         }
-        if (replaced && stillMounted() && detachTrashedRecord(db, prev.id, f.relPath)) {
+        if (
+          replaced &&
+          !scan.stopped() &&
+          stillMounted() &&
+          detachTrashedRecord(db, prev.id, f.relPath)
+        ) {
           pendingUpserts.push({ existingId: null, file: f });
           if (f.motionHash) changedMotions.push(f);
         }
@@ -301,7 +319,12 @@ export async function collectChanges(
             // Upgrade old face annotations once, while the indexed bytes are still verifiable.
             if (prev.fileRevision === revision && needsFaceHash.has(prev.id)) {
               const verified = await fileIdentity(f.absPath).catch(() => null);
-              if (verified && fileRevision(verified.stat) === revision && stillMounted()) {
+              if (
+                verified &&
+                fileRevision(verified.stat) === revision &&
+                !scan.stopped() &&
+                stillMounted()
+              ) {
                 rememberFaceHash.run(verified.hash, prev.id, revision);
               }
             }
@@ -318,6 +341,7 @@ export async function collectChanges(
                   .lstat(f.absPath, { bigint: true })
                   .catch(() => null);
                 if (
+                  scan.stopped() ||
                   !meta ||
                   !current?.isFile() ||
                   fileRevision(current) !== revision ||
@@ -398,7 +422,7 @@ export async function collectChanges(
   }
 
   flushMetaUpdates();
-  if (!stillMounted()) return;
+  if (scan.stopped() || !stillMounted()) return;
   if (legacyDates.length) await migrateDates(scan, legacyDates);
-  return { seenRelPaths, pendingUpserts, changedMotions, pendingPairs };
+  return { seenRelPaths, deferredRelPaths, pendingUpserts, changedMotions, pendingPairs };
 }

@@ -26,6 +26,16 @@ def main():
         raise SystemExit("缺少配套数据库快照格式模块，请重新构建服务端")
     files[command.as_posix()] = (root / command).read_bytes()
 
+    # Include only the native runtime and offline tools. A local receiver
+    # directory may also contain credentials, fixtures or private logs.
+    for module in ("server", "devices", "receipts", "transferSigning", "sealedUploads",
+                   "httpsServer", "recoverChunks", "legacyReceiptAudit"):
+        rel = Path("mobile/nas") / (module + ".mjs")
+        source = root / rel
+        if source.resolve() != root / rel or not source.is_file():
+            raise SystemExit(f"缺少独立接收器模块或路径不安全 {rel}")
+        files[rel.as_posix()] = source.read_bytes()
+
     manifest = "".join(f"{sha256(data).hexdigest()}  {name}\n" for name, data in files.items())
     release = "Lumina-Release-" + sha256(manifest.encode()).hexdigest()[:16]
     output = root / "dist" / "nas"

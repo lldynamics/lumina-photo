@@ -15,6 +15,7 @@ import { computeQuickHash, fileIdentity, fileMtimeMs, fileRevision } from '../sr
 import { rootIdentity } from '../src/media/libraryRoots.js';
 import { exiftool } from '../src/media/metadata.js';
 import { ScanManager } from '../src/media/scanner.js';
+import type { LivePhotoPairing } from '../src/media/scan/livePhotos.js';
 import { AutoIngestManager } from '../src/media/autoIngest.js';
 import { ImportSource } from '../src/media/importSource.js';
 import { discoverUnitsInDirectory } from '../src/media/importer.js';
@@ -470,6 +471,132 @@ async function livePhotoBytes(lib: string) {
   execFileSync(FFMPEG_BIN,['-loglevel','error','-f','lavfi','-i','color=teal:s=80x60:d=1','-c:v','libx264',file]);
   return {photo,movie:await readFile(file)};
 }
+
+async function indexedLivePhoto(t: TestContext, recordedMovie?: Buffer) {
+  const base = await fixture(t);
+  const {lib,db,record} = base;
+  const {photo,movie:sample} = await livePhotoBytes(lib);
+  const movie = recordedMovie ?? sample;
+  const still = path.join(lib,'pair.jpg'), motion = path.join(lib,'pair.mov');
+  await writeFile(still,photo);
+  await writeFile(motion,movie);
+  await record(1,'pair.jpg');
+  const original = await fileIdentity(motion);
+  db.prepare("UPDATE media SET live_photo_rel_path='pair.mov',live_photo_size=? WHERE id=1").run(movie.length);
+  db.prepare('INSERT INTO live_fingerprints(media_id,motion_hash,mtime_ms,file_revision) VALUES(1,?,?,?)')
+    .run(original.hash,fileMtimeMs(original.stat),fileRevision(original.stat));
+  const rows = () => db.prepare(`SELECT id,rel_path,live_photo_rel_path,live_photo_size,full_hash,indexed_file_revision,
+    missing_since,motion_hash,file_revision FROM media LEFT JOIN live_fingerprints ON media.id=media_id
+    ORDER BY media.id`).all().map(row=>({...row}));
+  return {...base,still,motion,rows};
+}
+
+test('stopping during Live Photo pairing leaves the verified still and motion intact', async t => {
+  const {db,manager,cfg,still,motion,rows} = await indexedLivePhoto(t);
+  const before = rows();
+  // A restore may change both filesystem revisions without changing either file.
+  for (const file of [still,motion]) await utimes(file,123456,123456);
+  const pairing = (manager as unknown as {livePhotos:LivePhotoPairing}).livePhotos;
+  const pair = pairing.pairLivePhotos.bind(pairing);
+  let stopping: Promise<void> | undefined;
+  t.mock.method(pairing,'pairLivePhotos',async (...args: Parameters<typeof pair>) => {
+    stopping = manager.stopAll();
+    return pair(...args);
+  },{times:1});
+  await manager.queueLibraryScan(1);
+  assert.ok(stopping);
+  await stopping;
+  assert.deepEqual(rows(),before);
+
+  const next = new ScanManager(db,cfg);
+  t.mock.method(next,'processPendingThumbnails',async () => {});
+  try { await next.queueLibraryScan(1); } finally { await next.stopAll(); }
+  assert.deepEqual(rows(),[{...before[0],
+    indexed_file_revision:fileRevision(await stat(still,{bigint:true})),
+    file_revision:fileRevision(await stat(motion,{bigint:true})),
+  }]);
+});
+
+for (const failure of ['unreadable','changed']) test('Live Photo scan defers an unstable motion track: ' + failure, async t => {
+  const {db,manager,photo,motion,rows,afterWalk} = await indexedLivePhoto(t);
+  if (failure === 'unreadable') db.exec("UPDATE media SET missing_since='2025-12-01' WHERE id=1");
+  const before = rows();
+  const pair = () => rows().filter(row => row.rel_path !== 'sibling.jpg');
+  await utimes(motion,123456,123456);
+  await photo('sibling.jpg','navy');
+  let interrupted = false;
+  afterWalk(() => {
+    if (failure === 'changed') {
+      fs.utimesSync(motion,123457,123457);
+      interrupted = true;
+      return;
+    }
+    const original = fs.promises.open;
+    t.mock.method(fs.promises,'open',async (...args: Parameters<typeof original>) => {
+      if (args[0] === motion && !interrupted) {
+        interrupted = true;
+        throw new Error('temporary motion read failure');
+      }
+      return original(...args);
+    });
+  });
+  await manager.queueLibraryScan(1,{forcePrune:true});
+  assert.ok(interrupted);
+  assert.deepEqual(pair(),before);
+  assert.ok(db.prepare("SELECT id FROM media WHERE rel_path='sibling.jpg'").get());
+  await manager.queueLibraryScan(1,{forcePrune:true});
+  assert.deepEqual(pair(),[{...before[0],missing_since:null,file_revision:fileRevision(await stat(motion,{bigint:true}))}]);
+});
+
+test('an inconclusive Live Photo probe cannot replace the last verified motion fingerprint', async t => {
+  const {manager,motion,rows} = await indexedLivePhoto(t);
+  const before = rows();
+  const original = await readFile(motion);
+  for (const broken of [Buffer.from('not a complete video'),Buffer.alloc(original.length)]) {
+    await writeFile(motion,broken);
+    await manager.queueLibraryScan(1,{forcePrune:true});
+    assert.deepEqual(rows(),before);
+  }
+  await writeFile(motion,original);
+  await utimes(motion,123456,123456);
+  await manager.queueLibraryScan(1,{forcePrune:true});
+  assert.deepEqual(rows(),[{...before[0],file_revision:fileRevision(await stat(motion,{bigint:true}))}]);
+});
+
+test('an inconclusive Live Photo probe accepts a byte-identical restored track', async t => {
+  // Simulate an established format the current metadata reader cannot recognize.
+  const {db,manager,motion,rows} = await indexedLivePhoto(t,Buffer.from('opaque legacy motion'));
+  db.exec("UPDATE media SET missing_since='2025-12-01' WHERE id=1");
+  const before = rows();
+  await utimes(motion,123456,123456);
+  await manager.queueLibraryScan(1,{forcePrune:true});
+  assert.deepEqual(rows(),[{...before[0],missing_since:null,file_revision:fileRevision(await stat(motion,{bigint:true}))}]);
+});
+
+test('an unrelated replacement movie only splits a Live Photo after a stable probe', async t => {
+  const {manager,motion,rows,afterWalk} = await indexedLivePhoto(t);
+  const before = rows();
+  execFileSync(FFMPEG_BIN,['-loglevel','error','-y','-f','lavfi','-i','color=red:s=80x60:r=2:d=8','-c:v','libx264',motion]);
+  afterWalk(() => fs.utimesSync(motion,123456,123456));
+  await manager.queueLibraryScan(1);
+  assert.deepEqual(rows(),before);
+  await manager.queueLibraryScan(1);
+  const separate = rows();
+  assert.deepEqual(separate.map(row => row.rel_path),['pair.jpg','pair.mov']);
+  assert.equal(separate[0].live_photo_rel_path,null);
+  assert.equal(separate[0].motion_hash,null);
+});
+
+test('a manual Live Photo split stays separate on the next scan', async t => {
+  const {db,manager,rows} = await indexedLivePhoto(t);
+  db.exec(`UPDATE media SET live_split=1,live_photo_rel_path=NULL,live_photo_size=NULL WHERE id=1;
+    DELETE FROM live_fingerprints WHERE media_id=1`);
+  await manager.queueLibraryScan(1);
+  const separate = rows();
+  assert.deepEqual(separate.map(row => row.rel_path),['pair.jpg','pair.mov']);
+  assert.equal(separate[0].live_photo_rel_path,null);
+  assert.equal(separate[0].motion_hash,null);
+});
 
 for (const curated of [false,true]) test('returning Live Photo reconciles an independently scanned movie, curated=' + curated, async t => {
   const {lib,db,manager} = await fixture(t);

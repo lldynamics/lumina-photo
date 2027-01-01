@@ -1,3 +1,4 @@
+import fsPromises from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../../config.js';
 import { type DiscoveredFile, mapWithConcurrency } from '../libraryWalk.js';
@@ -5,6 +6,16 @@ import { livePairCandidates } from '../formats.js';
 import { fileIdentity, fileKeyIno, fileMtimeMs, fileRevision } from '../hash.js';
 import { isLikelyLivePhotoPair } from '../metadata.js';
 import type { ExistingMediaSummary, PairedDiscoveredFile, PendingLivePair } from './types.js';
+
+export interface PairingResult {
+  paired: PairedDiscoveredFile[];
+  deferred: Set<string>;
+}
+
+async function unchanged(file: DiscoveredFile) {
+  const current = await fsPromises.lstat(file.absPath, { bigint: true }).catch(() => null);
+  return current?.isFile() && fileRevision(current) === fileRevision(file.stat);
+}
 
 export class LivePhotoPairing {
   private readonly nonLivePairCache = new Set<string>();
@@ -42,7 +53,7 @@ export class LivePhotoPairing {
     filesInDir: DiscoveredFile[],
     existingMap: Map<string, ExistingMediaSummary>,
     pendingPairs: PendingLivePair[],
-  ): Promise<PairedDiscoveredFile[]> {
+  ): Promise<PairingResult> {
     const byStem = new Map<string, DiscoveredFile[]>();
     for (const f of filesInDir) {
       const list = byStem.get(f.stemLower) ?? [];
@@ -53,6 +64,7 @@ export class LivePhotoPairing {
     const candidates: Array<{
       photo: DiscoveredFile;
       mov: DiscoveredFile;
+      established: boolean;
       independentMovie: ExistingMediaSummary | undefined;
       known: string | null;
       negCacheKey: string;
@@ -74,8 +86,9 @@ export class LivePhotoPairing {
         prev?.fileKey === `${photo.stat.dev}:${photo.stat.ino}` ||
         (fileKeyIno(prev?.fileKey) === String(photo.stat.ino) &&
           prev?.fileSize === Number(photo.stat.size));
+      const established = prev?.livePhotoRelPath === mov.relPath;
       const known =
-        prev?.livePhotoRelPath === mov.relPath &&
+        established &&
         prev.livePhotoSize === Number(mov.stat.size) &&
         prev.mtimeMs === Math.round(fileMtimeMs(photo.stat)) &&
         photoKeyMatches &&
@@ -84,23 +97,30 @@ export class LivePhotoPairing {
           ? prev.motionHash
           : null;
       const negCacheKey = `${photo.absPath}\0${fileRevision(photo.stat)}\0${fileRevision(mov.stat)}`;
-      if (!known && this.nonLivePairCache.has(negCacheKey)) continue;
-      candidates.push({ photo, mov, independentMovie, known, negCacheKey });
+      if (!established && this.nonLivePairCache.has(negCacheKey)) continue;
+      candidates.push({ photo, mov, established, independentMovie, known, negCacheKey });
     }
 
+    // A failed or stale probe is not evidence that a verified pair was split.
+    // Keep both paths visible to missing-file checks but leave their rows alone.
+    const deferred = new Set<string>();
+    const defer = (photo: DiscoveredFile, movie: DiscoveredFile) => {
+      deferred.add(photo.relPath);
+      deferred.add(movie.relPath);
+      return null;
+    };
     const probed = await mapWithConcurrency(
       candidates,
       Math.min(4, this.cfg.scanConcurrency),
       async (c) => {
         if (this.stopping()) return null;
-        if (!c.known) {
+        let motionHash = c.known;
+        if (!motionHash) {
           const isPair = await isLikelyLivePhotoPair(c.photo.absPath, c.mov.absPath);
-          if (
-            isPair === null &&
-            existingMap.get(c.photo.relPath)?.livePhotoRelPath !== c.mov.relPath
-          )
-            return null;
+          if (isPair === null && !c.established) return null;
           if (isPair === false) {
+            if (c.established && (!(await unchanged(c.mov)) || !(await unchanged(c.photo))))
+              return defer(c.photo, c.mov);
             this.nonLivePairCache.add(c.negCacheKey);
             if (this.nonLivePairCache.size > 20_000) {
               const oldest = this.nonLivePairCache.values().next().value;
@@ -108,11 +128,13 @@ export class LivePhotoPairing {
             }
             return null;
           }
-        }
-        let motionHash = c.known;
-        if (!motionHash) {
           const identity = await fileIdentity(c.mov.absPath).catch(() => null);
-          if (!identity || fileRevision(identity.stat) !== fileRevision(c.mov.stat)) return null;
+          if (!identity || fileRevision(identity.stat) !== fileRevision(c.mov.stat))
+            return c.established ? defer(c.photo, c.mov) : null;
+          // An unreadable video header can mean a partial replacement. Only
+          // the original bytes can keep an existing pair without a fresh probe.
+          if (isPair === null && identity.hash !== existingMap.get(c.photo.relPath)?.motionHash)
+            return defer(c.photo, c.mov);
           motionHash = identity.hash;
         }
         return { ...c, motionHash };
@@ -150,7 +172,11 @@ export class LivePhotoPairing {
 
     const pairedRelPaths = new Set(result.map((r) => r.relPath));
     for (const f of filesInDir) {
-      if (pairedRelPaths.has(f.relPath) || consumedVideos.has(f.relPath)) {
+      if (
+        pairedRelPaths.has(f.relPath) ||
+        consumedVideos.has(f.relPath) ||
+        deferred.has(f.relPath)
+      ) {
         continue;
       }
       result.push({
@@ -160,6 +186,6 @@ export class LivePhotoPairing {
       });
     }
 
-    return result;
+    return { paired: result, deferred };
   }
 }

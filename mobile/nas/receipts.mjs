@@ -1,8 +1,9 @@
 import { debuglog } from 'node:util';
+import {execFileSync} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
-import {constants} from 'node:fs';
-import {mkdir, lstat, realpath, link, unlink, rename, open, writeFile, copyFile, utimes} from 'node:fs/promises';
-import {basename, dirname, extname, join, relative} from 'node:path';
+import {constants, existsSync} from 'node:fs';
+import {mkdir, lstat, realpath, link, unlink, rename, open, readdir, writeFile, copyFile, utimes} from 'node:fs/promises';
+import {basename, dirname, extname, isAbsolute, join, relative, sep} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {MAX_PROOF_MS, signTransfer, validTransfer} from './transferSigning.mjs';
 
@@ -158,6 +159,78 @@ async function stableId(root) {
   return id;
 }
 
+// Match the stable Linux volume identifiers used by gallery libraryRoots.
+// Neither a recycled dev_t nor an inode alone identifies the original volume.
+async function continuitySource(root,syntheticOnly) {
+  const handle=await open(root.dir,constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const current=await handle.stat({bigint:true});
+    if (!current.isDirectory() || current.ino !== BigInt(root.ino) || current.dev !== BigInt(root.dev)) throw new Error();
+    if (syntheticOnly === true) return 'synthetic-' + root.dev + ':' + root.ino;
+    if (process.platform !== 'linux') throw new Error();
+    const stat=existsSync('/usr/bin/stat') ? '/usr/bin/stat' : '/bin/stat';
+    const result=execFileSync(stat,['-f','-c','%t %i','/proc/self/fd/3'],{
+      encoding:'utf8',stdio:['ignore','pipe','ignore',handle.fd],timeout:2000,killSignal:'SIGKILL',
+    }).trim();
+    if (!/^(?:ef53|58465342|9123683e|2fc12fc1) (?!0+$)[a-f0-9]+$/.test(result)) throw new Error();
+    return 'fsid-' + result.replace(' ','-') + ':' + current.ino;
+  } finally { await handle.close(); }
+}
+
+// New signed-target commits can add files. Only the audited historical set
+// is immutable. Keep its hashes for revalidation on each lookup as well.
+async function legacyManifestIndex(primary,grant) {
+  const dir=join(primary,'manifests');
+  const info=await lstat(dir);
+  if (!info.isDirectory() || info.dev !== (await lstat(primary)).dev || await realpath(dir) !== dir) throw new Error();
+  const index=new Map();
+  for (const name of (await readdir(dir)).sort()) {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+    const entry=await loadJSON(join(dir,name));
+    if (!entry || entry.receiptId !== name.slice(0,-5)) throw new Error();
+    if (!Object.hasOwn(entry,'targetLabel')) index.set(entry.receiptId,digest(entry));
+  }
+  if (!index.size || digest([...index]) !== grant.manifestDigest || !sameLocation(info,await lstat(dir))) throw new Error();
+  return index;
+}
+
+// A pre-binding receiver used a human-readable label in its public target
+// digest. An offline audit can pin that exact identity to one signed rule.
+// The grant never substitutes for a device credential, an ACK or a proof.
+export async function checkContinuity(file,primary,backup,exportRoot,targetLabel,syntheticOnly) {
+  if (file === undefined) return;
+  try {
+    if (!exportRoot || typeof targetLabel !== 'string' || !/^[0-9a-f]{64}$/.test(targetLabel) ||
+        !isAbsolute(file) || await realpath(file) !== file ||
+        [primary,backup,exportRoot.dir].some(root=>file === root || file.startsWith(root+sep))) throw new Error();
+    const uid=process.getuid();
+    const parent=await lstat(dirname(file));
+    const info=await lstat(file);
+    if (!parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o077) ||
+        !info.isFile() || info.uid !== uid || (info.mode & 0o7777) !== 0o600 ||
+        info.nlink !== 1 || info.size > 256 * 1024) throw new Error();
+    const grant=await loadJSON(file,info);
+    const after=await lstat(file);
+    if (!sameLocation(info,after) || info.ctimeMs !== after.ctimeMs ||
+        !sameLocation(parent,await lstat(dirname(file))) || !validTransfer('target-continuity-v2',grant) ||
+        Object.keys(grant).length !== 10 || grant.version !== 2 || grant.targetLabel !== targetLabel ||
+        !Array.isArray(grant.devicePins) || !grant.devicePins.every(pin=>typeof pin === 'string' && /^[ar][0-9a-f]{64}$/.test(pin)) ||
+        grant.sourceIdentity !== await continuitySource(exportRoot,syntheticOnly) ||
+        typeof grant.legacyLabel !== 'string' || !grant.legacyLabel || grant.legacyLabel.length > 256 ||
+        grant.legacyLabel.trim() !== grant.legacyLabel || /\p{Cc}/u.test(grant.legacyLabel) ||
+        /^[a-f0-9]{64}$/i.test(grant.legacyLabel)) throw new Error();
+    // Never create a replacement identity, including during --check.
+    const server=await loadJSON(join(primary,'.transfer-server.json'));
+    if (!server || typeof server.id !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(server.id) ||
+        grant.serverId !== server.id ||
+        grant.legacyTargetId !== digest([server.id,grant.legacyLabel,exportRoot.dir,exportRoot.ino]) ||
+        grant.currentTargetId !== digest([server.id,targetLabel,exportRoot.dir,exportRoot.ino])) throw new Error();
+    return {...grant,legacyIndex:await legacyManifestIndex(primary,grant)};
+  } catch {
+    throw new Error('Cannot verify the private target continuity grant');
+  }
+}
+
 function albumPaths(body) {
   const raw = body.albumPaths ?? (body.albumName ? [body.albumName] : []);
   if (!Array.isArray(raw) || raw.length > 256) throw failed(400, 'Invalid albums');
@@ -261,13 +334,19 @@ async function publish(resources, manifest, root, digestFile, reserveSpace, serv
   throw failed(409, 'No free export name');
 }
 
-export async function createReceiptStore({primary, primaryIdentity, manifestsRoot, exportRoot, digestFile, reserveSpace, syntheticOnly, targetLabel, isAuthorized, shutdown}) {
-  const serverId = await stableId(primary);
-  const targetId = digest([serverId, targetLabel ?? '', exportRoot?.dir, exportRoot?.ino]);
+export async function createReceiptStore({primary, primaryIdentity, manifestsRoot, exportRoot, digestFile, reserveSpace, syntheticOnly, targetLabel, isAuthorized, shutdown, continuity:grant}) {
+  // Use the same verified grant as the registry. A file replacement between
+  // storage checks and startup must not select a different device history.
+  if (grant && (await loadJSON(join(primary,'.transfer-server.json')))?.id !== grant.serverId) {
+    throw new Error('Server identity changed during continuity setup');
+  }
+  const serverId = grant?.serverId ?? await stableId(primary);
+  const targetId = grant?.legacyTargetId ?? digest([serverId, targetLabel ?? '', exportRoot?.dir, exportRoot?.ino]);
+  const renewed = grant && await directory(primary,'.renewed-manifests',primaryIdentity.dev);
   const queue = exportRoot && await directory(exportRoot.dir, '.lumina-transfer', exportRoot.dev);
   const replies = queue && await directory(queue, 'acks', exportRoot.dev);
   const storage = new Map();
-  for (const dir of [primary,manifestsRoot,queue,replies].filter(Boolean)) storage.set(dir,await lstat(dir));
+  for (const dir of [primary,manifestsRoot,renewed,queue,replies].filter(Boolean)) storage.set(dir,await lstat(dir));
   if (primaryIdentity) storage.set(primary,primaryIdentity);
   if (exportRoot) storage.set(exportRoot.dir,exportRoot);
   async function assertMounted() {
@@ -288,10 +367,31 @@ export async function createReceiptStore({primary, primaryIdentity, manifestsRoo
     await atomicJSON(queue, 'receiver-status.json', status, assertMounted);
     lastSetup = at;
   }
-  const read = receiptId => loadJSON(join(manifestsRoot, receiptId + '.json'));
+  const read = async receiptId => {
+    const name=receiptId + '.json';
+    const replacement=renewed && await loadJSON(join(renewed,name));
+    const original=await loadJSON(join(manifestsRoot,name));
+    const pin=grant?.legacyIndex.get(receiptId);
+    if (grant && ((pin && (!original || digest(original) !== pin)) ||
+        (!pin && (replacement || (original && !Object.hasOwn(original,'targetLabel')))) ||
+        (replacement && (replacement.restoreOwner ?? null) !== (original?.restoreOwner ?? null)))) {
+      throw failed(503,'Historical receipt changed');
+    }
+    const manifest=replacement ?? original;
+    if (grant && manifest && (manifest.targetId !== targetId || manifest.receiptId !== receiptId ||
+        (replacement && replacement.renewed !== true) ||
+        ((replacement || Object.hasOwn(manifest,'targetLabel')) && manifest.targetLabel !== targetLabel))) {
+      throw failed(503,'Receipt target mismatch');
+    }
+    return manifest;
+  };
+  const legacy = manifest => grant && manifest && !Object.hasOwn(manifest,'targetLabel');
+  const requestName = manifest => /^[a-f0-9]{64}$/.test(manifest.receiptId) && uuid.test(manifest.requestId) &&
+    manifest.requestFile === manifest.receiptId + '-' + manifest.requestId + '.json';
 
   async function status(manifest) {
     if (!queue) return 'disabled';
+    if (legacy(manifest) || !requestName(manifest)) return 'pending';
     try {
       await assertMounted();
       const reply = await loadJSON(join(replies, manifest.requestFile));
@@ -417,12 +517,19 @@ export async function createReceiptStore({primary, primaryIdentity, manifestsRoo
     // A new pairing with the same phone label gets an independent receipt.
     let receiptId = receiptIdentity(targetId, deviceId, resources);
     let prev = await read(receiptId);
-    if (authorizedDevice && prev && prev.restoreOwner !== authorizedDevice) {
+    // A historical receipt cannot be converted to an independent new pairing
+    // by taking the collision fallback. Keep the original manifest immutable.
+    const renewing=legacy(prev) || (renewed && prev && prev.renewed === true);
+    if (renewing && (prev.restoreOwner ?? null) !== (authorizedDevice ?? null)) {
+      throw failed(409,'Receipt owner mismatch');
+    }
+    if (!renewing && authorizedDevice && prev && prev.restoreOwner !== authorizedDevice) {
       receiptId = receiptIdentity(targetId, deviceId, resources, authorizedDevice);
       prev = await read(receiptId);
       if (prev && prev.restoreOwner !== authorizedDevice) throw failed(403, 'Receipt owner mismatch');
     }
-    if (prev) await syncPath(manifestsRoot, true);
+    const destination=renewing ? renewed : manifestsRoot;
+    if (prev) await syncPath(legacy(prev) ? manifestsRoot : destination, true);
     const attrs = {
       receiptId, targetId, targetLabel, deviceId, deviceName, albumPaths:paths, favorite:body.favorite === true,
       filename:typeof body.filename === 'string' ? body.filename.slice(0,255) : null,
@@ -435,21 +542,27 @@ export async function createReceiptStore({primary, primaryIdentity, manifestsRoo
     let settled = previousStatus === 'imported' || previousStatus === 'duplicate';
     const metadataChanged = prev && (prev.favorite !== attrs.favorite || prev.albumName !== attrs.albumName ||
       JSON.stringify(prev.albumPaths) !== JSON.stringify(paths));
-    if (settled && targetLabel && !metadataChanged) {
+    if (renewing || (settled && targetLabel && !metadataChanged)) {
       // A purge removes bindings. Only that positive signal permits re-export:
       // a timeout, lock or trashed item must not silently recreate originals.
       const motion = resources.find(r => r.role === 'live-video');
       const keys = resources.filter(r => ['photo','video','live-photo','raw-photo','adjusted-photo','adjusted-video'].includes(r.role))
         .map(r => r.role === 'live-photo' ? r.sha256 + ':' + motion?.sha256 : r.sha256);
       const answer = await queryCatalog({receiptId, keys}, 8_000);
-      if (!['linked','purged'].includes(answer?.binding)) throw failed(503,'Gallery binding unavailable');
+      if (renewing && answer?.binding === 'purged') throw failed(409,'Historical binding removed');
+      if (!['linked','purged'].includes(answer?.binding)) {
+        throw failed(503,'Gallery binding unavailable');
+      }
       settled = answer.binding === 'linked';
     }
-    const pending = previousStatus === 'pending' && await loadJSON(join(queue, prev.requestFile));
+    if (previousStatus === 'pending' && !legacy(prev) && !requestName(prev)) throw failed(503,'Invalid receipt request');
+    const pending = previousStatus === 'pending' && !legacy(prev) && await loadJSON(join(queue, prev.requestFile));
     if (pending && (!validTransfer('delivery',pending) || pending.requestId !== prev.requestId ||
         pending.receiptId !== receiptId || pending.targetLabel !== targetLabel)) throw failed(503,'Invalid pending delivery');
-    if (prev?.fingerprint === fingerprint && previousStatus !== 'failed' &&
-        (settled || !queue || pending)) {
+    // A fresh binding probe does not acknowledge the last request. Reissue
+    // a lost metadata-only request when neither ACK nor delivery survives.
+    if (!legacy(prev) && prev?.fingerprint === fingerprint && previousStatus !== 'failed' &&
+        ((settled && previousStatus !== 'pending') || !queue || pending)) {
       await assertWritable();
       return summary(prev);
     }
@@ -486,7 +599,11 @@ export async function createReceiptStore({primary, primaryIdentity, manifestsRoo
         // Metadata-only updates target the already linked receipt. Never copy a
         // second original just because the asset joined a different album.
         manifest.metadataOnly = settled || pending?.metadataOnly === true;
-        if (settled || pending) {
+        if (renewing) {
+          // Metadata-only deliveries use these as opaque per-resource labels.
+          // Never sign a path taken from an unsigned historical document.
+          manifest.exportedPaths = resources.map((_,i) => 'renewal/' + receiptId + '-' + i);
+        } else if (settled || pending) {
           const oldByKey = new Map(prev.resources.map((r,i) => [r.role + r.sha256, prev.exportedPaths[i]]));
           manifest.exportedPaths = resources.map(r => oldByKey.get(r.role + r.sha256));
         } else {
@@ -506,7 +623,7 @@ export async function createReceiptStore({primary, primaryIdentity, manifestsRoo
       // transfer a previous receipt to a different device, including legacy receipts.
       const restoreOwner = prev ? prev.restoreOwner ?? null : authorizedDevice ?? null;
       await assertWritable();
-      await atomicJSON(manifestsRoot, receiptId + '.json', {...manifest, restoreOwner}, assertWritable);
+      await atomicJSON(destination, receiptId + '.json', {...manifest, restoreOwner, ...(renewing ? {renewed:true} : {})}, assertWritable);
       return summary(manifest);
     } finally {
       // Keep the scan barrier until every newly linked file is rolled back.

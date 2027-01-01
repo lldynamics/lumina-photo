@@ -837,12 +837,12 @@ export class ScanManager extends EventEmitter {
       onDirectory: () => this.emitProgress(false),
     });
     if (!changes || this.stopping || !stillMounted()) return;
-    const { seenRelPaths, pendingUpserts, changedMotions, pendingPairs } = changes;
+    const { seenRelPaths, deferredRelPaths, pendingUpserts, changedMotions, pendingPairs } = changes;
     if (identityChanged && (seenRelPaths.size || catalog.existingMap.size === 0)) {
       this.db.prepare('UPDATE libraries SET root_identity = ? WHERE id = ?').run(identity, libraryId);
     }
 
-    const missing = findMissingMedia(scan, catalog, failedDirs, seenRelPaths, pendingUpserts);
+    const missing = findMissingMedia(scan, catalog, failedDirs, seenRelPaths, pendingUpserts, deferredRelPaths);
     const toExtract = await reconcileMoves(scan, pendingUpserts, missing, message => {
       this.state = { ...this.state, status: 'idle', currentFile: null, message };
       this.emitProgress(true);

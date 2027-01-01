@@ -87,6 +87,7 @@ export function findMissingMedia(
   failedDirs: string[],
   seenRelPaths: Set<string>,
   pendingUpserts: PendingUpsert[],
+  deferredRelPaths?: ReadonlySet<string>,
 ) {
   const { db, libraryId, rootPath } = scan;
   const isInsideFailedDir = (folderPath: string): boolean => {
@@ -99,6 +100,8 @@ export function findMissingMedia(
       WHERE id = ? AND library_id = ? AND rel_path = ? AND missing_since = ?`);
     withTransaction(db, () => {
       for (const row of previouslyMissing) {
+        // A deferred pair was seen on disk but has yet to prove it is intact.
+        if (deferredRelPaths?.has(row.relPath)) continue;
         if (!changedIds.has(row.id) && seenRelPaths.has(row.relPath))
           clear.run(row.id, libraryId, row.relPath, row.missingSince);
       }

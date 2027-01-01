@@ -1,6 +1,6 @@
 import { debuglog } from 'node:util';
-import {openDevices,pairingKeyFromFile,pairingLifetime,stagingLease} from './devices.mjs';
-import {createReceiptStore, syncPath} from './receipts.mjs';
+import {checkDeviceRegistry,openDevices,pairingKeyFromFile,pairingLifetime,stagingLease} from './devices.mjs';
+import {checkContinuity, createReceiptStore, syncPath} from './receipts.mjs';
 import {inboxKey} from './transferSigning.mjs';
 import {createSealedUploads,openSealedFrame,sealedFingerprint} from './sealedUploads.mjs';
 import {BlockList,isIP} from 'node:net';
@@ -320,7 +320,7 @@ async function sweepStaging(dir,dev,prefix,depth=0,recoverMarker) {
   }
 }
 
-export async function checkReceiverStorage({primary, backup, exportDir, token, pairingKey, existing, syntheticOnly=false}) {
+export async function checkReceiverStorage({primary, backup, exportDir, token, pairingKey, existing, syntheticOnly=false,continuityFile,targetLabel}) {
   if (typeof token!=='string' || token.length<32) throw new Error('A private bearer token of at least 32 characters is required');
   if (!primary || !backup || !isAbsolute(primary) || !isAbsolute(backup) || (exportDir && !isAbsolute(exportDir)))
     throw new Error('Use absolute primary, backup and export paths');
@@ -375,7 +375,12 @@ export async function checkReceiverStorage({primary, backup, exportDir, token, p
     catalog={index,originals,copies,primaryDev:originalDev.dev,backupDev:backupDev.dev};
   }
 
-  return {p,b,ps,bs,backupObjects,exportRoot,catalog,secret};
+  const grant=await checkContinuity(continuityFile,p,b,exportRoot,targetLabel,syntheticOnly);
+  if (grant && ((!secret && grant.devicePins.length) || !current || !await mountedDirectory(join(p,'objects'),ps.dev))) {
+    throw new Error('Missing pairing key or object storage for continuity');
+  }
+  const registry=grant && await checkDeviceRegistry(p,ps.dev,grant.devicePins);
+  return {p,b,ps,bs,backupObjects,exportRoot,catalog,secret,registry,continuity:grant};
 }
 
 export async function receiver({
@@ -387,17 +392,18 @@ export async function receiver({
   existing,
   exportDir,
   targetLabel,
+  continuityFile,
   minFreeBytes=DEFAULT_MIN_FREE_BYTES,
   trustLoopbackProxy=false,
   trustedProxies,
   pairingTtlDays,
   authMaxFailures=DEFAULT_AUTH_MAX_FAILURES,
   authWindowMs=DEFAULT_AUTH_WINDOW_MS,
-}) {
+}, server=createServer()) {
   if (!syntheticOnly) receiverMode(exportDir, targetLabel);
   const isTrustedProxy = proxyAllowlist(trustedProxies);
-  const {p,b,ps,bs,backupObjects,exportRoot,catalog,secret} = await checkReceiverStorage({
-    primary,backup,exportDir,token,pairingKey,existing,syntheticOnly,
+  const {p,b,ps,bs,backupObjects,exportRoot,catalog,secret,registry,continuity} = await checkReceiverStorage({
+    primary,backup,exportDir,token,pairingKey,existing,syntheticOnly,continuityFile,targetLabel,
   });
   // Check the actual mount roots as well as their filesystem. Never recreate
   // a missing parent. A new directory at the old path needs fresh setup.
@@ -414,13 +420,16 @@ export async function receiver({
   }
   // Existing read-only replicas stay supported.
   if (!await mountedDirectory(backupObjects,bs.dev)) {
+    if (continuity) throw new Error('Backup storage changed during continuity setup');
     await mkdir(backupObjects,{mode:0o700}).catch(err => { if(err.code!=='EEXIST') throw err; });
     if (!await replicaOnline()) throw new Error('Unexpected backup redirect');
     await syncPath(b,true);
   }
   for (const dir of [objects, chunksRoot, manifestsRoot]) {
     if (!await primaryMounted()) throw new Error('Primary filesystem changed during setup');
-    await mkdir(dir,{mode:0o700}).catch(err => { if(err.code!=='EEXIST') throw err; });
+    if (!continuity || dir === chunksRoot) {
+      await mkdir(dir,{mode:0o700}).catch(err => { if(err.code!=='EEXIST') throw err; });
+    }
     if (!await mountedDirectory(dir,ps.dev)) throw new Error('Unexpected storage redirect');
   }
   await syncPath(p, true);
@@ -630,6 +639,7 @@ export async function receiver({
   const shutdown = new AbortController();
   const receipts = await createReceiptStore({
     primary:p, primaryIdentity:ps, manifestsRoot, exportRoot, digestFile, reserveSpace, syntheticOnly, targetLabel,
+    continuity,
     isAuthorized: device => !device || devices.active(device), shutdown:shutdown.signal,
   });
 
@@ -753,7 +763,7 @@ export async function receiver({
     };
   }
 
-  const devices=await openDevices(p,secret,pairingTtlDays);
+  const devices=await openDevices(p,secret,pairingTtlDays,registry);
   let lease;
   try {
     lease=await stagingLease(p,ps.dev,async()=>{
@@ -802,7 +812,7 @@ export async function receiver({
     return 'upload';
   }
 
-  const server=createServer(async (req,res)=>{
+  server.on('request',async (req,res)=>{
     req.setTimeout(60_000, () => { if (!req.complete) req.destroy(); });
     const peer = req.socket?.remoteAddress || 'unknown';
     const forwarded = isTrustedProxy(peer) || (trustLoopbackProxy && ['127.0.0.1','::1','::ffff:127.0.0.1'].includes(peer))
@@ -1370,7 +1380,8 @@ export function receiverAddress(env) {
   return {host,port};
 }
 
-async function main() {
+// Native TLS uses this same CLI, including its read-only inspection modes.
+export async function runReceiver(createHttpsListener) {
   if (process.argv.includes('--sealed-fingerprint')) {
     const primary=process.env.LUMINA_TRANSFER_INBOX;
     if (!primary || !isAbsolute(primary)) throw new Error('Set LUMINA_TRANSFER_INBOX to the absolute primary path');
@@ -1387,18 +1398,21 @@ async function main() {
   const existing=index ? {index,originals,backups} : undefined;
   const exportDir=process.env.LUMINA_TRANSFER_EXPORT_DIR || undefined;
   const options = {primary:root,backup,trustLoopbackProxy:process.env.LUMINA_TRANSFER_TRUST_PROXY==='1',existing,
+    continuityFile:process.env.LUMINA_TRANSFER_CONTINUITY_FILE,
     trustedProxies:process.env.LUMINA_TRANSFER_TRUSTED_PROXIES,
     pairingTtlDays:process.env.LUMINA_TRANSFER_PAIRING_TTL_DAYS || undefined,
     exportDir,targetLabel:process.env.LUMINA_TRANSFER_TARGET_ID,pairingKey:process.env.LUMINA_TRANSFER_PAIRING_KEY || undefined,
     token:process.env.LUMINA_TRANSFER_TOKEN};
   const mode = receiverMode(exportDir,options.targetLabel,process.env.LUMINA_TRANSFER_EXPORT_EXPECTED === '1');
+  // Load and validate the TLS pair before opening storage or starting any cleanup.
+  const listener=await createHttpsListener?.(process.env);
   if (process.argv.includes('--check')) {
     proxyAllowlist(options.trustedProxies);
     pairingLifetime(options.pairingTtlDays);
     await checkReceiverStorage(options);
     console.log('Storage checks passed (' + mode + '). Verify the external replica and a sample separately.');
   } else {
-    const server=await receiver(options);
+    const server=await receiver(options,listener);
     let stopping=false;
     const shutdown=()=>{
       if (stopping) return;
@@ -1407,8 +1421,14 @@ async function main() {
     };
     process.on('SIGTERM',shutdown);
     process.on('SIGINT',shutdown);
-    server.listen(address,()=>console.log('Transfer receiver ready (' + mode + '); use an authenticated trusted HTTPS reverse proxy for device access'));
+    if (listener) server.on('error',()=>{
+      console.error('HTTPS receiver failed to listen or accept connections');
+      process.exitCode=1;
+      shutdown();
+    });
+    server.listen(address,()=>console.log(listener ? 'HTTPS transfer receiver ready (' + mode + ')' :
+      'Transfer receiver ready (' + mode + '); use an authenticated trusted HTTPS reverse proxy for device access'));
   }
 }
 
-if (process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href) await main();
+if (process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href) await runReceiver();

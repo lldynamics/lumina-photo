@@ -1,8 +1,9 @@
-import {createHmac, timingSafeEqual} from 'node:crypto';
+import {createHash, createHmac, timingSafeEqual} from 'node:crypto';
 import {join} from 'node:path';
 import {lstat,open} from 'node:fs/promises';
 import {constants,lstatSync,realpathSync} from 'node:fs';
 import {debuglog} from 'node:util';
+import {pathToFileURL} from 'node:url';
 
 const debugFallback = debuglog('lumina');
 const DAY = 86_400_000;
@@ -61,8 +62,48 @@ export async function pairingKeyFromFile(root) {
   } finally { await file.close(); }
 }
 
+// A fresh registry would silently authorize previously revoked credentials.
+// Allow new devices and additional revocations since the offline inventory.
+function verifyDevicePins(db,pins) {
+  db.exec('PRAGMA trusted_schema=OFF');
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='devices'").get()) {
+    throw new Error('Missing device registry table');
+  }
+  const devices=new Map();
+  for (const {id,revoked} of db.prepare('SELECT id,revoked,model,seen,commits FROM devices').iterate()) {
+    if (typeof id!=='string' || !/^[a-f0-9]{32}$/.test(id) || ![0,1].includes(revoked)) {
+      throw new Error('Invalid device registry entry');
+    }
+    devices.set(createHash('sha256').update(JSON.stringify(id)).digest('hex'),revoked);
+  }
+  for (const pin of pins) {
+    const status=devices.get(pin.slice(1));
+    if (status===undefined || (pin[0]==='r' && !status)) throw new Error('Device registry history changed');
+  }
+}
+
+export async function checkDeviceRegistry(root,dev,pins) {
+  const {DatabaseSync}=await import('node:sqlite');
+  const file=join(root,'.lumina-devices.sqlite');
+  try {
+    const info=await lstat(file);
+    if (!info.isFile() || info.nlink!==1 || info.dev!==dev || !info.size || realpathSync(file)!==file) {
+      throw new Error('Invalid device registry');
+    }
+    // --check must not create journal files. Recheck with normal SQLite
+    // locking and recovery on the same file before serving any requests.
+    const db=new DatabaseSync(pathToFileURL(file).href+'?immutable=1',{readOnly:true});
+    try { verifyDevicePins(db,pins); } finally { db.close(); }
+    const after=await lstat(file);
+    if (after.dev!==dev || after.ino!==info.ino || after.nlink!==1 || after.ctimeMs!==info.ctimeMs) {
+      throw new Error('Device registry changed');
+    }
+    return {dev,ino:info.ino,pins};
+  } catch { throw new Error('Cannot verify device registry for continuity'); }
+}
+
 // Only global administrators can enroll. Store public IDs, never credentials.
-export async function openDevices(root, secret, ttlDays) {
+export async function openDevices(root, secret, ttlDays, existing) {
   if (!secret) return null;
   const lifetime = pairingLifetime(ttlDays);
   if (!/^[!-~]{32,256}$/.test(secret)) throw new Error('Invalid receiver pairing key');
@@ -71,12 +112,14 @@ export async function openDevices(root, secret, ttlDays) {
   const info=await lstat(file).catch(e=>{if (e.code!=='ENOENT') throw e;});
   if (info && (!info.isFile() || info.nlink!==1)) throw new Error('Invalid device registry');
   const {DatabaseSync}=await import('node:sqlite');
-  const handle=await open(file,constants.O_RDWR|constants.O_CREAT|constants.O_NOFOLLOW,0o600);
+  const handle=await open(file,constants.O_RDWR|(existing ? 0 : constants.O_CREAT)|constants.O_NOFOLLOW,0o600);
   let db;
   try {
     const stat=await handle.stat();
-    if (!stat.isFile() || stat.nlink!==1) throw new Error('Invalid device registry');
-    await handle.chmod(0o600);
+    if (!stat.isFile() || stat.nlink!==1 ||
+        (existing && (stat.dev!==existing.dev || stat.ino!==existing.ino || !stat.size))) {
+      throw new Error('Invalid device registry');
+    }
     const checkRegistry=()=>{
       const dir=lstatSync(root);
       const current=lstatSync(file);
@@ -86,18 +129,22 @@ export async function openDevices(root, secret, ttlDays) {
       }
     };
     checkRegistry();
-    db=new DatabaseSync(file);
+    // mode=rw prevents SQLite itself from recreating a missing registry.
+    db=new DatabaseSync(existing ? pathToFileURL(file).href+'?mode=rw' : file);
     checkRegistry();
-    return registry(db,secret,lifetime,checkRegistry);
+    if (existing) verifyDevicePins(db,existing.pins);
+    await handle.chmod(0o600);
+    checkRegistry();
+    return registry(db,secret,lifetime,checkRegistry,existing);
   } catch (error) {
     db?.close();
     throw error;
   } finally { await handle.close(); }
 }
 
-function registry(db,secret,lifetime,checkRegistry) {
+function registry(db,secret,lifetime,checkRegistry,existing) {
   db.exec('PRAGMA busy_timeout=100');
-  db.exec('CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, model TEXT NOT NULL, seen INTEGER NOT NULL, commits INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0)');
+  if (!existing) db.exec('CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, model TEXT NOT NULL, seen INTEGER NOT NULL, commits INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0)');
   db.exec('CREATE TABLE IF NOT EXISTS uploaded(device TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(device,sha256,bytes)) WITHOUT ROWID');
   // lb1 tokens lack an issue date. Give all of them a single, persistent upgrade
   // window, never extended by a restart or by presenting a previously unused ID.
