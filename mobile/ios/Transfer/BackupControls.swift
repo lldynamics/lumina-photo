@@ -136,6 +136,44 @@ struct AlbumPickerSheet: View {
 }
 
 
+struct PairingDeadline: View {
+    enum Subject { case current, device, legacy }
+    let milliseconds: Int64
+    let subject: Subject
+    var warningsOnly = false
+
+    var body: some View {
+        // Update a visible reminder even if no new connection check is needed.
+        TimelineView(.periodic(from: .now, by: 3600)) { context in
+            if let expiry = PairingExpiry(unixMilliseconds: milliseconds, now: context.date),
+               !warningsOnly || expiry.warningDays != nil {
+                VStack(alignment: .leading, spacing: 4) {
+                    let deadline = expiry.date.formatted(date: .abbreviated, time: .shortened)
+                    if subject == .legacy {
+                        Text("旧版配对迁移截止时间为 \(deadline)。")
+                    } else {
+                        Text("配对到期时间为 \(deadline)。")
+                    }
+                    if let days = expiry.warningDays {
+                        if days == 0 {
+                            Label("按本机时间已到期，请核对 NAS 授权。", systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(.red)
+                        } else {
+                            Label("将在 \(days) 天内到期。", systemImage: "clock.badge.exclamationmark")
+                                .foregroundStyle(days <= 7 ? Color.red : .orange)
+                        }
+                        if subject == .current {
+                            Text("如有未完成的上传，请保留原件和当前配对，联系管理员核对分片。重新配对无法接续旧任务。")
+                        }
+                    }
+                }
+                .font(.footnote)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 struct BackupConnection: View {
     @ObservedObject var work: UploadModel
     let fallback: String
@@ -156,6 +194,9 @@ struct BackupConnection: View {
                 Label("已连接 · 独立备份卷在线", systemImage: "checkmark.circle").foregroundStyle(.teal)
             } else {
                 Label("已连接 · 等待独立备份卷", systemImage: "externaldrive.badge.exclamationmark").foregroundStyle(.orange)
+            }
+            if let deadline = status.pairingExpiresAt {
+                PairingDeadline(milliseconds: deadline, subject: .current, warningsOnly: true)
             }
         } else {
             Label(fallback, systemImage: "externaldrive").foregroundStyle(.secondary)

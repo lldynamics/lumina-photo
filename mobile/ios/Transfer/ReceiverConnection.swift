@@ -292,6 +292,9 @@ extension TransferView {
                 LabeledContent("待处理任务", value: "\(work.queue.count) 项")
                 if let reason = manager.problem ?? work.statusError ?? manager.holdReason { Text(reason).foregroundStyle(.orange) }
                 if let status = work.serverStatus {
+                    if let deadline = status.pairingExpiresAt {
+                        PairingDeadline(milliseconds: deadline, subject: .current)
+                    }
                     LabeledContent("自动入库", value: status.ingestDescription)
                     LabeledContent("独立备份卷", value: status.syntheticOnly ? "测试环境" : status.backupMounted ? "已挂载" : "未挂载")
                     if let free = status.primaryFreeBytes { LabeledContent("主盘可用", value: formatByteSize(free)) }
@@ -329,11 +332,21 @@ extension TransferView {
                 if work.serverStatus?.devicesSupported == true {
                     if let saved = devices {
                         let devices = saved.list
+                        if let deadline = devices.legacyPairingExpiresAt {
+                            PairingDeadline(milliseconds: deadline, subject: .legacy)
+                            Text("迁移期限仅适用于旧版凭据。撤销设备前请保全未完成的分片。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                         if devices.devices.isEmpty { Text("尚无独立配对设备") }
                         ForEach(devices.devices) { device in
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(device.model + " · " + String(device.id.suffix(6)) + (devices.current == device.id ? "（本机）" : ""))
                                 Text("最近连接 " + Date(timeIntervalSince1970: Double(device.seen) / 1000).formatted() + " · 提交 \(device.commits) 次").font(.caption)
+                                if let deadline = device.expiresAt {
+                                    PairingDeadline(milliseconds: deadline, subject: .device)
+                                } else if devices.legacyPairingExpiresAt != nil {
+                                    Text("该设备的配对期限尚未确认。").font(.footnote).foregroundStyle(.secondary)
+                                }
                                 if device.id != devices.current {
                                     Button("撤销访问", role: .destructive) { revoking = (device, saved.scope) }.buttonStyle(.borderless)
                                 }
@@ -356,6 +369,8 @@ extension TransferView {
             Button("撤销 \(pending.device.model) · \(pending.device.id.suffix(6))", role: .destructive) {
                 Task { await loadDevices(revoke: pending) }
             }
+        } message: { _ in
+            Text("撤销后无法用原配对续传，未完成的在线分片可能被清理。已备份的照片会保留。")
         }
     }
 }

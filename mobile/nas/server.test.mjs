@@ -1485,6 +1485,163 @@ test('receiver keeps storage identity across same-volume directory replacement',
   assert.deepEqual(await readdir(join(p,'objects')),[]);
 });
 
+test('pairing expiry reports only the authenticated credential and warns at 90, 30 and 7 days',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'lumina-pairing-expiry-'));
+  const primary=join(root,'primary'),backup=join(root,'backup'),pairingKey=randomBytes(32).toString('hex');
+  const day=86_400_000, epoch=Date.now(), legacyEnd=epoch+365*day;
+  let now=epoch;
+  t.mock.method(Date,'now',()=>now);
+  await mkdir(primary); await mkdir(backup);
+  let server;
+  const stop=async()=>{
+    if (!server?.listening) return;
+    const done=once(server,'close');
+    server.close(); server.closeAllConnections(); await done;
+  };
+  t.after(async()=>{ await stop(); await rm(root,{recursive:true,force:true}); });
+  const start=async()=>{
+    server=await receiver({primary,backup,token,pairingKey,syntheticOnly:true});
+    server.listen(0,'127.0.0.1'); await once(server,'listening');
+  };
+  const sign=identity=>identity+'.'+createHmac('sha256',pairingKey).update(identity).digest('hex');
+  const a='1'.repeat(32),b='2'.repeat(32),old=sign('lb1.'+a+'.iPhone');
+  const issued=epoch-275*day,modern=sign('lb2.'+b+'.iPad.'+issued);
+  const call=(auth,path='status',headers={},id)=>fetch('http://127.0.0.1:'+server.address().port+'/v1/'+path,{
+    headers:{Authorization:'Bearer '+auth,...headers},method:id?'POST':'GET',body:id?JSON.stringify({id}):undefined,
+    signal:AbortSignal.timeout(5000)});
+  await start();
+  const admin=await (await call(token)).json();
+  for (const key of ['pairingExpiresAt','pairingExpiryWarningDays','legacyPairingExpiresAt']) assert.ok(!(key in admin));
+  const status=await (await call(old)).json();
+  assert.equal(status.pairingExpiresAt,legacyEnd);
+  assert.ok(!('pairingExpiryWarningDays' in status));
+  const bound={'X-Lumina-Server-ID':status.serverId,'X-Lumina-Target-ID':status.targetId};
+  const reply=await call(modern,'bound/status',bound);
+  assert.match(reply.headers.get('cache-control'),/no-store/);
+  const own=await reply.json();
+  assert.equal(own.pairingExpiresAt,issued+365*day);
+  assert.equal(own.pairingExpiryWarningDays,90);
+  assert.ok(!('legacyPairingExpiresAt' in own) && !JSON.stringify(own).includes(a));
+  assert.equal((await call(modern,'devices')).status,403);
+  await stop();
+  now=epoch+90*day;
+  await start();
+  assert.equal((await call(modern)).status,401);
+  const listing=await (await call(token,'devices')).json();
+  assert.equal(listing.legacyPairingExpiresAt,legacyEnd);
+  assert.equal(listing.devices.find(d=>d.id===a).expiresAt,legacyEnd);
+  assert.equal(listing.devices.find(d=>d.id===b).expiresAt,issued+365*day);
+  for (const [remaining,warning] of [[90*day+1,undefined],[90*day,90],[30*day+1,90],[30*day,30],[7*day+1,30],[7*day,7],[1,7]]) {
+    now=legacyEnd-remaining;
+    const info=await (await call(old)).json();
+    assert.equal(info.pairingExpiresAt,legacyEnd);
+    assert.equal(info.pairingExpiryWarningDays,warning);
+  }
+  now=legacyEnd;
+  assert.equal((await call(old)).status,401);
+  assert.equal((await call(token,'devices/revoke',{},a)).status,200);
+  assert.deepEqual((await (await call(token,'devices')).json()).devices.map(d=>d.id),[b]);
+});
+
+test('pairing expiry never derives an issue date from last use or ambiguous credentials',async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const {openDevices}=await import('./devices.mjs');
+  const root=await realpath(await mkdtemp(join(tmpdir(),'lumina-pairing-dates-')));
+  const key=randomBytes(32).toString('hex'),id='3'.repeat(32),issued=Date.now()-600_000;
+  const db=new DatabaseSync(join(root,'.lumina-devices.sqlite'));
+  try {
+    db.exec('CREATE TABLE devices(id TEXT PRIMARY KEY, model TEXT NOT NULL, seen INTEGER NOT NULL, commits INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0)');
+    db.prepare("INSERT INTO devices(id,model,seen) VALUES(?,'iPhone',?)").run(id,Date.now());
+  } finally { db.close(); }
+  const sign=time=>{
+    const prefix='lb2.'+id+'.iPhone.'+time;
+    return 'Bearer '+prefix+'.'+createHmac('sha256',key).update(prefix).digest('hex');
+  };
+  let devices=await openDevices(root,key,100);
+  t.after(async()=>{ devices.close(); await rm(root,{recursive:true,force:true}); });
+  assert.equal(devices.authenticate(sign(issued).replace('iPhone','iPad')),null);
+  assert.equal(devices.list()[0].expiresAt,undefined);
+  assert.equal(devices.authenticate(sign(issued)),id);
+  assert.equal(devices.list()[0].expiresAt,issued+100*86_400_000);
+  devices.close();
+  devices=await openDevices(root,key,101);
+  assert.equal(devices.list()[0].expiresAt,issued+101*86_400_000);
+  assert.equal(devices.authenticate(sign(issued+100)),id);
+  assert.equal(devices.list()[0].expiresAt,undefined);
+  assert.equal(devices.authenticate(sign(issued)),id);
+  assert.equal(devices.list()[0].expiresAt,undefined);
+});
+
+test('pairing expiry refuses a damaged migration clock instead of starting another legacy window',async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const {openDevices,checkDeviceRegistry}=await import('./devices.mjs');
+  const root=await realpath(await mkdtemp(join(tmpdir(),'lumina-pairing-epoch-')));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const key=randomBytes(32).toString('hex'),file=join(root,'.lumina-devices.sqlite');
+  const {dev}=await stat(root);
+  (await openDevices(root,key)).close();
+  for (const sql of ["UPDATE pairing_epoch SET started='invalid'",'DELETE FROM pairing_epoch','DROP TABLE pairing_epoch','DROP TABLE uploaded']) {
+    const db=new DatabaseSync(file);
+    try { db.exec(sql); } finally { db.close(); }
+    const before=await readFile(file);
+    await assert.rejects(checkDeviceRegistry(root,dev,[]),/registry/);
+    await assert.rejects(openDevices(root,key),/pairing epoch/);
+    assert.deepEqual(await readFile(file),before);
+  }
+});
+
+test('pairing expiry refuses a missing upload ledger even with a valid migration clock',async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const {openDevices,checkDeviceRegistry}=await import('./devices.mjs');
+  const root=await realpath(await mkdtemp(join(tmpdir(),'lumina-pairing-ledger-')));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const key=randomBytes(32).toString('hex'),file=join(root,'.lumina-devices.sqlite');
+  const {dev}=await stat(root);
+  const devices=await openDevices(root,key,1);
+  const revoked='9'.repeat(32);
+  try { devices.revoke(revoked); } finally { devices.close(); }
+  const db=new DatabaseSync(file);
+  try {
+    db.exec('DROP TABLE uploaded');
+    assert.equal(db.prepare('SELECT started FROM pairing_epoch WHERE id=1').get().started,
+      devices.legacyPairingExpiresAt-86_400_000);
+    assert.equal(db.prepare('SELECT revoked FROM devices WHERE id=?').get(revoked).revoked,1);
+  } finally { db.close(); }
+  const before=await readFile(file);
+  await assert.rejects(checkDeviceRegistry(root,dev,[]),/registry/);
+  assert.deepEqual(await readFile(file),before);
+  await assert.rejects(openDevices(root,key),/Missing upload ledger/);
+  assert.deepEqual(await readFile(file),before);
+});
+
+test('pairing expiry rolls back interrupted initialization and preserves an old device table',async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const {openDevices}=await import('./devices.mjs');
+  const root=await realpath(await mkdtemp(join(tmpdir(),'lumina-pairing-init-')));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const key=randomBytes(32).toString('hex'),file=join(root,'.lumina-devices.sqlite');
+  const id='7'.repeat(32);
+  const exec=DatabaseSync.prototype.exec;
+  const interrupted=t.mock.method(DatabaseSync.prototype,'exec',function(sql) {
+    if (/CREATE TABLE IF NOT EXISTS pairing_dates/.test(sql)) throw new Error('Interrupted initialization');
+    return exec.call(this,sql);
+  });
+  for (const tables of [[],['devices']]) {
+    await assert.rejects(openDevices(root,key),/Interrupted initialization/);
+    const db=new DatabaseSync(file);
+    try {
+      assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(r=>r.name),tables);
+      if (!tables.length) {
+        db.exec('CREATE TABLE devices(id TEXT PRIMARY KEY, model TEXT NOT NULL, seen INTEGER NOT NULL, commits INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0)');
+        db.prepare("INSERT INTO devices(id,model,seen,revoked) VALUES(?,'iPhone',0,1)").run(id);
+      }
+    } finally { db.close(); }
+  }
+  interrupted.mock.restore();
+  const devices=await openDevices(root,key);
+  try { assert.ok(devices.revoked(id)); } finally { devices.close(); }
+});
+
 test('device lifetimes, pre-enrollment revocation and statistics remain independent of object authorization', async t=>{
   const {createHmac}=await import('node:crypto');
   const {DatabaseSync}=await import('node:sqlite');

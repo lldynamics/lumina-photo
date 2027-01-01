@@ -4,6 +4,13 @@ import Photos
 
 @main struct SpaceReleaseFixtures {
     @MainActor private static func pairedReceipts() async throws {
+        let decoder = JSONDecoder()
+        let legacy = Data(#"{"ok":true,"syntheticOnly":false,"backupMounted":true}"#.utf8)
+        let current = Data(#"{"ok":true,"syntheticOnly":false,"backupMounted":true,"pairingExpiresAt":1900000000000,"pairingExpiryWarningDays":90}"#.utf8)
+        let oldReceiver = try decoder.decode(ServerStatus.self, from: legacy)
+        let newReceiver = try decoder.decode(ServerStatus.self, from: current)
+        precondition(oldReceiver.pairingExpiresAt == nil && newReceiver.pairingExpiresAt == 1_900_000_000_000)
+        precondition(!oldReceiver.readyForRelease && !newReceiver.readyForRelease)
         let master = CredentialStore.loadToken()
         defer { CredentialStore.testToken = master }
         let owner = "0123456789abcdef0123456789abcdef"

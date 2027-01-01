@@ -78,6 +78,11 @@ private struct FixtureEntry: View {
                     work.statusError = nil
                     work.serverStatus = ServerStatus(ok: true, syntheticOnly: false, backupMounted: true)
                 }
+                Button("配对临期") {
+                    let deadline = Int64(Date.now.addingTimeInterval(5 * 86_400).timeIntervalSince1970 * 1000)
+                    work.serverStatus = ServerStatus(ok: true, syntheticOnly: false, backupMounted: true,
+                                                     pairingExpiresAt: deadline)
+                }
             }
         } else if arguments.contains("-RatingTargets") {
             RatingTargetsFixture()

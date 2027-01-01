@@ -45,4 +45,32 @@ final class ChunkSessionTests: XCTestCase {
         }
         XCTAssertNil(ChunkOwnerConflict(statusCode: 403, reply: body + Data(repeating: 32, count: 4096)))
     }
+
+    func testDeferredUploadOnlyMatchesTheBoundChunkInitResponse() throws {
+        let url = try XCTUnwrap(URL(string: "https://synthetic.invalid/transfer/v1/bound/uploads"))
+        let reply = Data(#"{"error":"upload_deferred","detail":"private-info"}"#.utf8)
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        func response(_ code: Int, at location: URL) throws -> HTTPURLResponse {
+            try XCTUnwrap(HTTPURLResponse(url: location, statusCode: code, httpVersion: nil, headerFields: nil))
+        }
+        let conflict = try response(409, at: url)
+        let deferred = try XCTUnwrap(DeferredChunkUpload(request: request, response: conflict, reply: reply))
+        XCTAssertFalse(deferred.localizedDescription.contains("private-info"))
+        XCTAssertFalse(deferred.localizedDescription.isEmpty)
+        for code in [200, 401, 403, 429, 507] {
+            XCTAssertNil(DeferredChunkUpload(request: request, response: try response(code, at: url), reply: reply))
+        }
+        for body in [Data(), Data(#"{"error":"missing_chunks"}"#.utf8), reply + Data(repeating: 32, count: 4096)] {
+            XCTAssertNil(DeferredChunkUpload(request: request, response: conflict, reply: body))
+        }
+        request.httpMethod = "GET"
+        XCTAssertNil(DeferredChunkUpload(request: request, response: conflict, reply: reply))
+        request.httpMethod = "POST"
+        let complete = url.appending(path: "synthetic/complete")
+        let other = try response(409, at: complete)
+        XCTAssertNil(DeferredChunkUpload(request: request, response: other, reply: reply))
+        request.url = complete
+        XCTAssertNil(DeferredChunkUpload(request: request, response: other, reply: reply))
+    }
 }

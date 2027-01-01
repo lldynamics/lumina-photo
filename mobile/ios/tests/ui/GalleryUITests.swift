@@ -313,6 +313,13 @@ final class GalleryUITests: XCTestCase {
             tap(app.buttons["验证通过"], app)
             XCTAssertTrue(app.staticTexts["已连接 · 独立备份卷在线"].waitForExistence(timeout: 5))
             XCTAssertFalse(issue.exists)
+            let warning = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "重新配对无法接续旧任务")).firstMatch
+            XCTAssertFalse(warning.exists)
+            tap(app.buttons["配对临期"], app)
+            XCTAssertTrue(warning.waitForExistence(timeout: 5))
+            XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "7 天内到期")).firstMatch.exists)
+            tap(app.buttons["验证通过"], app)
+            XCTAssertTrue(warning.waitForNonExistence(timeout: 5))
         }
     }
 

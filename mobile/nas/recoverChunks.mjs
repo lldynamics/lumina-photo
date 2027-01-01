@@ -87,6 +87,7 @@ function parseMeta(raw, id) {
 const partSize = (m,i) => Math.min(m.chunkSize,m.bytes-i*m.chunkSize);
 
 async function verifyOriginal(path, meta, hashes, revisions) {
+  const parts = [];
   await readStable(path,meta.bytes,undefined,async f => {
     const full = createHash('sha256');
     const buffer = Buffer.alloc(meta.chunkSize);
@@ -97,14 +98,18 @@ async function verifyOriginal(path, meta, hashes, revisions) {
         check(bytesRead > 0, 'Original truncated');
         offset += bytesRead;
       }
-      check(!hashes.has(i) || hashes.get(i) === digest(part), 'Part does not match original');
+      parts.push(digest(part));
+      check(!hashes.has(i) || hashes.get(i) === parts[i], 'Part does not match original');
       full.update(part);
     }
     check(full.digest('hex') === meta.sha256, 'Original digest mismatch');
   },revisions);
+  return parts;
 }
 
-async function inspect(session, original) {
+// For callers which also need to bind a protected copy to the exact metadata
+// and the hashes of its files. The public recovery report stays anonymous.
+export async function inspectChunkCopy(session, original) {
   const s = await directory(session);
   const files = new Map(), revisions = new Map();
   const read = async (name,size) => {
@@ -134,7 +139,7 @@ async function inspect(session, original) {
     'Unexpected, incomplete or empty session files');
   const complete = hashes.size === meta.totalChunks;
   if (complete) check(full.digest('hex') === meta.sha256, 'Assembled digest mismatch');
-  if (original) await verifyOriginal(original,meta,hashes,revisions);
+  const parts = original && await verifyOriginal(original,meta,hashes,revisions);
   async function unchanged() {
     // In-place changes to an earlier part don't update the directory stamp.
     for (const [path,expected] of revisions) {
@@ -144,7 +149,7 @@ async function inspect(session, original) {
     check(revision(s) === revision(await directory(session)), 'Session changed');
   }
   await unchanged();
-  return {files,sessionInfo:s,unchanged,report:{savedParts:hashes.size,totalParts:meta.totalChunks,savedBytes,
+  return {meta,parts,files,sessionInfo:s,unchanged,report:{savedParts:hashes.size,totalParts:meta.totalChunks,savedBytes,
     missingBytes:meta.bytes-savedBytes,complete,originalVerified:Boolean(original)}};
 }
 
@@ -169,7 +174,8 @@ export async function recoverChunks(source, {original, destination} = {}) {
     }) === basename(session);
     if (protectedParent) collection = info;
   }
-  const {files,sessionInfo,unchanged,report} = await inspect(session,original && resolve(original));
+  const inspected = await inspectChunkCopy(session,original && resolve(original));
+  const {sessionInfo,unchanged,report} = inspected;
   async function checkCollection() {
     if (collection) check(revision(collection) === revision(await lstat(dirname(session),{bigint:true})),
       'Session collection changed');
@@ -185,17 +191,7 @@ export async function recoverChunks(source, {original, destination} = {}) {
   await mkdir(stage,{mode:0o700});
   await mkdir(copy,{mode:0o700});
   const primaryStamp = revision(await directory(primary)), stageStamp = revision(await directory(stage));
-  for (const [name,{size,hash}] of files) {
-    const data = await readStable(join(session,name),size,sessionInfo.dev,f => f.readFile());
-    check(digest(data) === hash, 'Source changed before copying');
-    await writeFile(join(copy,name),data,{mode:0o600,flag:'wx',flush:true});
-  }
-  // Keep any interrupted work entirely outside .chunks. A new directory
-  // gets a fresh staging lifetime without touching source mtimes or meta.json.
-  const copied = await inspect(copy);
-  check(copied.files.size === files.size && [...files].every(([name,f]) => copied.files.get(name)?.hash === f.hash),
-    'Copy failed verification');
-  await syncDirectory(copy);
+  const copied = await copyChunkFiles(session,copy,inspected);
   await syncDirectory(stage);
   await unchanged();
   await checkCollection();
@@ -207,6 +203,23 @@ export async function recoverChunks(source, {original, destination} = {}) {
   await syncDirectory(primary);
   await syncDirectory(parent);
   return {...report,restored:true};
+}
+
+export async function copyChunkFiles(session,copy,{files,sessionInfo,unchanged}) {
+  await directory(copy);
+  for (const [name,{size,hash}] of files) {
+    const data = await readStable(join(session,name),size,sessionInfo.dev,f => f.readFile());
+    check(digest(data) === hash, 'Source changed before copying');
+    await writeFile(join(copy,name),data,{mode:0o600,flag:'wx',flush:true});
+  }
+  // Keep any interrupted work entirely outside .chunks. A new directory
+  // gets a fresh staging lifetime without touching source mtimes or meta.json.
+  const copied = await inspectChunkCopy(copy);
+  check(copied.files.size === files.size && [...files].every(([name,f]) => copied.files.get(name)?.hash === f.hash),
+    'Copy failed verification');
+  await syncDirectory(copy);
+  await unchanged();
+  return copied;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

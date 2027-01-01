@@ -18,9 +18,11 @@ struct BackupDeviceList: Decodable, Sendable {
         let model: String
         let seen: Int64
         let commits: Int
+        let expiresAt: Int64?
     }
     let current: String?
     let devices: [Device]
+    let legacyPairingExpiresAt: Int64?
 }
 
 struct CommitReceipt: Decodable, Sendable {
@@ -119,6 +121,7 @@ enum TransferError: LocalizedError {
         case .unsupported: return String(localized: "该项目的资源结构不完整或不受支持，已跳过。")
         case .rateLimited: return String(localized: "鉴权失败次数过多，NAS 已临时限流，请稍后再试。")
         case .insufficientStorage: return TransferRules.nasStorageError
+        case .rejected(401): return String(localized: "NAS 未接受授权（HTTP 401）。请保留原件和当前配对，联系管理员核对授权期限、撤销记录和未完成任务。")
         case .rejected(let code): return String(localized: "NAS 没有确认这次操作（HTTP \(code)）。")
         case .wrongReceipt: return String(localized: "NAS 的文件核验结果不完整，未标记为可清理。")
         }
@@ -339,6 +342,8 @@ struct NASClient: Sendable {
                     try await Task.sleep(for: .seconds(wait))
                     continue
                 }
+                if chunkRequest, let http = response as? HTTPURLResponse, writeBinding?.confirms(http) == true,
+                   let deferred = DeferredChunkUpload(request: req, response: http, reply: data) { throw deferred }
                 try validate(response, chunkReply: chunkRequest ? data : nil)
                 return data
             } catch {

@@ -79,6 +79,36 @@ struct ChunkOwnerConflict: LocalizedError {
     }
 }
 
+// A protected upload is an item-level stop. Preserve the original queue entry
+// and keep unrelated uploads moving. Do not interpret other 409 responses.
+struct DeferredChunkUpload: LocalizedError {
+    init?(request: URLRequest, response: HTTPURLResponse, reply: Data) {
+        struct Failure: Decodable { let error: String }
+        guard response.statusCode == 409, request.httpMethod == "POST",
+              request.url?.path.hasSuffix("/v1/bound/uploads") == true, response.url == request.url,
+              reply.count <= 4096, let failure = try? JSONDecoder().decode(Failure.self, from: reply),
+              failure.error == "upload_deferred" else { return nil }
+    }
+
+    var errorDescription: String? {
+        String(localized: "此项已暂停续传。请保留原件和当前配对，待管理员核验并恢复分片后再重试。")
+    }
+}
+
+// Use the server's absolute deadline. In particular, the legacy pairing window
+// is shared across devices and cannot be inferred from last contact or login.
+struct PairingExpiry: Sendable {
+    let date: Date
+    let warningDays: Int?
+
+    init?(unixMilliseconds: Int64?, now: Date = .now) {
+        guard let value = unixMilliseconds, (1_000_000_000_000...253_402_300_799_999).contains(value) else { return nil }
+        date = Date(timeIntervalSince1970: Double(value) / 1000)
+        let remaining = date.timeIntervalSince(now)
+        warningDays = [0, 7, 30, 90].first { remaining <= TimeInterval($0) * 86_400 }
+    }
+}
+
 struct ReceiverDraft: Equatable, Sendable {
     var primary = "" { didSet { if primary != oldValue { alternate = "" } } }
     var token = "" { didSet { if token != oldValue { alternate = "" } } }

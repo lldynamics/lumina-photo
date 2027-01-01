@@ -144,6 +144,16 @@ async function loadJSON(file, expected) {
   } finally { await handle?.close(); }
 }
 
+export async function existingReceiverIdentity(primary, exportRoot, targetLabel, grant) {
+  const serverId=(await loadJSON(join(primary,'.transfer-server.json')))?.id;
+  if (!uuid.test(serverId ?? '') || (grant && grant.serverId!==serverId)) throw new Error('Missing original receiver identity');
+  return {serverId,targetId:targetIdentity(serverId,exportRoot,targetLabel,grant)};
+}
+
+function targetIdentity(serverId,exportRoot,targetLabel,grant) {
+  return grant?.legacyTargetId ?? digest([serverId, targetLabel ?? '', exportRoot?.dir, exportRoot?.ino]);
+}
+
 async function stableId(root) {
   const file = join(root, '.transfer-server.json');
   const current = await loadJSON(file);
@@ -341,7 +351,7 @@ export async function createReceiptStore({primary, primaryIdentity, manifestsRoo
     throw new Error('Server identity changed during continuity setup');
   }
   const serverId = grant?.serverId ?? await stableId(primary);
-  const targetId = grant?.legacyTargetId ?? digest([serverId, targetLabel ?? '', exportRoot?.dir, exportRoot?.ino]);
+  const targetId = targetIdentity(serverId,exportRoot,targetLabel,grant);
   const renewed = grant && await directory(primary,'.renewed-manifests',primaryIdentity.dev);
   const queue = exportRoot && await directory(exportRoot.dir, '.lumina-transfer', exportRoot.dev);
   const replies = queue && await directory(queue, 'acks', exportRoot.dev);

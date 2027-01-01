@@ -52,6 +52,14 @@ extension NASClient {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                // A fallback that cannot connect has no newer information
+                // about the pairing. Still prefer a successful bound route.
+                if let network = error as? URLError,
+                   [.networkConnectionLost, .notConnectedToInternet, .cannotFindHost, .cannotConnectToHost,
+                    .dnsLookupFailed, .timedOut].contains(network.code),
+                   case TransferError.rejected(let code) = lastError, code == 401 || code == 403 {
+                    continue
+                }
                 lastError = error
             }
         }

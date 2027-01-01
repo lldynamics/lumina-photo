@@ -29,7 +29,7 @@ def main():
     # Include only the native runtime and offline tools. A local receiver
     # directory may also contain credentials, fixtures or private logs.
     for module in ("server", "devices", "receipts", "transferSigning", "sealedUploads",
-                   "httpsServer", "recoverChunks", "legacyReceiptAudit"):
+                   "httpsServer", "recoverChunks", "deferredUploads", "legacyReceiptAudit"):
         rel = Path("mobile/nas") / (module + ".mjs")
         source = root / rel
         if source.resolve() != root / rel or not source.is_file():

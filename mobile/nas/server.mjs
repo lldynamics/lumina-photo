@@ -3,6 +3,7 @@ import {checkDeviceRegistry,openDevices,pairingKeyFromFile,pairingLifetime,stagi
 import {checkContinuity, createReceiptStore, syncPath} from './receipts.mjs';
 import {inboxKey} from './transferSigning.mjs';
 import {createSealedUploads,openSealedFrame,sealedFingerprint} from './sealedUploads.mjs';
+import {approved,loadDeferredUploads,restoreDeferred} from './deferredUploads.mjs';
 import {BlockList,isIP} from 'node:net';
 import {createServer} from 'node:http';
 import {createHash, randomUUID, timingSafeEqual} from 'node:crypto';
@@ -320,7 +321,8 @@ async function sweepStaging(dir,dev,prefix,depth=0,recoverMarker) {
   }
 }
 
-export async function checkReceiverStorage({primary, backup, exportDir, token, pairingKey, existing, syntheticOnly=false,continuityFile,targetLabel}) {
+export async function checkReceiverStorage({primary, backup, exportDir, token, pairingKey, existing, syntheticOnly=false,
+  continuityFile,targetLabel,deferredUploads,deferredKey}) {
   if (typeof token!=='string' || token.length<32) throw new Error('A private bearer token of at least 32 characters is required');
   if (!primary || !backup || !isAbsolute(primary) || !isAbsolute(backup) || (exportDir && !isAbsolute(exportDir)))
     throw new Error('Use absolute primary, backup and export paths');
@@ -376,11 +378,16 @@ export async function checkReceiverStorage({primary, backup, exportDir, token, p
   }
 
   const grant=await checkContinuity(continuityFile,p,b,exportRoot,targetLabel,syntheticOnly);
-  if (grant && ((!secret && grant.devicePins.length) || !current || !await mountedDirectory(join(p,'objects'),ps.dev))) {
+  const deferred=await loadDeferredUploads(deferredUploads,deferredKey,{
+    primaryDev:syntheticOnly ? undefined : BigInt(ps.dev),
+    p,b,exportRoot,catalog,secret,token,continuity:grant,targetLabel,otherKeys:[process.env.LUMINA_TRANSFER_INBOX_KEY],
+  });
+  if ((grant || deferred.size) && ((!secret && grant?.devicePins.length) || !current || !await mountedDirectory(join(p,'objects'),ps.dev))) {
     throw new Error('Missing pairing key or object storage for continuity');
   }
-  const registry=grant && await checkDeviceRegistry(p,ps.dev,grant.devicePins);
-  return {p,b,ps,bs,backupObjects,exportRoot,catalog,secret,registry,continuity:grant};
+  const pins=[...(grant?.devicePins ?? []),...[...deferred.values()].map(e=>e.ownerPin)];
+  const registry=(grant || deferred.size) ? await checkDeviceRegistry(p,ps.dev,pins) : undefined;
+  return {p,b,ps,bs,backupObjects,exportRoot,catalog,secret,registry,continuity:grant,deferred};
 }
 
 export async function receiver({
@@ -393,6 +400,8 @@ export async function receiver({
   exportDir,
   targetLabel,
   continuityFile,
+  deferredUploads,
+  deferredKey,
   minFreeBytes=DEFAULT_MIN_FREE_BYTES,
   trustLoopbackProxy=false,
   trustedProxies,
@@ -402,8 +411,8 @@ export async function receiver({
 }, server=createServer()) {
   if (!syntheticOnly) receiverMode(exportDir, targetLabel);
   const isTrustedProxy = proxyAllowlist(trustedProxies);
-  const {p,b,ps,bs,backupObjects,exportRoot,catalog,secret,registry,continuity} = await checkReceiverStorage({
-    primary,backup,exportDir,token,pairingKey,existing,syntheticOnly,continuityFile,targetLabel,
+  const {p,b,ps,bs,backupObjects,exportRoot,catalog,secret,registry,continuity,deferred} = await checkReceiverStorage({
+    primary,backup,exportDir,token,pairingKey,existing,syntheticOnly,continuityFile,targetLabel,deferredUploads,deferredKey,
   });
   // Check the actual mount roots as well as their filesystem. Never recreate
   // a missing parent. A new directory at the old path needs fresh setup.
@@ -420,7 +429,7 @@ export async function receiver({
   }
   // Existing read-only replicas stay supported.
   if (!await mountedDirectory(backupObjects,bs.dev)) {
-    if (continuity) throw new Error('Backup storage changed during continuity setup');
+    if (continuity || deferred.size) throw new Error('Backup storage changed during continuity setup');
     await mkdir(backupObjects,{mode:0o700}).catch(err => { if(err.code!=='EEXIST') throw err; });
     if (!await replicaOnline()) throw new Error('Unexpected backup redirect');
     await syncPath(b,true);
@@ -454,6 +463,23 @@ export async function receiver({
   // Sessions hold the still missing parts plus one assembly. A completed part
   // moves from the reservation to actual disk use, which statfs already sees.
   const sessions = new Map();
+  const protectedItems=[...deferred.values()];
+  const protectedFor=(owner,sha256)=>protectedItems.find(e=>e.owner===owner && e.sha256===sha256);
+  // A rollback can leave a newer copy in the other ID format. Keep it
+  // intact for reconciliation, without protecting another device's upload.
+  async function protectedSession(id) {
+    if (!deferred.size) return;
+    const exact=deferred.get(id);
+    if (exact) return exact;
+    const parsed=UPLOAD_ID_RE.exec(id);
+    if (!parsed) return;
+    const [,sha256,size,suffix]=parsed;
+    const entries=protectedItems.filter(e=>e.sha256===sha256 && e.bytes===Number(size));
+    if (suffix) return entries.find(e=>scopedUploadId(sha256,size,e.owner)===id);
+    if (!entries.length || !await mountedDirectory(join(chunksRoot,id),ps.dev)) return;
+    const meta=await readMeta(id);
+    return entries.find(e=>e.owner===meta.owner);
+  }
   let sealed;
   const pending = new Map();
   const blockSize = (await statfs(p)).bsize;
@@ -466,6 +492,14 @@ export async function receiver({
     }
     return count<=16 && (session.owner==='master' || bytes<=MAX_PAIRED_PENDING_BYTES) &&
       (sessions.has(session.id) || sessions.size<MAX_CHUNK_SESSIONS);
+  }
+  function releaseExpiredHolds() {
+    for (const entry of protectedItems) {
+      const id=entry.id;
+      if (!approved(entry) && !changing.has(id) && !writers.has(id) && sessions.delete(id)) {
+        sealed?.retire(id);
+      }
+    }
   }
   // statfs sees bytes as the kernel writes them, not only after the final
   // rename. Retain just the unwritten portion of every in-flight reservation.
@@ -481,6 +515,7 @@ export async function receiver({
       await pruning;
     }
     const free = await getFreeBytes(dir);
+    releaseExpiredHolds();
     let reserved = pending.get(dev) ?? 0;
     if (dev === ps.dev) {
       for (const [id, hold] of sessions) if (id !== session?.id) reserved += reservedBytes(hold);
@@ -599,6 +634,7 @@ export async function receiver({
           if (!unlock) continue;
           try {
             const st = await lstat(dir);
+            if (await protectedSession(entry.name)) continue;
             if (!st.isDirectory() || st.dev !== ps.dev || await realpath(dir) !== dir) continue;
             if (now - st.mtimeMs > CHUNK_SESSION_TTL_MS) await retire(entry.name);
           } finally { unlock(); }
@@ -763,6 +799,9 @@ export async function receiver({
     };
   }
 
+  if (protectedItems.some(e=>e.serverId!==receipts.serverId || e.targetId!==receipts.targetId)) {
+    throw new Error('Deferred upload target changed');
+  }
   const devices=await openDevices(p,secret,pairingTtlDays,registry);
   let lease;
   try {
@@ -781,6 +820,9 @@ export async function receiver({
           if (devices?.revoked(meta.owner)) await retire(id);
           continue;
         }
+        // An archived item must pass an authenticated resume init first.
+        // It does not consume a slot while waiting for its original.
+        if (deferred.has(id) || protectedFor(meta.owner,meta.sha256)) continue;
         const hold=reservation(id, meta, await listValidChunks(join(chunksRoot, id), meta));
         if (withinBudget(hold)) sessions.set(id, hold);
       } catch { /* Incomplete metadata is never resumed. */ debugFallback('server.parseSession'); }
@@ -852,6 +894,10 @@ export async function receiver({
     }
 
     const owner = device ?? 'master';
+    // A long stream or assembly may outlive its authorization. Ticket expiry
+    // is capped by pairing expiry. Plain paired uploads have no such ticket.
+    const authorized=()=> (!device || devices.active(device)) &&
+      (grant ? sealed.current(grant) : !device || credential.expiresAt>Date.now());
     let url;
     try { url = new URL(req.url,'http://localhost'); }
     catch { req.resume(); return json(res,400,{error:'bad_request'}); }
@@ -898,7 +944,7 @@ export async function receiver({
       }
       if (devices && req.method==='GET' && url.pathname==='/v1/devices') {
         res.setHeader('Cache-Control','private, no-store');
-        return json(res,200,{current:device??null,devices:devices.list()});
+        return json(res,200,{current:device??null,devices:devices.list(),legacyPairingExpiresAt:devices.legacyPairingExpiresAt});
       }
       if (devices && req.method==='POST' && url.pathname==='/v1/devices/revoke') {
         const id=(await readJSON(req))?.id;
@@ -935,6 +981,8 @@ export async function receiver({
           boundWritesSupported:true,
           sealedUploadKey:sealed?.publicKey,
           devicesSupported:master && Boolean(devices),
+          pairingExpiresAt:credential.expiresAt,
+          pairingExpiryWarningDays:credential.warningDays,
           verifyBatchSupported:true,
           precheckSupported:true,
           receiptBatchSupported:true,
@@ -953,10 +1001,15 @@ export async function receiver({
       if (bound && req.method==='POST' && url.pathname==='/v1/sealed') {
         if (!sealed) { req.resume(); return json(res,503,{error:'sealed_unavailable'}); }
         const body=await readJSON(req,2048);
+        if (body?.path==='objects/'+body?.sha256 && protectedFor(owner,body.sha256)) {
+          return json(res,409,{error:'upload_deferred'});
+        }
         const issued=await sealed.issue(body,device,credential.expiresAt,async (path,bytes)=>{
           const part=/^uploads\/([^/]+)\/(0|[1-9]\d{0,3})$/.exec(path);
           if (!part || !UPLOAD_ID_RE.test(part[1])) throw Object.assign(new Error('Invalid part'),{status:400});
           const [,id,index]=part;
+          const archived=await protectedSession(id);
+          if (archived && (archived.id!==id || !approved(archived))) throw Object.assign(new Error('Deferred upload'),{status:409});
           const generation=sessions.get(id)?.generation;
           if (!generation) throw Object.assign(new Error('Missing session'),{status:404});
           const meta=await readMeta(id);
@@ -964,7 +1017,7 @@ export async function receiver({
           if (expectedChunkBytes(meta,Number(index))!==bytes) throw Object.assign(new Error('Invalid part size'),{status:400});
           return generation;
         });
-        if (device && !devices.active(device)) {
+        if (device && !authorized()) {
           sealed.revoke(device);
           return json(res,401,{error:'unauthorized'});
         }
@@ -1063,17 +1116,50 @@ export async function receiver({
         }
         // A pre-upgrade directory is resumable by its original owner only.
         const legacyId = sha256+'-'+bytes;
-        const uploadId = sessions.get(legacyId)?.owner === owner ? legacyId : scopedUploadId(sha256,bytes,owner);
+        const archived=protectedFor(owner,sha256);
+        if (archived && (!approved(archived) || archived.bytes!==bytes)) {
+          return json(res,409,{error:'upload_deferred'});
+        }
+        const scopedId=scopedUploadId(sha256,bytes,owner);
+        const uploadId = archived?.id ?? (sessions.get(legacyId)?.owner === owner ? legacyId : scopedId);
         release = reserve(uploadId);
         if (!release) return json(res,503,{error:'session_busy'});
         const sessionDir = join(chunksRoot, uploadId);
+        if (archived) {
+          // An interrupted import or a newer session for this owner must be
+          // reconciled offline. Never overlay it with an older set of parts.
+          const alternate=uploadId===legacyId ? scopedId : legacyId;
+          const exists=path=>lstat(path).catch(e=>{if(e.code!=='ENOENT') throw e;});
+          if (await exists(join(chunksRoot,alternate)) &&
+              (alternate===scopedId || (await readMeta(alternate)).owner===owner)) {
+            return json(res,409,{error:'session_conflict'});
+          }
+          if (!await mountedDirectory(chunksRoot,ps.dev)) return json(res,503,{error:'storage_unavailable'});
+          if (!await exists(sessionDir)) {
+            releaseSpace=await reserveSpace(p,archived.saved + blockSize*(archived.totalChunks+2));
+            if (!releaseSpace) return json(res,507,{error:'insufficient_storage'});
+          }
+          try {
+            await restoreDeferred(archived,deferredKey,chunksRoot,authorized);
+          } catch (err) {
+            if (!authorized()) return json(res,401,{error:'unauthorized'});
+            if (!approved(archived)) return json(res,409,{error:'upload_deferred'});
+            return err.status===409 ? json(res,409,{error:'session_conflict'}) : json(res,503,{error:'restore_unavailable'});
+          } finally {
+            releaseSpace?.();
+            releaseSpace=undefined;
+          }
+        }
         let existingMeta;
         try { existingMeta = await readMeta(uploadId); }
         catch (err) { if (err.code !== 'ENOENT') throw err; }
+        if (archived && (!existingMeta || !approved(archived))) return json(res,409,{error:'upload_deferred'});
         if (existingMeta) {
           if (existingMeta.owner !== owner) return json(res,403,{error:'upload_owner_mismatch'});
           await syncPath(chunksRoot, true);
           const uploadedChunks = await listValidChunks(sessionDir, existingMeta, true);
+          if (!authorized()) return json(res,401,{error:'unauthorized'});
+          if (archived && !approved(archived)) return json(res,409,{error:'upload_deferred'});
           const hold = reservation(uploadId, existingMeta, uploadedChunks);
           if (!await reserveSpace(p, bytes + hold.remaining, hold)) return json(res,507,{error:'insufficient_storage'});
           return json(res, 200, {uploadId, chunkSize:existingMeta.chunkSize, totalChunks:existingMeta.totalChunks, uploadedChunks, resumed:true});
@@ -1101,6 +1187,13 @@ export async function receiver({
 
       const uploadRoute = url.pathname.match(/^\/v1\/uploads\/([^/]+)(?:\/(complete|\d+))?$/);
       const parsed = uploadRoute && UPLOAD_ID_RE.exec(uploadRoute[1]);
+      const archived=parsed && await protectedSession(parsed[0]);
+      if (archived && owner!==archived.owner && !master) {
+        req.resume(); return json(res,403,{error:'upload_owner_mismatch'});
+      }
+      if (archived && (archived.id!==parsed[0] || req.method==='DELETE' || !approved(archived))) {
+        req.resume(); return json(res,409,{error:'upload_deferred'});
+      }
       if (parsed && parsed[3] && !(master && req.method === 'DELETE') &&
           scopedUploadId(parsed[1],parsed[2],owner) !== parsed[0]) {
         // Enforce isolation even after completion removed the metadata.
@@ -1165,8 +1258,10 @@ export async function receiver({
           if (received !== expected) return [422, {error: 'chunk_length_mismatch'}];
           const sha256 = chunkHasher.digest('hex');
           if (clientHash && clientHash !== sha256) return [422, {error:'chunk_hash_mismatch'}];
+          if (archived && archived.approval.parts[index]!==sha256) return [422,{error:'chunk_hash_mismatch'}];
           await writeFile(tmpPart + '.sha256', sha256, {flag:'wx', mode:0o600, flush:true});
-          if (grant && (!sealed.current(grant) || (device && !devices.active(device)))) return [401,{error:'unauthorized'}];
+          if (archived && !approved(archived)) return [409,{error:'upload_deferred'}];
+          if (!authorized()) return [401,{error:'unauthorized'}];
           if (fresh) hold.inFlight.get(index).sidecar=blockSize;
           await rename(tmpPart, finalPart);
           await rename(tmpPart + '.sha256', finalPart + '.sha256');
@@ -1202,6 +1297,7 @@ export async function receiver({
           return json(res, 404, {error: 'upload_not_found'});
         }
         if (meta.owner !== owner) return json(res,403,{error:'upload_owner_mismatch'});
+        if (archived && !sessions.has(uploadId)) return json(res,409,{error:'resume_required'});
         const dest = join(objects, meta.sha256);
         if (owns(device,meta.sha256,meta.bytes) && await digestFile(dest, meta.bytes, ps.dev) === meta.sha256) {
           await syncPath(objects, true);
@@ -1234,14 +1330,15 @@ export async function receiver({
           await pipeline(chunks(), createWriteStream(temp, {flush:true, flags:'wx',mode:0o600}));
           if (totalWritten !== meta.bytes || hasher.digest('hex') !== meta.sha256) {
             const valid = await listValidChunks(sessionDir, meta, true);
-            if (valid.length === meta.totalChunks) {
+            if (!archived && valid.length === meta.totalChunks) {
               // The part digests match each part but the client's full hash
               // disagrees. Do not resume an unrecoverable set indefinitely.
               await retire(uploadId);
             }
             return [422, {error: 'content_mismatch'}];
           }
-          if (device && !devices.active(device)) return [401,{error:'unauthorized'}];
+          if (!authorized()) return [401,{error:'unauthorized'}];
+          if (archived && !approved(archived)) return [409,{error:'upload_deferred'}];
           const result = await publishVerifiedObject(temp,meta.sha256,meta.bytes);
           if (device && result[1].stored) devices.uploaded(device,meta.sha256,meta.bytes);
           if (result[1].stored) await retire(uploadId);
@@ -1266,6 +1363,7 @@ export async function receiver({
       const match=url.pathname.match(/^\/v1\/objects\/([a-f0-9]{64})$/);
       if (req.method==='PUT' && match) {
         const hash=match[1], length=grant?.bytes ?? Number(req.headers['content-length']);
+        if (protectedFor(owner,hash)) {req.resume(); return json(res,409,{error:'upload_deferred'});}
         if (!Number.isSafeInteger(length) || length<1 || length>MAX_DIRECT) {
           req.resume(); return json(res,411,{error:'valid_content_length_required'});
         }
@@ -1290,7 +1388,7 @@ export async function receiver({
         return await finishUpload(res, [temp], async () => {
           await pipeline(plaintext ? [plaintext] : req,t,createWriteStream(temp,{flush:true,flags:'wx',mode:0o600}));
           if (bytes!==length || h.digest('hex')!==hash) return [422, {error:'content_mismatch'}];
-          if ((grant && !sealed.current(grant)) || (device && !devices.active(device))) return [401,{error:'unauthorized'}];
+          if (!authorized()) return [401,{error:'unauthorized'}];
           const result=await publishVerifiedObject(temp,hash,length);
           if (device && result[1].stored) devices.uploaded(device,hash,length);
           return result;
@@ -1398,6 +1496,9 @@ export async function runReceiver(createHttpsListener) {
   const existing=index ? {index,originals,backups} : undefined;
   const exportDir=process.env.LUMINA_TRANSFER_EXPORT_DIR || undefined;
   const options = {primary:root,backup,trustLoopbackProxy:process.env.LUMINA_TRANSFER_TRUST_PROXY==='1',existing,
+    deferredUploads:process.env.LUMINA_TRANSFER_DEFERRED_UPLOADS===undefined ? undefined :
+      JSON.parse(process.env.LUMINA_TRANSFER_DEFERRED_UPLOADS),
+    deferredKey:process.env.LUMINA_TRANSFER_DEFERRED_KEY,
     continuityFile:process.env.LUMINA_TRANSFER_CONTINUITY_FILE,
     trustedProxies:process.env.LUMINA_TRANSFER_TRUSTED_PROXIES,
     pairingTtlDays:process.env.LUMINA_TRANSFER_PAIRING_TTL_DAYS || undefined,

@@ -31,7 +31,7 @@
     "test:web": "npm --prefix server exec -- tsx --tsconfig web/tsconfig.test.json --test web/tests/*.test.ts",
     "test:web:gallery": "npm --prefix server exec -- tsx --tsconfig web/tsconfig.test.json --test --test-concurrency=1 web/tests/timeline_interaction.test.ts web/tests/lightbox_interaction.test.ts web/tests/import_interaction.test.ts web/tests/realtime_render.test.ts",
     "test:roundtrip": "node --test scripts/check-upload-roundtrip.mjs",
-    "test:nas": "node --test mobile/nas/server.test.mjs mobile/nas/httpsServer.test.mjs mobile/nas/recoverChunks.test.mjs mobile/nas/legacyReceiptAudit.test.mjs mobile/nas/continuity.test.mjs && node mobile/nas/bridge-check.mjs server",
+    "test:nas": "node --test mobile/nas/server.test.mjs mobile/nas/httpsServer.test.mjs mobile/nas/recoverChunks.test.mjs mobile/nas/deferredUploads.test.mjs mobile/nas/legacyReceiptAudit.test.mjs mobile/nas/continuity.test.mjs && node mobile/nas/bridge-check.mjs server",
     "test:ios-core": "swift test --package-path mobile",
     "test:desktop": "python3 -m unittest desktop/linux/test_lumina_tray.py",
     "test": "node scripts/run-tests.mjs",

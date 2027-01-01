@@ -273,7 +273,7 @@ test('old device tables can be upgraded without dropping revocations or extendin
   const {options,start}=await fixture(t);
   const file=join(options.primary,'.lumina-devices.sqlite');
   const db=new DatabaseSync(file);
-  try { db.exec('DROP TABLE pairing_epoch; DROP TABLE uploaded'); } finally { db.close(); }
+  try { db.exec('DROP TABLE pairing_dates; DROP TABLE pairing_epoch; DROP TABLE uploaded'); } finally { db.close(); }
   const before=await readFile(file);
   await checkReceiverStorage(options);
   assert.deepEqual(await readFile(file),before);

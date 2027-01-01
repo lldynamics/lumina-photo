@@ -19520,6 +19520,166 @@
           }
         }
       }
+    },
+    "此项已暂停续传。请保留原件和当前配对，待管理员核验并恢复分片后再重试。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This upload is on hold. Keep the original file and the current pairing. Retry once the administrator has verified and restored the chunks."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此项已暂停续传。请保留原件和当前配对，待管理员核验并恢复分片后再重试。"
+          }
+        }
+      }
+    },
+    "NAS 未接受授权（HTTP 401）。请保留原件和当前配对，联系管理员核对授权期限、撤销记录和未完成任务。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The NAS rejected authorization (HTTP 401). Keep the original files and the current pairing. Ask the administrator to check the expiration date, revocations, and unfinished uploads."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NAS 未接受授权（HTTP 401）。请保留原件和当前配对，联系管理员核对授权期限、撤销记录和未完成任务。"
+          }
+        }
+      }
+    },
+    "旧版配对迁移截止时间为 %@。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The migration window for legacy pairings ends on %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "旧版配对迁移截止时间为 %@。"
+          }
+        }
+      }
+    },
+    "配对到期时间为 %@。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pairing expiration date is %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配对到期时间为 %@。"
+          }
+        }
+      }
+    },
+    "按本机时间已到期，请核对 NAS 授权。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The deadline has passed according to this device’s clock. Check NAS authorization."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按本机时间已到期，请核对 NAS 授权。"
+          }
+        }
+      }
+    },
+    "将在 %lld 天内到期。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expires within %lld days."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将在 %lld 天内到期。"
+          }
+        }
+      }
+    },
+    "如有未完成的上传，请保留原件和当前配对，联系管理员核对分片。重新配对无法接续旧任务。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "For unfinished uploads, keep the originals and the current pairing. Ask the administrator to check the chunks. A new pairing cannot resume the old tasks."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如有未完成的上传，请保留原件和当前配对，联系管理员核对分片。重新配对无法接续旧任务。"
+          }
+        }
+      }
+    },
+    "迁移期限仅适用于旧版凭据。撤销设备前请保全未完成的分片。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The migration window only applies to legacy credentials. Preserve the chunks of unfinished uploads before revoking a device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "迁移期限仅适用于旧版凭据。撤销设备前请保全未完成的分片。"
+          }
+        }
+      }
+    },
+    "该设备的配对期限尚未确认。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The pairing expiration date for this device is unknown."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该设备的配对期限尚未确认。"
+          }
+        }
+      }
+    },
+    "撤销后无法用原配对续传，未完成的在线分片可能被清理。已备份的照片会保留。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You won’t be able to resume uploads with this pairing after revocation. The NAS may remove chunks of unfinished uploads. Backed-up photos will be kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "撤销后无法用原配对续传，未完成的在线分片可能被清理。已备份的照片会保留。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

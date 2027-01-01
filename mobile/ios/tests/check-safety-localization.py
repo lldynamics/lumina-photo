@@ -67,6 +67,8 @@ privacy = [
     ("Transfer/TransferView.swift", "请在 NAS 本机查询指纹", ("full SHA-256 fingerprint", "NAS itself", "administrator", "Cancel")),
     ("Transfer/TransferView.swift", "NAS 公钥已变化", ("public key has changed", "administrator", "new fingerprint")),
     ("Transfer/TransferView.swift", "接收端为 ", ("Automatic backup will stop", "all photos", "server")),
+    ("Transfer/BackupControls.swift", "如有未完成的上传", ("originals", "current pairing", "cannot resume")),
+    ("Transfer/ReceiverConnection.swift", "撤销后无法用原配对续传", ("revocation", "chunks", "Backed-up photos")),
     ("Storage/TrashView.swift", "作为安全留底保留在磁盘上", ("recovery", "not been freed")),
     ("Family/FamilyProject.swift", "原作品含不可用的项目", ("rebuild", "replace the original layout")),
     ("Organization/PhotoTriage.swift", "隐私文件夹解锁期间不保存", ("saved", "synced")),

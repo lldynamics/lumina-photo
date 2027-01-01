@@ -137,7 +137,7 @@ test('NAS archive and every regular file are readable by a different container u
   fs.mkdirSync(path.dirname(path.join(root,format)),{recursive:true});
   fs.copyFileSync(new URL('../../scripts/database-snapshot.mjs',import.meta.url),path.join(root,command));
   fs.copyFileSync(new URL('../src/db/snapshotFormat.mjs',import.meta.url),path.join(root,format));
-  const native = ['server','devices','receipts','transferSigning','sealedUploads','httpsServer','recoverChunks','legacyReceiptAudit']
+  const native = ['server','devices','receipts','transferSigning','sealedUploads','httpsServer','recoverChunks','deferredUploads','legacyReceiptAudit']
     .map(module => 'mobile/nas/'+module+'.mjs');
   fs.mkdirSync(path.join(root,'mobile/nas'),{recursive:true});
   for (const file of native) fs.copyFileSync(new URL('../../'+file,import.meta.url),path.join(root,file));

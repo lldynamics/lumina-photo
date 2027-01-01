@@ -19,6 +19,7 @@ All notable changes to **自己用的一个相册 (Lumina Photo)** will be docum
 - The web gallery and public viewer use Simplified Chinese. The partial language switch was removed.
 
 ### Added
+- NAS administrators can protect incomplete uploads in a separate vault and approve a 24-hour resume window after verifying the original file. The original pairing must still be valid. iOS shows pairing deadlines and explains when a protected upload needs administrator approval.
 - **Brand Icons, Maskable PWA & Desktop Tray Assets**:
   - Redesigned the Lumina brand emblem across `web/public/icon.svg`, small-size `web/public/favicon.svg`, and full-bleed safe-zone `web/public/icon-maskable.svg` (with `/api/system/pwa-icon/:size?maskable=1` and Apple Touch Icon maskable rendering).
   - Updated macOS `.icns` generation with HIG-compliant inset and drop shadow, added a custom monochrome template menu bar icon in `desktop/macos/LuminaTray.swift`, added a crisp `desktop/assets/tray-icon.svg` for Linux trays, and packed a 6-resolution Windows `desktop/assets/app-icon.ico` wired into `desktop/windows/lumina-tray.ps1`.

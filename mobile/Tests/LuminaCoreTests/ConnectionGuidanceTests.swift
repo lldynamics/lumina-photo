@@ -3,6 +3,25 @@ import XCTest
 @testable import LuminaCore
 
 final class ConnectionGuidanceTests: XCTestCase {
+    func testPairingWarningsUseTheReportedDeadlineAndNeverRenewIt() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let epoch: Int64 = 1_800_000_000_000
+        let day: Int64 = 86_400_000
+        XCTAssertNil(PairingExpiry(unixMilliseconds: nil, now: now))
+        for invalid: Int64 in [-1, 0, 1_800_000_000, .max] {
+            XCTAssertNil(PairingExpiry(unixMilliseconds: invalid, now: now))
+        }
+        let cases: [(Int64, Int?)] = [
+            (90 * day + 1, nil), (90 * day, 90), (30 * day + 1, 90), (30 * day, 30),
+            (7 * day + 1, 30), (7 * day, 7), (1, 7), (0, 0), (-1, 0)
+        ]
+        for (remaining, days) in cases {
+            let reminder = try XCTUnwrap(PairingExpiry(unixMilliseconds: epoch + remaining, now: now))
+            XCTAssertEqual(reminder.warningDays, days)
+            XCTAssertEqual(reminder.date.timeIntervalSince(now), Double(remaining) / 1000, accuracy: 0.0001)
+        }
+    }
+
     func testNetworkAdviceDoesNotExposeConnectionDetails() {
         let cases: [(URLError.Code, String)] = [
             (.notConnectedToInternet, "网络"), (.networkConnectionLost, "中断"),

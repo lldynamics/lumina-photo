@@ -62,6 +62,17 @@ export async function pairingKeyFromFile(root) {
   } finally { await file.close(); }
 }
 
+// Only a registry without any migration tables can start its first lb1 window.
+function pairingEpoch(db) {
+  const tables=db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('pairing_epoch','uploaded','pairing_dates')").all();
+  if (!tables.length) return undefined;
+  if (!tables.some(row=>row.name==='pairing_epoch')) throw new Error('Missing pairing epoch');
+  if (!tables.some(row=>row.name==='uploaded')) throw new Error('Missing upload ledger');
+  const started=db.prepare('SELECT started FROM pairing_epoch WHERE id=1').get()?.started;
+  if (!Number.isSafeInteger(started) || started<0 || started>9_999_999_999_999) throw new Error('Invalid pairing epoch');
+  return started;
+}
+
 // A fresh registry would silently authorize previously revoked credentials.
 // Allow new devices and additional revocations since the offline inventory.
 function verifyDevicePins(db,pins) {
@@ -69,6 +80,7 @@ function verifyDevicePins(db,pins) {
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='devices'").get()) {
     throw new Error('Missing device registry table');
   }
+  pairingEpoch(db);
   const devices=new Map();
   for (const {id,revoked} of db.prepare('SELECT id,revoked,model,seen,commits FROM devices').iterate()) {
     if (typeof id!=='string' || !/^[a-f0-9]{32}$/.test(id) || ![0,1].includes(revoked)) {
@@ -142,29 +154,48 @@ export async function openDevices(root, secret, ttlDays, existing) {
   } finally { await handle.close(); }
 }
 
+function initializeRegistry(db,existing) {
+  // Publish the clock and all related tables together, even on first startup.
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    let started=pairingEpoch(db);
+    if (started===undefined) {
+      if (!existing) db.exec('CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, model TEXT NOT NULL, seen INTEGER NOT NULL, commits INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0)');
+      db.exec('CREATE TABLE pairing_epoch(id INTEGER PRIMARY KEY, started INTEGER NOT NULL)');
+      db.prepare('INSERT INTO pairing_epoch VALUES(1,?)').run(Date.now());
+      db.exec('CREATE TABLE uploaded(device TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(device,sha256,bytes)) WITHOUT ROWID');
+      started=pairingEpoch(db);
+    }
+    db.exec('CREATE TABLE IF NOT EXISTS pairing_dates(device TEXT PRIMARY KEY, issued INTEGER) WITHOUT ROWID');
+    db.exec('COMMIT');
+    return started;
+  } catch (error) { db.exec('ROLLBACK'); throw error; }
+}
+
 function registry(db,secret,lifetime,checkRegistry,existing) {
   db.exec('PRAGMA busy_timeout=100');
-  if (!existing) db.exec('CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, model TEXT NOT NULL, seen INTEGER NOT NULL, commits INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0)');
-  db.exec('CREATE TABLE IF NOT EXISTS uploaded(device TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(device,sha256,bytes)) WITHOUT ROWID');
-  // lb1 tokens lack an issue date. Give all of them a single, persistent upgrade
-  // window, never extended by a restart or by presenting a previously unused ID.
-  db.exec('CREATE TABLE IF NOT EXISTS pairing_epoch(id INTEGER PRIMARY KEY, started INTEGER NOT NULL)');
-  const epoch=db.prepare('SELECT started FROM pairing_epoch WHERE id=1');
-  if (!epoch.get()) db.prepare('INSERT OR IGNORE INTO pairing_epoch VALUES(1,?)').run(Date.now());
-  const legacyStart=epoch.get().started;
-  const lookup=db.prepare('SELECT revoked,seen FROM devices WHERE id=?');
+  const legacyStart=initializeRegistry(db,existing);
+  // Keep the legacy devices table unchanged. Only an authenticated credential
+  // establishes a start date. Old rows have none until their next use, and
+  // conflicting signed dates for the same public ID remain unknown.
+  const remember=db.prepare(`INSERT INTO pairing_dates(device,issued) VALUES(?,?)
+    ON CONFLICT(device) DO UPDATE SET issued=NULL WHERE issued<>excluded.issued`);
+  const lookup=db.prepare(`SELECT revoked,seen,device,issued FROM devices
+    LEFT JOIN pairing_dates ON device=id WHERE id=?`);
   const add=db.prepare('INSERT OR IGNORE INTO devices(id,model,seen) VALUES(?,?,?)');
   const touch=db.prepare('UPDATE devices SET seen=? WHERE id=? AND revoked=0');
   const commit=db.prepare('UPDATE devices SET commits=commits+1, seen=? WHERE id=? AND revoked=0');
   const revoke=db.prepare("INSERT INTO devices(id,model,seen,revoked) VALUES(?,'',0,1) ON CONFLICT(id) DO UPDATE SET revoked=1");
-  const list=db.prepare('SELECT id,model,seen,commits FROM devices WHERE revoked=0 ORDER BY seen DESC');
+  const list=db.prepare(`SELECT id,model,seen,commits,issued FROM devices
+    LEFT JOIN pairing_dates ON device=id WHERE revoked=0 ORDER BY seen DESC`);
   const has=db.prepare('SELECT 1 FROM uploaded JOIN devices ON id=device WHERE device=? AND sha256=? AND bytes=? AND revoked=0');
   const record=db.prepare('INSERT OR IGNORE INTO uploaded SELECT id,?,? FROM devices WHERE id=? AND revoked=0');
-  const informational=(statement,id)=>{
-    try { checkRegistry(); statement.run(Date.now(),id); }
+  const informational=(statement,...args)=>{
+    try { checkRegistry(); statement.run(...args); }
     catch { debugFallback('devices.updateStatistics'); }
   };
   return {
+    legacyPairingExpiresAt:legacyStart+lifetime,
     authenticate(header,context) {
       const m=/^Bearer ((lb[12])\.([a-f0-9]{32})\.(iPhone|iPad)(?:\.(\d{13}))?)\.([a-f0-9]{64})$/.exec(header);
       if (!m || (m[2]==='lb2')!==Boolean(m[5]) ||
@@ -177,8 +208,12 @@ function registry(db,secret,lifetime,checkRegistry,existing) {
       if (!row) {
         add.run(id,m[4],now);
         if (lookup.get(id)?.revoked!==0) return null;
-      } else if (now-row.seen>60000) informational(touch,id);
-      if (context) context.expiresAt=issued+lifetime;
+      } else if (now-row.seen>60000) informational(touch,now,id);
+      if (!row?.device || (row.issued!==null && row.issued!==issued)) informational(remember,id,issued);
+      if (context) {
+        context.expiresAt=issued+lifetime;
+        context.warningDays=[7,30,90].find(days=>context.expiresAt-now<=days*DAY);
+      }
       return id;
     },
     active(id) { checkRegistry(); return lookup.get(id)?.revoked===0; },
@@ -189,9 +224,15 @@ function registry(db,secret,lifetime,checkRegistry,existing) {
       record.run(hash,bytes,id);
       if (!this.active(id)) throw Object.assign(new Error('Pairing revoked'),{status:401});
     },
-    list() { checkRegistry(); return list.all(); },
+    list() {
+      checkRegistry();
+      return list.all().map(({issued,...device})=>{
+        if (Number.isSafeInteger(issued) && issued>=0 && issued<=9_999_999_999_999) device.expiresAt=issued+lifetime;
+        return device;
+      });
+    },
     revoke(id) { checkRegistry(); revoke.run(id); },
-    committed:id=>informational(commit,id),
+    committed:id=>informational(commit,Date.now(),id),
     close:()=>db.close(),
   };
 }

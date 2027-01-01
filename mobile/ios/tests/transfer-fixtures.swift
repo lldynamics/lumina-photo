@@ -68,6 +68,8 @@ struct NASClient:Sendable {
         guard let first=Self.answers.first else {throw TransferError.changedTarget}
         Self.answers.removeFirst()
         if first == "offline" { throw URLError(.networkConnectionLost) }
+        if first == "unauthorized" { throw TransferError.rejected(401) }
+        if first == "forbidden" { throw TransferError.rejected(403) }
         if first == "dns" { throw URLError(.cannotFindHost) }
         if first == "cancelled" { throw URLError(.cancelled) }
         if first == "different-server" { return ServerStatus(serverId: "S2", targetId: "A") }
@@ -440,7 +442,14 @@ struct TransferFixtures {
         let stale = VerifiedAlternate(endpoint: lan, scope: "previous-target")
         _ = try await NASClient.resolve(primary: primary, alternate: stale, token: client.token, expectedScope: plan.scope)
         precondition(NASClient.probes == [primary])
-        for wrong in ["B", "different-server", "offline"] {
+        for (rejection, code) in [("unauthorized", 401), ("forbidden", 403)] {
+            NASClient.answers = [rejection, "offline"]
+            do {
+                _ = try await NASClient.resolve(primary: primary, alternate: route, token: client.token)
+                preconditionFailure("Offline fallback hid a rejected credential")
+            } catch TransferError.rejected(let actual) { precondition(actual == code) }
+        }
+        for wrong in ["B", "different-server", "offline", "unauthorized", "forbidden"] {
             NASClient.probes = []
             NASClient.answers = [wrong, "A"]
             let fallback = try await NASClient.resolve(primary: primary, alternate: route, token: client.token)
