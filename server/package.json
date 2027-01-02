@@ -10,7 +10,7 @@
     "test": "node scripts/regression.mjs"
   },
   "dependencies": {
-    "@fastify/cookie": "^11.0.2",
+    "@fastify/cookie": "^11.1.6",
     "@fastify/cors": "^11.0.0",
     "@fastify/multipart": "^9.4.0",
     "@fastify/static": "^10.1.12",
